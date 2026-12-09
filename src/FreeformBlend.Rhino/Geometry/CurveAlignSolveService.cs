@@ -263,12 +263,22 @@ public sealed class CurveAlignSolveService : IDisposable
             }
 
             Point3d[] newCps = CurveAlignGeometryBridge.ExtractControlPointArray(coreResult.Curve);
+            Vector3d? guideVector = resolvedProjectionVector;
+            if (parameters.SurfaceAlignMode == CurveSurfaceAlignMode.Vector &&
+                parameters.VectorSpec.Mode == AlignVectorMode.Normal &&
+                target.SurfaceFrame is not null)
+            {
+                Vector3d surfN = RhinoEdgeSampler.ToVector3d(target.SurfaceFrame.SurfaceNormal);
+                if (surfN.Unitize())
+                    guideVector = surfN;
+            }
+
             CurveAlignHandleAnchors anchors = BuildHandleAnchors(
                 InputInfo,
                 MasterContext,
                 coreResult,
                 parameters,
-                resolvedProjectionVector);
+                guideVector);
 
             output = new CurveAlignSolveOutput
             {

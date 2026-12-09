@@ -363,49 +363,69 @@ public static class CurveAlignSolver
 
         double flipSign = parameters.FlipMasterDirection ? -1.0 : 1.0;
 
-        if (parameters.SurfaceAlignMode == CurveSurfaceAlignMode.Vector &&
-            resolvedProjectionVector.HasValue &&
-            resolvedProjectionVector.Value.TryUnitize(out var projDir))
+        if (parameters.SurfaceAlignMode == CurveSurfaceAlignMode.Vector)
         {
-            Vec3 silCross = Vec3.Cross(projDir, inputApproachDir);
-            if (silCross.Length < MinSilhouetteCrossLen)
+            bool hasProjDir = false;
+            Vec3 projDir = Vec3.Zero;
+
+            if (parameters.VectorSpec.Mode == AlignVectorMode.Normal)
             {
-                warnings.Add("Projection vector is nearly parallel to the input curve tangent; falling back to tangent-plane projection.");
+                projDir = normalAxis;
+                hasProjDir = true;
             }
-            else
+            else if (resolvedProjectionVector.HasValue && resolvedProjectionVector.Value.TryUnitize(out projDir))
             {
-                Vec3 nSil = silCross.UnitizeOrDefault(Vec3.ZAxis);
-                Vec3 tIntersect = Vec3.Cross(normalAxis, nSil);
-                if (tIntersect.Length < MinSilhouetteCrossLen)
+                hasProjDir = true;
+            }
+            else if (parameters.VectorSpec.Mode == AlignVectorMode.Picked)
+            {
+                warnings.Add("No picked vector set yet; click Pick... to choose a direction.");
+            }
+
+            if (hasProjDir)
+            {
+                Vec3 silCross = Vec3.Cross(projDir, inputApproachDir);
+                if (silCross.Length < MinSilhouetteCrossLen)
                 {
-                    warnings.Add("Projection vector is nearly parallel to the surface normal or tangent plane; falling back to tangent-plane projection.");
+                    warnings.Add(parameters.VectorSpec.Mode == AlignVectorMode.Normal
+                        ? "Input curve approach is nearly perpendicular to the surface; falling back to tangent-plane projection."
+                        : "Projection vector is nearly parallel to the input curve tangent; falling back to tangent-plane projection.");
                 }
                 else
                 {
-                    Vec3 tRef = tIntersect.UnitizeOrDefault(sf.OutwardCrossTangent);
-                    if (Vec3.Dot(tRef, inputApproachDir) < 0.0)
-                        tRef = -tRef;
-                    tRef *= flipSign;
-
-                    Vec3 bSil = Vec3.Cross(nSil, tRef).UnitizeOrDefault(normalAxis);
-                    double meusnierDenom = Vec3.Dot(bSil, normalAxis);
-                    if (System.Math.Abs(meusnierDenom) < MinMeusnierDenom)
+                    Vec3 nSil = silCross.UnitizeOrDefault(Vec3.ZAxis);
+                    Vec3 tIntersect = Vec3.Cross(normalAxis, nSil);
+                    if (tIntersect.Length < MinSilhouetteCrossLen)
                     {
-                        warnings.Add("Silhouette plane is nearly grazing the surface tangent plane; curvature denominator clamped for stability.");
-                        meusnierDenom = meusnierDenom < 0.0 ? -MinMeusnierDenom : MinMeusnierDenom;
+                        warnings.Add("Projection vector is nearly parallel to the surface normal or tangent plane; falling back to tangent-plane projection.");
                     }
+                    else
+                    {
+                        Vec3 tRef = tIntersect.UnitizeOrDefault(sf.OutwardCrossTangent);
+                        if (Vec3.Dot(tRef, inputApproachDir) < 0.0)
+                            tRef = -tRef;
+                        tRef *= flipSign;
 
-                    double kappaN = sf.NormalCurvatureAlong(tRef);
-                    Vec3 kTarget = bSil * (kappaN / meusnierDenom);
-                    double rateN = sf.EvaluateNormalThirdDerivative(tRef, kTarget);
+                        Vec3 bSil = Vec3.Cross(nSil, tRef).UnitizeOrDefault(normalAxis);
+                        double meusnierDenom = Vec3.Dot(bSil, normalAxis);
+                        if (System.Math.Abs(meusnierDenom) < MinMeusnierDenom)
+                        {
+                            warnings.Add("Silhouette plane is nearly grazing the surface tangent plane; curvature denominator clamped for stability.");
+                            meusnierDenom = meusnierDenom < 0.0 ? -MinMeusnierDenom : MinMeusnierDenom;
+                        }
 
-                    refAxis = tRef;
-                    curvVec = kTarget;
-                    curvDerivPerp = bSil * (rateN / meusnierDenom);
-                    isSilhouetteVectorMode = true;
-                    silhouettePlaneNormal = nSil;
-                    silhouetteBinormal = bSil;
-                    return;
+                        double kappaN = sf.NormalCurvatureAlong(tRef);
+                        Vec3 kTarget = bSil * (kappaN / meusnierDenom);
+                        double rateN = sf.EvaluateNormalThirdDerivative(tRef, kTarget);
+
+                        refAxis = tRef;
+                        curvVec = kTarget;
+                        curvDerivPerp = bSil * (rateN / meusnierDenom);
+                        isSilhouetteVectorMode = true;
+                        silhouettePlaneNormal = nSil;
+                        silhouetteBinormal = bSil;
+                        return;
+                    }
                 }
             }
         }

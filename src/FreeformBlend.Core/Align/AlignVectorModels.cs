@@ -43,4 +43,5 @@ public enum CurveSurfaceUvDirection
 public readonly record struct AlignVectorSpec(
     AlignVectorMode Mode = AlignVectorMode.View,
     Vec3 CustomDirection = default,
-    bool RespectCPlane = false);
+    bool RespectCPlane = false,
+    Vec3 SavedViewDirection = default);

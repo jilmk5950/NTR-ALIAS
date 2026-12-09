@@ -188,6 +188,9 @@ public sealed class CurveAlignDefinition
         d.Set("VectorX", p.VectorSpec.CustomDirection.X);
         d.Set("VectorY", p.VectorSpec.CustomDirection.Y);
         d.Set("VectorZ", p.VectorSpec.CustomDirection.Z);
+        d.Set("SavedViewX", p.VectorSpec.SavedViewDirection.X);
+        d.Set("SavedViewY", p.VectorSpec.SavedViewDirection.Y);
+        d.Set("SavedViewZ", p.VectorSpec.SavedViewDirection.Z);
         d.Set("VectorRespectCPlane", p.VectorSpec.RespectCPlane);
         d.Set("ModifyMode", (int)p.ModifyMode);
         d.Set("ContinuityCheck", (int)p.ContinuityCheck);
@@ -235,7 +238,11 @@ public sealed class CurveAlignDefinition
                 ClampFinite(d.GetDouble("VectorX", 0.0), -1e6, 1e6, 0.0),
                 ClampFinite(d.GetDouble("VectorY", 0.0), -1e6, 1e6, 0.0),
                 ClampFinite(d.GetDouble("VectorZ", 0.0), -1e6, 1e6, 0.0)),
-            RespectCPlane: d.GetBool("VectorRespectCPlane", false));
+            RespectCPlane: d.GetBool("VectorRespectCPlane", false),
+            SavedViewDirection: new Vec3(
+                ClampFinite(d.GetDouble("SavedViewX", 0.0), -1e6, 1e6, 0.0),
+                ClampFinite(d.GetDouble("SavedViewY", 0.0), -1e6, 1e6, 0.0),
+                ClampFinite(d.GetDouble("SavedViewZ", 0.0), -1e6, 1e6, 0.0)));
 
         definition = new CurveAlignDefinition
         {

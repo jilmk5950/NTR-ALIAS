@@ -503,6 +503,102 @@ public sealed class CurveAlignSolverTests
             Assert.True(cp.IsFinite);
     }
 
+    [Fact]
+    public void CurveToSurface_VectorNormal_G3_ProjectsOrthogonallyAndMatchesNormalSectionWithZeroGeodesicTwist()
+    {
+        // Oblique 3D approach onto doubly-curved surface using Vector = Normal (no external projection vector passed).
+        double angle = 42.0 * System.Math.PI / 180.0;
+        Vec3 dir = new(System.Math.Cos(angle), System.Math.Sin(angle), 0.35);
+        var input = CreateTestCurve(
+            degree: 5,
+            spans: 1,
+            pointFunc: s => new Vec3(1.0, 0.5, 0.2) + dir * (10.0 * s));
+
+        var target = CreatePolynomialSurfaceTarget(u: 1.0, v: 0.5, resolvedProjectionVector: null);
+        var sf = target.SurfaceFrame!;
+        Vec3 surfN = sf.SurfaceNormal;
+
+        BSplineBasis.EvaluateCurveRational(input, 0.0, out _, out Vec3 d1Orig, out _, out _);
+        Vec3 tIn = d1Orig.UnitizeOrDefault(Vec3.XAxis);
+        Vec3 expectedTan = tIn.ProjectOntoPlane(surfN).UnitizeOrDefault(Vec3.XAxis);
+        Vec3 normalPlaneNormal = Vec3.Cross(surfN, expectedTan).UnitizeOrDefault(Vec3.YAxis);
+
+        var result = CurveAlignSolver.Solve(input, alignAtEnd: false, target, new CurveAlignParameters
+        {
+            Continuity = ContinuityOrder.G3,
+            SurfaceAlignMode = CurveSurfaceAlignMode.Vector,
+            VectorSpec = new AlignVectorSpec(Mode: AlignVectorMode.Normal)
+        });
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Empty(result.Warnings);
+        Assert.True(result.Diagnostics!.IsSurfaceTarget);
+        Assert.True(result.Diagnostics.PositionError < 1e-10);
+        Assert.True(result.Diagnostics.TangentAngleDeg < 1e-8);
+        Assert.True(result.Diagnostics.CurvatureAbsoluteError < 1e-8);
+        Assert.True(result.Diagnostics.CurvatureRateError < 1e-7);
+
+        // G1 tangent matches exact orthogonal projection onto surface tangent plane.
+        Assert.True(Vec3.Distance(result.ResolvedReferenceAxis, expectedTan) < 1e-10);
+
+        // G2 & G3 match exact normal section with zero geodesic curvature and zero geodesic twist.
+        EvaluateSolvedEndpoint(result.Curve!, false, out _, out Vec3 tEval, out Vec3 kEval, out Vec3 kDerivEval);
+        double kappaN = sf.NormalCurvatureAlong(tEval);
+        double rateN = sf.EvaluateNormalThirdDerivative(tEval, kEval);
+        Assert.True(Vec3.Distance(kEval, surfN * kappaN) < 1e-8);
+        Assert.True(System.Math.Abs(Vec3.Dot(kEval, normalPlaneNormal)) < 1e-9);
+        Assert.True(Vec3.Distance(kDerivEval, surfN * rateN) < 1e-7);
+        Assert.True(System.Math.Abs(Vec3.Dot(kDerivEval, normalPlaneNormal)) < 1e-8);
+
+        // CVs 0..3 stay strictly in the normal plane spanned by (expectedTan, surfN).
+        var cps = result.Curve!.ControlPoints;
+        for (int j = 1; j <= 3; j++)
+            Assert.True(System.Math.Abs(Vec3.Dot(cps[j] - cps[0], normalPlaneNormal)) < 1e-9);
+    }
+
+    [Fact]
+    public void CurveToSurface_VectorNormal_PerpendicularApproach_EmitsWarningAndFallsBackSafely()
+    {
+        var target = CreatePolynomialSurfaceTarget(u: 1.0, v: 0.5, resolvedProjectionVector: null);
+        Vec3 surfN = target.SurfaceFrame!.SurfaceNormal;
+
+        // Curve departs directly along the surface normal (perpendicular to the surface).
+        var input = CreateTestCurve(
+            degree: 5,
+            spans: 1,
+            pointFunc: s => target.Position + surfN * (10.0 * s));
+
+        var result = CurveAlignSolver.Solve(input, alignAtEnd: false, target, new CurveAlignParameters
+        {
+            Continuity = ContinuityOrder.G2,
+            SurfaceAlignMode = CurveSurfaceAlignMode.Vector,
+            VectorSpec = new AlignVectorSpec(Mode: AlignVectorMode.Normal)
+        });
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Contains(result.Warnings, w => w.Contains("perpendicular", StringComparison.OrdinalIgnoreCase));
+        Assert.True(result.Diagnostics!.CurvatureAbsoluteError < 1e-8);
+        foreach (var cp in result.Curve!.ControlPoints)
+            Assert.True(cp.IsFinite);
+    }
+
+    [Fact]
+    public void CurveToSurface_VectorPicked_UnsetDirection_EmitsPickWarning()
+    {
+        var input = CreateTestCurve(degree: 5, spans: 1, x0: 1.0, x1: 11.0, yOffset: 0.5);
+        var target = CreatePolynomialSurfaceTarget(u: 1.0, v: 0.5, resolvedProjectionVector: null);
+
+        var result = CurveAlignSolver.Solve(input, alignAtEnd: false, target, new CurveAlignParameters
+        {
+            Continuity = ContinuityOrder.G2,
+            SurfaceAlignMode = CurveSurfaceAlignMode.Vector,
+            VectorSpec = new AlignVectorSpec(Mode: AlignVectorMode.Picked)
+        });
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Contains(result.Warnings, w => w.Contains("No picked vector set yet", StringComparison.OrdinalIgnoreCase));
+    }
+
     // -------------------------------------------------------------------------
     // 4. Signed Scales (Negative G1 / Zero & Negative G2 / Negative G3) & AutoScale
     // -------------------------------------------------------------------------

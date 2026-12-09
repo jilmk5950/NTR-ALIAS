@@ -75,7 +75,7 @@ public sealed class FreeformCurveAlignDialog : AliasControlFormBase
     private readonly Panel _uvDirPanel = new();
     private readonly DropDown _surfaceUvDir = ControlWindowPrimitives.CreateCompactDropDown("Auto", "U", "V");
     private readonly Panel _vectorHostPanel = new();
-    private readonly VectorOptionsPanel _vectorPanel = new(includeNormalOption: false, labelWidth: 64);
+    private readonly VectorOptionsPanel _vectorPanel = new(includeNormalOption: true, labelWidth: 64);
 
     // 5. CV Adjustment (Signed Ratio Scale, matching Alias 2026 Curves)
     private readonly Panel _scalePanel = new();

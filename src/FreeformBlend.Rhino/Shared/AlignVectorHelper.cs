@@ -39,8 +39,14 @@ public static class AlignVectorHelper
         {
             case AlignVectorMode.View:
             {
-                if (preferSavedViewDirection && TryToUnitVector(spec.CustomDirection, out unitDir))
-                    return true;
+                if (preferSavedViewDirection)
+                {
+                    if (TryToUnitVector(spec.SavedViewDirection, out unitDir))
+                        return true;
+                    // Backwards-compatibility fallback for definitions saved before SavedViewDirection existed.
+                    if (TryToUnitVector(spec.CustomDirection, out unitDir))
+                        return true;
+                }
 
                 if (vp is not null)
                 {
@@ -52,7 +58,8 @@ public static class AlignVectorHelper
                     }
                 }
 
-                return TryToUnitVector(spec.CustomDirection, out unitDir);
+                return TryToUnitVector(spec.SavedViewDirection, out unitDir)
+                    || TryToUnitVector(spec.CustomDirection, out unitDir);
             }
 
             case AlignVectorMode.X:
@@ -274,9 +281,18 @@ public sealed class VectorOptionsPanel : StackLayout
 
     public void UpdateResolvedReadout(Vector3d? resolvedDir)
     {
-        _readoutLabel.Text = resolvedDir is { IsValid: true } v
-            ? AlignVectorHelper.FormatVector(v)
-            : (_spec.Mode == AlignVectorMode.Normal ? "(Surface Normal)" : "(unset)");
+        if (resolvedDir is { IsValid: true } v && v.Length > 1e-6)
+        {
+            _readoutLabel.Text = AlignVectorHelper.FormatVector(v);
+            return;
+        }
+
+        _readoutLabel.Text = _spec.Mode switch
+        {
+            AlignVectorMode.Normal => "(Surface Normal)",
+            AlignVectorMode.Picked => "(click Pick...)",
+            _ => "(unset)"
+        };
     }
 
     private void WireEvents()

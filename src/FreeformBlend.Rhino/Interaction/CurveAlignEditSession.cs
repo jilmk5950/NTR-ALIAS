@@ -243,16 +243,31 @@ public sealed class CurveAlignEditSession : IInteractiveToolSession
         return null;
     }
 
+    private Vector3d? ResolveProjectionVectorForDisplay()
+    {
+        if (!_definition.HasMasterSurface || _definition.Parameters.SurfaceAlignMode != CurveSurfaceAlignMode.Vector)
+            return null;
+
+        if (_definition.Parameters.VectorSpec.Mode == AlignVectorMode.Normal)
+        {
+            return _currentOutput?.HandleAnchors is { HasVectorGuide: true, VectorGuideDirection.IsValid: true } a
+                ? a.VectorGuideDirection
+                : null;
+        }
+
+        return ResolveActiveProjectionVector();
+    }
+
     private bool EnsureSavedViewDirectionIfNeeded(CurveAlignDefinition def, bool forceRecapture = false)
     {
         if (!def.HasMasterSurface || def.Parameters.SurfaceAlignMode != CurveSurfaceAlignMode.Vector)
             return false;
 
         var vs = def.Parameters.VectorSpec;
-        if (vs.Mode == AlignVectorMode.View && (forceRecapture || vs.CustomDirection.Length < 1e-6) &&
+        if (vs.Mode == AlignVectorMode.View && (forceRecapture || vs.SavedViewDirection.Length < 1e-6) &&
             AlignVectorHelper.TryCaptureActiveViewDirection(_doc, out Vec3 viewDir))
         {
-            def.Parameters = def.Parameters with { VectorSpec = vs with { CustomDirection = viewDir } };
+            def.Parameters = def.Parameters with { VectorSpec = vs with { SavedViewDirection = viewDir } };
             return true;
         }
 
@@ -360,6 +375,8 @@ public sealed class CurveAlignEditSession : IInteractiveToolSession
                 || _definition.Parameters.SurfaceAlignMode != CurveSurfaceAlignMode.Vector);
         bool capturedViewDir = EnsureSavedViewDirectionIfNeeded(updated, forceRecapture: switchedToViewMode);
 
+        bool vectorSettingChanged = _definition.Parameters.VectorSpec != updated.Parameters.VectorSpec
+            || _definition.Parameters.SurfaceAlignMode != updated.Parameters.SurfaceAlignMode;
         bool geometryChanged = _definition.Parameters != updated.Parameters;
         bool visualOverlayChanged = _definition.ShowControlPolygon != updated.ShowControlPolygon
             || _definition.EnableProxyDisplay != updated.EnableProxyDisplay
@@ -369,8 +386,8 @@ public sealed class CurveAlignEditSession : IInteractiveToolSession
         _conduit.Definition = _definition;
         UpdateHiddenOriginalObjectId();
 
-        if (capturedViewDir)
-            _dialog.SyncFromDefinition(_definition, ResolveActiveProjectionVector());
+        if (capturedViewDir || vectorSettingChanged)
+            _dialog.SyncFromDefinition(_definition, ResolveProjectionVectorForDisplay());
 
         if (geometryChanged)
         {
@@ -406,7 +423,7 @@ public sealed class CurveAlignEditSession : IInteractiveToolSession
     {
         _definition = updated;
         _conduit.Definition = _definition;
-        _dialog.SyncFromDefinition(_definition, ResolveActiveProjectionVector());
+        _dialog.SyncFromDefinition(_definition, ResolveProjectionVectorForDisplay());
         ApplyThrottledDragUpdate();
     }
 
@@ -427,7 +444,7 @@ public sealed class CurveAlignEditSession : IInteractiveToolSession
             VectorSpec = _definition.Parameters.VectorSpec with
             {
                 Mode = AlignVectorMode.View,
-                CustomDirection = viewDir
+                SavedViewDirection = viewDir
             }
         };
         _conduit.Definition = _definition;
@@ -544,7 +561,7 @@ public sealed class CurveAlignEditSession : IInteractiveToolSession
         _definition.Parameters = target with { };
         _conduit.Definition = _definition;
         UpdateHiddenOriginalObjectId();
-        _dialog.SyncFromDefinition(_definition, ResolveActiveProjectionVector());
+        _dialog.SyncFromDefinition(_definition, ResolveProjectionVectorForDisplay());
         UpdateUndoRedoButtons();
         Recompute(syncLiveDocument: true);
     }
@@ -572,7 +589,7 @@ public sealed class CurveAlignEditSession : IInteractiveToolSession
         _definition.EnableProxyDisplay = false;
         _conduit.Definition = _definition;
         UpdateHiddenOriginalObjectId();
-        _dialog.SyncFromDefinition(_definition, ResolveActiveProjectionVector());
+        _dialog.SyncFromDefinition(_definition, ResolveProjectionVectorForDisplay());
         _undoStack.Push(_definition.Parameters);
         UpdateUndoRedoButtons();
         Recompute(syncLiveDocument: true);
@@ -589,7 +606,6 @@ public sealed class CurveAlignEditSession : IInteractiveToolSession
         _currentOutput = null;
 
         Vector3d? resolvedVec = ResolveActiveProjectionVector();
-        _dialog.UpdateVectorReadout(resolvedVec);
 
         bool solved = _solveService.TrySolve(_definition.Parameters, resolvedVec, out var output) && output is not null;
         if (solved && output is not null)
@@ -608,6 +624,7 @@ public sealed class CurveAlignEditSession : IInteractiveToolSession
 
             _conduit.Definition = _definition;
             _conduit.Output = output;
+            _dialog.UpdateVectorReadout(ResolveProjectionVectorForDisplay());
             _dialog.UpdateDiagnostics(output.CoreResult, output.ErrorMessage, _doc.ModelAbsoluteTolerance);
         }
         else
@@ -619,6 +636,7 @@ public sealed class CurveAlignEditSession : IInteractiveToolSession
                 _previewHelper.Remove(_doc);
                 _conduit.HasLiveDocumentObject = false;
             }
+            _dialog.UpdateVectorReadout(ResolveProjectionVectorForDisplay());
             _dialog.UpdateDiagnostics(null, "Curve Align solver failed to evaluate.", _doc.ModelAbsoluteTolerance);
         }
 
