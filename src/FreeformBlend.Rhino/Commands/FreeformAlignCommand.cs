@@ -1,0 +1,853 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using FreeformBlend.Core.Align;
+using FreeformBlend.Core.Models;
+using FreeformBlend.Rhino.Geometry;
+using FreeformBlend.Rhino.Interaction;
+using FreeformBlend.Rhino.Persistence;
+using FreeformBlend.Rhino.Shared;
+using Rhino;
+using Rhino.Commands;
+using Rhino.Display;
+using Rhino.DocObjects;
+using Rhino.Geometry;
+using Rhino.Input;
+using Rhino.Input.Custom;
+
+namespace FreeformBlend.Rhino.Commands;
+
+/// <summary>
+/// Alias 2026-style Align command supporting both Surface Edge Align (P0) and Curve Align (P1-C: Curve -> Curve
+/// and Curve -> Surface with U/V or silhouette-preserving Vector projection), with G0–G3 continuity,
+/// Blending, Explicit Control, live viewport manipulators, and non-blocking Control Window.
+/// </summary>
+public sealed class FreeformAlignCommand : Command
+{
+    public static FreeformAlignCommand? Instance { get; private set; }
+
+    private ContinuityOrder _lastContinuity = ContinuityOrder.G2;
+    private bool _continuityChosenLastRun;
+    private bool _chainMasterEnabled;
+    private bool _autoCosEnabled = true;
+    private int _lastIsoDirection;
+
+    public FreeformAlignCommand()
+    {
+        Instance = this;
+    }
+
+    public override string EnglishName => "FreeformAlign";
+
+    protected override bool ReplayHistory(ReplayHistoryData replay) =>
+        AlignHistoryHandler.TryReplayHistory(replay)
+        || CurveAlignHistoryHandler.TryReplayHistory(replay);
+
+    protected override Result RunCommand(RhinoDoc doc, RunMode mode)
+    {
+        if (ViewportInputGuard.WasJustConfirmedByViewportKey())
+            return Result.Cancel;
+
+        // Cancel any open modeless session before picking so temporary live preview objects are never pickable.
+        ActiveSessionManager.CancelActiveSession();
+
+        ObjRef? inputObjRef = null;
+        AlignInputSurfaceInfo? validatedSurfaceInput = null;
+        CurveAlignInputInfo? validatedCurveInput = null;
+
+        try
+        {
+            using var previewConduit = new AlignPickPreviewConduit { Enabled = true };
+            bool continuityChosenOnCommandLine;
+
+            try
+            {
+                // Step 1: Pick Input surface edge OR input curve end.
+                if (!TryPickInputEdgeOrCurve(
+                        doc,
+                        ref _lastContinuity,
+                        ref _chainMasterEnabled,
+                        out inputObjRef,
+                        out validatedSurfaceInput,
+                        out validatedCurveInput,
+                        out continuityChosenOnCommandLine))
+                {
+                    return Result.Cancel;
+                }
+
+                _continuityChosenLastRun = continuityChosenOnCommandLine;
+
+                if (validatedCurveInput is not null)
+                {
+                    Point3d activeEndPt = validatedCurveInput.AlignAtEnd
+                        ? validatedCurveInput.OriginalNurbs.PointAtEnd
+                        : validatedCurveInput.OriginalNurbs.PointAtStart;
+                    previewConduit.SetLockedInput(validatedCurveInput.OriginalNurbs, activeEndPt);
+                    doc.Views.Redraw();
+
+                    if (!TryPickCurveMasterTarget(
+                            doc,
+                            validatedCurveInput.ObjectId,
+                            ref _autoCosEnabled,
+                            ref _lastIsoDirection,
+                            out CurveAlignMasterSpec? curveMasterSpec,
+                            out CurveAlignDefinition? masterDefTemplate))
+                    {
+                        return Result.Cancel;
+                    }
+
+                    previewConduit.Enabled = false;
+                    doc.Objects.UnselectAll();
+                    doc.Views.Redraw();
+
+                    return LaunchCurveAlignSession(doc, inputObjRef!, curveMasterSpec!, masterDefTemplate!);
+                }
+
+                // Surface Align path (P0)
+                previewConduit.SetLockedInput(validatedSurfaceInput!.InputEdgeCurve);
+                doc.Views.Redraw();
+
+                if (!TryPickMasterTarget(
+                        doc,
+                        validatedSurfaceInput.ObjectId,
+                        validatedSurfaceInput.EdgeIndex,
+                        ref _chainMasterEnabled,
+                        ref _autoCosEnabled,
+                        ref _lastIsoDirection,
+                        previewConduit,
+                        out AlignMasterSpec? masterSpec,
+                        out List<AlignMasterRef> masterRefs))
+                {
+                    return Result.Cancel;
+                }
+
+                previewConduit.Enabled = false;
+                doc.Objects.UnselectAll();
+                doc.Views.Redraw();
+
+                return LaunchSurfaceAlignSession(doc, inputObjRef!, masterSpec!, masterRefs);
+            }
+            finally
+            {
+                previewConduit.Enabled = false;
+                doc.Objects.UnselectAll();
+                doc.Views.Redraw();
+            }
+        }
+        finally
+        {
+            validatedSurfaceInput?.Dispose();
+            validatedCurveInput?.Dispose();
+            inputObjRef?.Dispose();
+        }
+    }
+
+    private Result LaunchSurfaceAlignSession(
+        RhinoDoc doc,
+        ObjRef inputObjRef,
+        AlignMasterSpec masterSpec,
+        List<AlignMasterRef> masterRefs)
+    {
+        var solveService = new AlignSolveService();
+        try
+        {
+            if (!solveService.Initialize(doc, inputObjRef, masterSpec, out string initError))
+            {
+                RhinoApp.WriteLine($"FreeformAlign: {initError}");
+                solveService.Dispose();
+                return Result.Failure;
+            }
+
+            var inputInfo = solveService.InputInfo!;
+            var masterCtx = solveService.MasterContext!;
+            bool hasMasterSurface = masterCtx.HasSurface;
+            var baseSrf = inputInfo.CoreSurface;
+
+            double suggStart = masterCtx.SuggestedPartialStart;
+            double suggEnd = masterCtx.SuggestedPartialEnd;
+            bool suggestPartial = suggStart > 1e-3 || suggEnd < 1.0 - 1e-3;
+
+            var initialParams = new AlignParameters
+            {
+                Continuity = hasMasterSurface ? _lastContinuity : ContinuityOrder.G0,
+                ExplicitControl = false,
+                ExplicitUDegree = null,
+                ExplicitVDegree = null,
+                ExplicitUSpans = null,
+                ExplicitVSpans = null,
+                Partial = suggestPartial,
+                PartialStart = suggStart,
+                PartialEnd = suggEnd
+            };
+
+            var definition = new AlignDefinition
+            {
+                InputObjectId = inputInfo.ObjectId,
+                InputEdgeIndex = inputInfo.EdgeIndex,
+                InputFaceIndex = inputInfo.FaceIndex,
+                InputSide = inputInfo.BoundarySide,
+                MasterSegments = masterRefs,
+                Parameters = initialParams,
+                BaseSurfaceSnapshot = AlignDefinition.CloneSurfaceData(baseSrf)
+            };
+
+            AlignEditSession.ApplyUserPreferences(definition, hasMasterSurface);
+            // Honor explicit command-line Continuity option if toggled during this invocation.
+            if (hasMasterSurface && _continuityChosenLastRun)
+                definition.Parameters = definition.Parameters with { Continuity = _lastContinuity };
+
+            AlignEditSession.Start(doc, definition, solveService);
+            return Result.Success;
+        }
+        catch (Exception ex)
+        {
+            RhinoApp.WriteLine($"FreeformAlign: {ex.Message}");
+            solveService.Dispose();
+            return Result.Failure;
+        }
+    }
+
+    private Result LaunchCurveAlignSession(
+        RhinoDoc doc,
+        ObjRef inputObjRef,
+        CurveAlignMasterSpec masterSpec,
+        CurveAlignDefinition masterDefTemplate)
+    {
+        var solveService = new CurveAlignSolveService();
+        try
+        {
+            if (!solveService.Initialize(doc, inputObjRef, masterSpec, out string initError))
+            {
+                RhinoApp.WriteLine($"FreeformAlign: {initError}");
+                solveService.Dispose();
+                return Result.Failure;
+            }
+
+            var inputInfo = solveService.InputInfo!;
+            var masterCtx = solveService.MasterContext!;
+
+            var definition = masterDefTemplate.Clone();
+            definition.InputObjectId = inputInfo.ObjectId;
+            definition.AlignAtEnd = inputInfo.AlignAtEnd;
+            definition.MasterKind = masterCtx.Kind;
+            definition.BaseCurveSnapshot = CurveAlignDefinition.CloneCurveData(inputInfo.CoreCurve);
+            definition.Parameters = new CurveAlignParameters
+            {
+                Continuity = _lastContinuity,
+                ExplicitControl = false,
+                ExplicitDegree = null,
+                ExplicitSpans = null,
+                AttachPoint = masterCtx.SuggestedAttachPoint,
+                SurfaceAttachU = masterCtx.SuggestedSurfaceU,
+                SurfaceAttachV = masterCtx.SuggestedSurfaceV
+            };
+
+            CurveAlignEditSession.ApplyUserPreferences(definition);
+            if (_continuityChosenLastRun)
+                definition.Parameters = definition.Parameters with { Continuity = _lastContinuity };
+
+            CurveAlignEditSession.Start(doc, definition, solveService);
+            return Result.Success;
+        }
+        catch (Exception ex)
+        {
+            RhinoApp.WriteLine($"FreeformAlign: {ex.Message}");
+            solveService.Dispose();
+            return Result.Failure;
+        }
+    }
+
+    private static bool TryPickInputEdgeOrCurve(
+        RhinoDoc doc,
+        ref ContinuityOrder continuity,
+        ref bool chainMaster,
+        out ObjRef pickedRef,
+        out AlignInputSurfaceInfo? resolvedSurfaceInput,
+        out CurveAlignInputInfo? resolvedCurveInput,
+        out bool continuityChosen)
+    {
+        pickedRef = null!;
+        resolvedSurfaceInput = null;
+        resolvedCurveInput = null;
+        continuityChosen = false;
+        string[] contNames = ["G0", "G1", "G2", "G3"];
+
+        while (true)
+        {
+            using var go = new GetObject();
+            go.SetCommandPrompt("Select input surface edge or curve end to align");
+            go.GeometryFilter = ObjectType.EdgeFilter | ObjectType.Curve;
+            go.SubObjectSelect = true;
+            go.EnablePreSelect(false, true);
+            go.DeselectAllBeforePostSelect = true;
+
+            int optContIdx = go.AddOptionList("Continuity", contNames, (int)continuity);
+            var optChain = new OptionToggle(chainMaster, "No", "Yes");
+            go.AddOptionToggle("ChainMaster", ref optChain);
+
+            GetResult res = go.Get();
+            if (res == GetResult.Option)
+            {
+                if (go.OptionIndex() == optContIdx && go.Option() is { } opt)
+                {
+                    continuity = (ContinuityOrder)System.Math.Clamp(opt.CurrentListOptionIndex, 0, 3);
+                    continuityChosen = true;
+                }
+                chainMaster = optChain.CurrentValue;
+                continue;
+            }
+
+            if (res != GetResult.Object || go.ObjectCount == 0)
+                return false;
+
+            chainMaster = optChain.CurrentValue;
+            ObjRef candidate = go.Object(0);
+            doc.Objects.UnselectAll();
+
+            // Surface edge -> Surface Align flow
+            if (candidate.Edge() is not null)
+            {
+                if (AlignGeometryBridge.TryResolveInputEdge(doc, candidate, out var surfInfo, out string surfErr) && surfInfo is not null)
+                {
+                    pickedRef = candidate;
+                    resolvedSurfaceInput = surfInfo;
+                    return true;
+                }
+
+                candidate.Dispose();
+                RhinoApp.WriteLine($"FreeformAlign: {surfErr}");
+                continue;
+            }
+
+            // Standalone curve -> Curve Align flow
+            if (candidate.Curve() is not null)
+            {
+                if (CurveAlignGeometryBridge.TryResolveInputCurve(doc, candidate, out var crvInfo, out string crvErr) && crvInfo is not null)
+                {
+                    pickedRef = candidate;
+                    resolvedCurveInput = crvInfo;
+                    return true;
+                }
+
+                candidate.Dispose();
+                RhinoApp.WriteLine($"FreeformAlign: {crvErr}");
+                continue;
+            }
+
+            candidate.Dispose();
+            RhinoApp.WriteLine("FreeformAlign: Please select a surface boundary edge or a curve.");
+        }
+    }
+
+    private static bool TryPickCurveMasterTarget(
+        RhinoDoc doc,
+        Guid inputCurveId,
+        ref bool autoCos,
+        ref int lastIsoDirection,
+        out CurveAlignMasterSpec? masterSpec,
+        out CurveAlignDefinition? masterDefTemplate)
+    {
+        masterSpec = null;
+        masterDefTemplate = null;
+
+        while (true)
+        {
+            using var go = new GetObject();
+            go.SetCommandPrompt("Select master curve, surface edge, or surface (or choose Isoparm)");
+            go.GeometryFilter = ObjectType.Curve | ObjectType.EdgeFilter | ObjectType.Surface;
+            go.SubObjectSelect = true;
+            go.EnablePreSelect(false, true);
+            go.DeselectAllBeforePostSelect = true;
+
+            var optCos = new OptionToggle(autoCos, "No", "Yes");
+            go.AddOptionToggle("AutoCOS", ref optCos);
+            int optIso = go.AddOption("Isoparm");
+
+            GetResult res = go.Get();
+            if (res == GetResult.Option)
+            {
+                autoCos = optCos.CurrentValue;
+                if (go.OptionIndex() == optIso)
+                {
+                    if (TryPickMasterIsoparm(doc, inputCurveId, ref lastIsoDirection, out var surfIsoSpec, out var isoRefs) &&
+                        surfIsoSpec?.Isoparm is { } iso && isoRefs.Count > 0)
+                    {
+                        masterSpec = CurveAlignMasterSpec.FromIsoparm(
+                            iso.SurfaceObjectId,
+                            iso.FaceIndex,
+                            iso.IsoDirection,
+                            iso.NormalizedConstantParam,
+                            iso.ReverseDirection);
+                        masterDefTemplate = new CurveAlignDefinition
+                        {
+                            MasterKind = CurveAlignMasterKind.SurfaceEdgeOrIsoparm,
+                            MasterObjectId = iso.SurfaceObjectId,
+                            MasterFaceIndex = iso.FaceIndex,
+                            MasterIsIsoparm = true,
+                            MasterIsoDirection = iso.IsoDirection,
+                            MasterIsoParam = iso.NormalizedConstantParam
+                        };
+                        return true;
+                    }
+                }
+                continue;
+            }
+
+            if (res != GetResult.Object || go.ObjectCount == 0)
+                return false;
+
+            autoCos = optCos.CurrentValue;
+            using ObjRef masterRef = go.Object(0);
+            doc.Objects.UnselectAll();
+
+            if (masterRef.ObjectId == inputCurveId)
+            {
+                RhinoApp.WriteLine("FreeformAlign: Master geometry cannot be the same curve as the input curve.");
+                continue;
+            }
+
+            // Case 1: Brep Edge
+            if (masterRef.Edge() is not null)
+            {
+                var seg = ExtractSegmentRef(masterRef);
+                masterSpec = CurveAlignMasterSpec.FromSegment(seg);
+                masterDefTemplate = new CurveAlignDefinition
+                {
+                    MasterKind = CurveAlignMasterKind.SurfaceEdgeOrIsoparm,
+                    MasterObjectId = seg.ObjectId,
+                    MasterEdgeIndex = seg.EdgeIndex,
+                    MasterFaceIndex = seg.FaceIndex
+                };
+                return true;
+            }
+
+            // Case 2: Standalone Curve (with optional Curve-on-Surface auto-detection)
+            if (masterRef.Curve() is not null)
+            {
+                var seg = new BoundarySegmentRef(masterRef.ObjectId, -1, -1);
+                if (autoCos)
+                {
+                    var resolved = CosSupportResolver.ResolveCosSupportsInteractive(
+                        doc, [seg], "Master", autoCos: true, forcePickSupport: false, out int cosCount);
+                    if (resolved.Count > 0)
+                        seg = resolved[0];
+                    if (cosCount > 0)
+                        RhinoApp.WriteLine("FreeformAlign: Detected Curve-on-Surface (COS) master -> Surface U/V & Vector modes enabled.");
+                }
+
+                masterSpec = CurveAlignMasterSpec.FromSegment(seg);
+                masterDefTemplate = new CurveAlignDefinition
+                {
+                    MasterKind = CurveAlignMasterKind.Curve,
+                    MasterObjectId = seg.ObjectId,
+                    MasterEdgeIndex = -1,
+                    MasterFaceIndex = -1,
+                    MasterSupportObjectId = seg.SupportObjectId,
+                    MasterSupportFaceIndex = seg.SupportFaceIndex
+                };
+                return true;
+            }
+
+            // Case 3: Surface / BrepFace Interior
+            if (TryBuildSurfaceInteriorMaster(masterRef, out masterSpec, out masterDefTemplate))
+                return true;
+
+            RhinoApp.WriteLine("FreeformAlign: Could not resolve master curve, edge, or surface.");
+        }
+    }
+
+    private static bool TryBuildSurfaceInteriorMaster(
+        ObjRef faceRef,
+        out CurveAlignMasterSpec? masterSpec,
+        out CurveAlignDefinition? masterDefTemplate)
+    {
+        masterSpec = null;
+        masterDefTemplate = null;
+
+        BrepFace? face = faceRef.Face();
+        Brep? tempBrep = null;
+        bool ownsBrep = false;
+        int faceIdx = face?.FaceIndex ?? 0;
+
+        try
+        {
+            if (face is null &&
+                RhinoEdgeSampler.TryResolveBrep(faceRef.Object()?.Geometry, out tempBrep, out ownsBrep) &&
+                tempBrep is not null && tempBrep.Faces.Count > 0)
+            {
+                faceIdx = System.Math.Clamp(faceRef.GeometryComponentIndex.Index, 0, tempBrep.Faces.Count - 1);
+                face = tempBrep.Faces[faceIdx];
+            }
+
+            if (face is null)
+                return false;
+
+            Surface surf = face.UnderlyingSurface();
+            double normU = 0.5;
+            double normV = 0.5;
+            Point3d pickPt = faceRef.SelectionPoint();
+            if (pickPt.IsValid && surf.ClosestPoint(pickPt, out double u, out double v))
+            {
+                Interval du = surf.Domain(0);
+                Interval dv = surf.Domain(1);
+                if (du.Length > 1e-12)
+                    normU = System.Math.Clamp(du.NormalizedParameterAt(u), 0.0, 1.0);
+                if (dv.Length > 1e-12)
+                    normV = System.Math.Clamp(dv.NormalizedParameterAt(v), 0.0, 1.0);
+            }
+
+            masterSpec = CurveAlignMasterSpec.FromSurfaceInterior(faceRef.ObjectId, faceIdx, normU, normV);
+            masterDefTemplate = new CurveAlignDefinition
+            {
+                MasterKind = CurveAlignMasterKind.SurfaceInterior,
+                MasterObjectId = faceRef.ObjectId,
+                MasterFaceIndex = faceIdx
+            };
+            return true;
+        }
+        finally
+        {
+            if (ownsBrep)
+                tempBrep?.Dispose();
+        }
+    }
+
+    private static bool TryPickMasterTarget(
+        RhinoDoc doc,
+        Guid inputObjectId,
+        int inputEdgeIndex,
+        ref bool chainMaster,
+        ref bool autoCos,
+        ref int lastIsoDirection,
+        AlignPickPreviewConduit previewConduit,
+        out AlignMasterSpec? masterSpec,
+        out List<AlignMasterRef> masterRefs)
+    {
+        masterSpec = null;
+        masterRefs = new List<AlignMasterRef>();
+        double gapTol = System.Math.Max(doc.ModelAbsoluteTolerance * 20.0, 0.05);
+
+        while (true)
+        {
+            using var go = new GetObject();
+            go.SetCommandPrompt(chainMaster
+                ? "Select master surface edge to chain, or free curve"
+                : "Select master surface edge or curve to align to");
+            go.GeometryFilter = ObjectType.EdgeFilter | ObjectType.Curve;
+            go.SubObjectSelect = true;
+            go.EnablePreSelect(false, true);
+            go.DeselectAllBeforePostSelect = true;
+
+            var optChain = new OptionToggle(chainMaster, "No", "Yes");
+            var optAutoCos = new OptionToggle(autoCos, "No", "Yes");
+            go.AddOptionToggle("ChainMaster", ref optChain);
+            go.AddOptionToggle("AutoCOS", ref optAutoCos);
+            int optIsoIdx = go.AddOption("Isoparm");
+
+            GetResult res = go.Get();
+            if (res == GetResult.Option)
+            {
+                chainMaster = optChain.CurrentValue;
+                autoCos = optAutoCos.CurrentValue;
+                if (go.OptionIndex() == optIsoIdx)
+                {
+                    if (TryPickMasterIsoparm(doc, inputObjectId, ref lastIsoDirection, out masterSpec, out masterRefs))
+                        return true;
+                }
+                continue;
+            }
+
+            if (res != GetResult.Object || go.ObjectCount == 0)
+                return false;
+
+            chainMaster = optChain.CurrentValue;
+            autoCos = optAutoCos.CurrentValue;
+            ObjRef picked = go.Object(0);
+            doc.Objects.UnselectAll();
+
+            var seed = ExtractSegmentRef(picked);
+            if (seed.ObjectId == inputObjectId && seed.EdgeIndex == inputEdgeIndex)
+            {
+                RhinoApp.WriteLine("FreeformAlign: Master edge cannot be the same edge as the input edge.");
+                continue;
+            }
+
+            List<BoundarySegmentRef> segs;
+            if (chainMaster && seed.EdgeIndex >= 0)
+            {
+                var forbidden = new HashSet<(Guid, int)> { (inputObjectId, inputEdgeIndex) };
+                var chained = BoundaryChainSampler.AutoChainTangentEdges(doc, seed, gapTol, angleToleranceDeg: 18.0);
+                segs = new List<BoundarySegmentRef>(chained.Count);
+                foreach (var s in chained)
+                {
+                    if (!forbidden.Contains((s.ObjectId, s.EdgeIndex)))
+                        segs.Add(s);
+                }
+
+                if (segs.Count == 0)
+                    segs.Add(seed);
+
+                previewConduit.SetMasterChain(doc, segs);
+                doc.Views.Redraw();
+                RhinoApp.WriteLine($"FreeformAlign: Auto-chained {segs.Count} master segment(s). Press Enter to confirm or click another edge to repick.");
+
+                using var goConfirm = new GetOption();
+                goConfirm.SetCommandPrompt($"Press Enter to accept master chain ({segs.Count} segs), or choose Repick");
+                goConfirm.AcceptNothing(true);
+                int optRepick = goConfirm.AddOption("Repick");
+                GetResult cRes = goConfirm.Get();
+                if (cRes == GetResult.Cancel)
+                    return false;
+                if (cRes == GetResult.Option && goConfirm.OptionIndex() == optRepick)
+                {
+                    previewConduit.SetMasterChain(doc, Array.Empty<BoundarySegmentRef>());
+                    doc.Views.Redraw();
+                    continue;
+                }
+            }
+            else
+            {
+                segs = new List<BoundarySegmentRef> { seed };
+            }
+
+            // Automatically detect Curve-on-Surface support faces for standalone master curves.
+            if (autoCos)
+            {
+                segs = CosSupportResolver.ResolveCosSupportsInteractive(
+                    doc, segs, "Master", autoCos: true, forcePickSupport: false, out int cosCount);
+                if (cosCount > 0)
+                    RhinoApp.WriteLine($"FreeformAlign: Detected {cosCount} Curve-on-Surface (COS) master segment(s) -> G0–G3 enabled.");
+            }
+
+            bool isChain = segs.Count > 1;
+            masterRefs = new List<AlignMasterRef>(segs.Count);
+            foreach (var s in segs)
+            {
+                var kind = isChain
+                    ? AlignMasterKind.EdgeChain
+                    : (s.EdgeIndex >= 0 ? AlignMasterKind.SurfaceEdge : AlignMasterKind.FreeCurve);
+                masterRefs.Add(new AlignMasterRef(kind, s.ObjectId, s.EdgeIndex, s.FaceIndex, 0, 0.5, s.SupportObjectId, s.SupportFaceIndex));
+            }
+
+            masterSpec = AlignMasterSpec.FromSegments(segs);
+            return true;
+        }
+    }
+
+    private static bool TryPickMasterIsoparm(
+        RhinoDoc doc,
+        Guid inputObjectId,
+        ref int lastIsoDirection,
+        out AlignMasterSpec? masterSpec,
+        out List<AlignMasterRef> masterRefs)
+    {
+        masterSpec = null;
+        masterRefs = new List<AlignMasterRef>();
+
+        using var goFace = new GetObject();
+        goFace.SetCommandPrompt("Select master surface for isoparm alignment");
+        goFace.GeometryFilter = ObjectType.Surface;
+        goFace.SubObjectSelect = true;
+        goFace.EnablePreSelect(false, true);
+        goFace.DeselectAllBeforePostSelect = true;
+
+        GetResult fRes = goFace.Get();
+        if (fRes != GetResult.Object || goFace.ObjectCount == 0)
+            return false;
+
+        ObjRef faceRef = goFace.Object(0);
+        Guid surfId = faceRef.ObjectId;
+        doc.Objects.UnselectAll();
+
+        if (surfId == inputObjectId)
+        {
+            RhinoApp.WriteLine("FreeformAlign: Master isoparm surface cannot be the same object as the input surface.");
+            return false;
+        }
+
+        BrepFace? face = faceRef.Face();
+        Brep? tempBrep = null;
+        bool ownsBrep = false;
+        int faceIdx = face?.FaceIndex ?? 0;
+
+        try
+        {
+            if (face is null &&
+                RhinoEdgeSampler.TryResolveBrep(faceRef.Object()?.Geometry, out tempBrep, out ownsBrep) &&
+                tempBrep is not null && tempBrep.Faces.Count > 0)
+            {
+                faceIdx = System.Math.Clamp(faceRef.GeometryComponentIndex.Index, 0, tempBrep.Faces.Count - 1);
+                face = tempBrep.Faces[faceIdx];
+            }
+
+            if (face is null)
+            {
+                RhinoApp.WriteLine("FreeformAlign: Could not resolve a surface face for isoparm selection.");
+                return false;
+            }
+
+            using var gp = new MasterIsoparmGetPoint(face) { IsoDirection = lastIsoDirection == 1 ? 1 : 0 };
+            gp.SetCommandPrompt("Pick master isoparm location on surface");
+            gp.Constrain(face, allowPickingPointOffObject: false);
+            var dirToggle = new OptionToggle(gp.IsoDirection == 1, "U", "V");
+            gp.AddOptionToggle("Direction", ref dirToggle);
+
+            while (true)
+            {
+                GetResult pRes = gp.Get();
+                if (pRes == GetResult.Option)
+                {
+                    gp.IsoDirection = dirToggle.CurrentValue ? 1 : 0;
+                    lastIsoDirection = gp.IsoDirection;
+                    continue;
+                }
+
+                if (pRes != GetResult.Point)
+                    return false;
+
+                Point3d pt = gp.Point();
+                Surface surf = face.UnderlyingSurface();
+                if (!surf.ClosestPoint(pt, out double u, out double v))
+                    return false;
+
+                int isoDir = gp.IsoDirection == 1 ? 1 : 0;
+                lastIsoDirection = isoDir;
+                double constParam = isoDir == 0 ? v : u;
+                double normConst = RhinoCurveEndpointSampler.ParameterToNormalizedFraction(surf.Domain(1 - isoDir), constParam);
+
+                masterSpec = AlignMasterSpec.FromIsoparm(surfId, faceIdx, isoDir, normConst);
+                masterRefs = new List<AlignMasterRef>
+                {
+                    new(AlignMasterKind.SurfaceIsoparm, surfId, -1, faceIdx, isoDir, normConst)
+                };
+                return true;
+            }
+        }
+        finally
+        {
+            if (ownsBrep)
+                tempBrep?.Dispose();
+        }
+    }
+
+    private static BoundarySegmentRef ExtractSegmentRef(ObjRef objRef)
+    {
+        var edge = objRef.Edge();
+        int edgeIdx = edge?.EdgeIndex ?? -1;
+        int faceIdx = -1;
+
+        if (edge is not null)
+        {
+            var brep = objRef.Brep() ?? edge.Brep;
+            bool ownsBrep = false;
+            if (brep is null &&
+                RhinoEdgeSampler.TryResolveBrep(objRef.Object()?.Geometry, out var resolvedBrep, out ownsBrep))
+            {
+                brep = resolvedBrep;
+            }
+
+            try
+            {
+                if (brep is not null && edgeIdx >= 0 && edgeIdx < brep.Edges.Count)
+                {
+                    var resolvedEdge = brep.Edges[edgeIdx];
+                    int[] adjFaces = resolvedEdge.AdjacentFaces();
+                    // Only pin faceIdx for naked/single-face edges; leave -1 for shared polysurface edges
+                    // so AlignGeometryBridge.ResolveBestMasterFaceIndex selects the approach-aligned face.
+                    if (adjFaces is { Length: 1 })
+                        faceIdx = adjFaces[0];
+                }
+            }
+            finally
+            {
+                if (ownsBrep)
+                    brep?.Dispose();
+            }
+        }
+
+        return new BoundarySegmentRef(objRef.ObjectId, edgeIdx, faceIdx);
+    }
+
+    private sealed class MasterIsoparmGetPoint : GetPoint
+    {
+        private readonly BrepFace _face;
+        public int IsoDirection { get; set; }
+
+        public MasterIsoparmGetPoint(BrepFace face) => _face = face;
+
+        protected override void OnDynamicDraw(GetPointDrawEventArgs e)
+        {
+            base.OnDynamicDraw(e);
+            if (!_face.ClosestPoint(e.CurrentPoint, out double u, out double v))
+                return;
+
+            int isoDir = IsoDirection == 1 ? 1 : 0;
+            double constParam = isoDir == 0 ? v : u;
+            using Curve? isoCurve = _face.IsoCurve(isoDir, constParam);
+            if (isoCurve is not null)
+                e.Display.DrawCurve(isoCurve, System.Drawing.Color.Yellow, 3);
+            e.Display.DrawPoint(e.CurrentPoint, PointStyle.RoundControlPoint, 6, System.Drawing.Color.Yellow);
+        }
+    }
+
+    private sealed class AlignPickPreviewConduit : DisplayConduit, IDisposable
+    {
+        private Curve? _lockedInputCurve;
+        private Point3d _lockedInputEndMarker = Point3d.Unset;
+        private readonly List<Curve> _masterChainCurves = new();
+
+        public void SetLockedInput(Curve inputCurve, Point3d? activeEndMarker = null)
+        {
+            _lockedInputCurve?.Dispose();
+            _lockedInputCurve = inputCurve.DuplicateCurve();
+            _lockedInputEndMarker = activeEndMarker ?? Point3d.Unset;
+        }
+
+        public void SetMasterChain(RhinoDoc doc, IReadOnlyList<BoundarySegmentRef> segs)
+        {
+            foreach (var c in _masterChainCurves) c.Dispose();
+            _masterChainCurves.Clear();
+
+            foreach (var seg in segs)
+            {
+                var obj = doc.Objects.FindId(seg.ObjectId);
+                if (obj is null) continue;
+                var crv = BoundaryChainSampler.ExtractCurvePublic(obj.Geometry, seg.EdgeIndex);
+                if (crv is not null)
+                    _masterChainCurves.Add(crv);
+            }
+        }
+
+        protected override void CalculateBoundingBox(CalculateBoundingBoxEventArgs e)
+        {
+            base.CalculateBoundingBox(e);
+            if (_lockedInputCurve is not null)
+                e.IncludeBoundingBox(_lockedInputCurve.GetBoundingBox(false));
+            if (_lockedInputEndMarker.IsValid)
+                e.IncludeBoundingBox(new BoundingBox(_lockedInputEndMarker, _lockedInputEndMarker));
+            foreach (var c in _masterChainCurves)
+                e.IncludeBoundingBox(c.GetBoundingBox(false));
+        }
+
+        protected override void DrawOverlay(DrawEventArgs e)
+        {
+            if (_lockedInputCurve is not null)
+                e.Display.DrawCurve(_lockedInputCurve, Color.DeepSkyBlue, 4);
+            if (_lockedInputEndMarker.IsValid)
+                e.Display.DrawPoint(_lockedInputEndMarker, PointStyle.RoundControlPoint, 8, Color.Yellow);
+
+            foreach (var c in _masterChainCurves)
+                e.Display.DrawCurve(c, Color.Yellow, 4);
+        }
+
+        public void Dispose()
+        {
+            Enabled = false;
+            _lockedInputCurve?.Dispose();
+            _lockedInputCurve = null;
+            _lockedInputEndMarker = Point3d.Unset;
+            foreach (var c in _masterChainCurves) c.Dispose();
+            _masterChainCurves.Clear();
+        }
+    }
+}

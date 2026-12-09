@@ -1,0 +1,18 @@
+# Build & .NET outputs
+bin/
+obj/
+TestResults/
+*.pdb
+
+# Visual Studio & IDE files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+
+# Rhino plugin outputs & backups
+*.rhp
+*.yak
+*.3dmbak
+*.bak

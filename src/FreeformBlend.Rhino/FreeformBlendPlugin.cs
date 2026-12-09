@@ -1,0 +1,344 @@
+using System;
+using System.Runtime.InteropServices;
+using FreeformBlend.Core.Models;
+using FreeformBlend.Core.Solver;
+using FreeformBlend.Rhino.Interaction;
+using FreeformBlend.Rhino.Persistence;
+using FreeformBlend.Rhino.Shared;
+using Rhino.PlugIns;
+
+[assembly: PlugInDescription(DescriptionType.Organization, "FreeformBlend")]
+[assembly: PlugInDescription(DescriptionType.WebSite, "")]
+[assembly: Guid("9C4F7A12-3E8B-4D19-A2E6-5B8C1F0E4A91")]
+
+namespace FreeformBlend.Rhino;
+
+/// <summary>
+/// Rhino 9 plugin entry point for Alias-style Freeform Blend surfacing.
+/// Loads at startup so saved Freeform Blend surfaces automatically maintain live construction history,
+/// and persists user Control Options preferences across sessions.
+/// </summary>
+public sealed class FreeformBlendPlugin : PlugIn
+{
+    public static FreeformBlendPlugin Instance { get; private set; } = null!;
+
+    public FreeformBlendPlugin()
+    {
+        Instance = this;
+    }
+
+    public override PlugInLoadTime LoadTime => PlugInLoadTime.AtStartup;
+
+    protected override LoadReturnCode OnLoad(ref string errorMessage)
+    {
+        BlendHistoryManager.RegisterHandler(new AlignHistoryHandler());
+        BlendHistoryManager.RegisterHandler(new CurveAlignHistoryHandler());
+        BlendHistoryManager.Start();
+        return LoadReturnCode.Success;
+    }
+
+    protected override void OnShutdown()
+    {
+        ActiveSessionManager.CancelActiveSession();
+        BlendEditSession.CloseActiveSession();
+        CurveBlendSession.CloseActiveSession();
+        BlendHistoryManager.Stop();
+        base.OnShutdown();
+    }
+
+    /// <summary>
+    /// Applies persisted user tool options and Control Options preferences to a newly created BlendDefinition,
+    /// while preserving per-geometry state (edge references, auto-detected flip direction, range/param/custom CVs).
+    /// </summary>
+    public void ApplyUserPreferences(BlendDefinition def, bool side1HasSurface, bool side2HasSurface)
+    {
+        // Control Options are always restored.
+        def.AutoUpdateHistory = Settings.GetBool("Pref.AutoUpdateHistory", def.AutoUpdateHistory);
+        def.ShowControlPolygon = Settings.GetBool("Pref.ShowControlPolygon", def.ShowControlPolygon);
+        def.ShowContinuityLabels = Settings.GetBool("Pref.ShowContinuityLabels", def.ShowContinuityLabels);
+        def.G2Metric = (G2MetricMode)System.Math.Clamp(Settings.GetInteger("Pref.G2Metric", (int)def.G2Metric), 0, 1);
+        def.DragUpdate = (DragUpdateMode)System.Math.Clamp(Settings.GetInteger("Pref.DragUpdate", (int)def.DragUpdate), 0, 2);
+        def.DragSensitivity = System.Math.Clamp(Settings.GetDouble("Pref.DragSensitivityPct", def.DragSensitivity), 0.0, 100.0);
+
+        bool hasExplicitPref = Settings.GetBool("Pref.HasSavedExplicit", false);
+        if (!Settings.GetBool("Pref.HasSavedToolOptions", false))
+        {
+            if (hasExplicitPref)
+            {
+                def.Parameters = def.Parameters with
+                {
+                    ExplicitControl = Settings.GetBool("Pref.ExplicitControl", def.Parameters.ExplicitControl)
+                };
+            }
+            return;
+        }
+
+        var p = def.Parameters;
+        bool isMultiChain = def.Side1Segments.Count > 1 || def.Side2Segments.Count > 1;
+        var savedS1Cont = (ContinuityOrder)System.Math.Clamp(Settings.GetInteger("Pref.Side1Continuity", (int)p.Side1Continuity), 0, 3);
+        var savedS2Cont = (ContinuityOrder)System.Math.Clamp(Settings.GetInteger("Pref.Side2Continuity", (int)p.Side2Continuity), 0, 3);
+        var effS1Cont = side1HasSurface ? savedS1Cont : ContinuityOrder.G0;
+        var effS2Cont = side2HasSurface ? savedS2Cont : ContinuityOrder.G0;
+
+        // Preserve geometry-probed UDegree/USpans from the current input surfaces/curves so Explicit mode
+        // always initializes from the highest input degree/spans before the user edits them manually.
+        int uDegree = System.Math.Clamp(p.UDegree, 1, 9);
+        int uSpans = System.Math.Clamp(p.USpans, 1, SingleSpanBlendSolver.MaxExplicitSpans);
+        int vSpans = 1;
+        var outputType = isMultiChain
+            ? p.OutputType
+            : (BlendOutputType)System.Math.Clamp(Settings.GetInteger("Pref.OutputType", (int)p.OutputType), 0, 1);
+        var crownMode = (CrownMode)System.Math.Clamp(Settings.GetInteger("Pref.CrownMode", (int)p.CrownMode), 0, 2);
+        double maxCrown = crownMode == CrownMode.Proportional ? 0.50 : 50.0;
+
+        var updated = p with
+        {
+            Side1Continuity = effS1Cont,
+            Side2Continuity = effS2Cont,
+            BlendControl = (BlendControlMode)System.Math.Clamp(Settings.GetInteger("Pref.BlendControl", (int)p.BlendControl), 0, 2),
+            SymmetricFormFactor = Settings.GetBool("Pref.SymmetricFormFactor", p.SymmetricFormFactor),
+            CustomLockSideScales = Settings.GetBool("Pref.CustomLockSideScales", p.CustomLockSideScales),
+            CustomFree3DCvDrag = Settings.GetBool("Pref.CustomFree3DCvDrag", p.CustomFree3DCvDrag),
+            FormFactor1 = System.Math.Clamp(Settings.GetDouble("Pref.FormFactor1", p.FormFactor1), 0.10, 4.00),
+            FormFactor2 = System.Math.Clamp(Settings.GetDouble("Pref.FormFactor2", p.FormFactor2), 0.10, 4.00),
+            UnifiedFormFactor = System.Math.Clamp(Settings.GetDouble("Pref.UnifiedFormFactor", p.UnifiedFormFactor), 0.10, 2.00),
+            CrownMode = crownMode,
+            Crown = System.Math.Clamp(Settings.GetDouble("Pref.Crown", p.Crown), 0.0, maxCrown),
+            FlipCrown = Settings.GetBool("Pref.FlipCrown", p.FlipCrown),
+            CrownShape = System.Math.Clamp(Settings.GetDouble("Pref.CrownShape", p.CrownShape), 0.20, 2.00),
+            CrownPosition = System.Math.Clamp(Settings.GetDouble("Pref.CrownPositionSym", p.CrownPosition), -1.0, 1.0),
+            ExplicitControl = Settings.GetBool("Pref.ExplicitControl", p.ExplicitControl),
+            UDegree = uDegree,
+            USpans = uSpans,
+            VSpans = vSpans,
+            SurfaceStructure = (uSpans > 1 || vSpans > 1)
+                ? BlendSurfaceStructure.ExplicitMultiSpan
+                : BlendSurfaceStructure.SingleSpanBezier,
+            FairingWeight = System.Math.Clamp(Settings.GetDouble("Pref.FairingWeight", p.FairingWeight), 0.0, 0.05),
+            StartAlign = (EdgeAlignMode)System.Math.Clamp(Settings.GetInteger("Pref.StartAlign", (int)p.StartAlign), 0, 8),
+            InteriorFlow = (InteriorFlowMode)System.Math.Clamp(Settings.GetInteger("Pref.InteriorFlow", (int)p.InteriorFlow), 0, 4),
+            EndAlign = (EdgeAlignMode)System.Math.Clamp(Settings.GetInteger("Pref.EndAlign", (int)p.EndAlign), 0, 8),
+            OutputType = outputType,
+            BezierSurfaces = Settings.GetBool("Pref.BezierSurfaces", p.BezierSurfaces),
+            ShortEdgeTolerance = System.Math.Clamp(Settings.GetDouble("Pref.ShortEdgeTolerance", p.ShortEdgeTolerance), 0.0001, 100.0),
+            UseExactCvToCv = Settings.GetBool("Pref.UseExactCvToCvV2", p.UseExactCvToCv)
+        };
+
+        int vDegree = System.Math.Clamp(updated.MinimumVDegree(side1HasSurface, side2HasSurface), 1, 9);
+        def.Parameters = updated with { VDegree = vDegree };
+    }
+
+    /// <summary>
+    /// Persists only the UI and document Control Options preferences (used when committing Query Edit
+    /// sessions so editing a specialized historical blend does not overwrite new-blend tool defaults).
+    /// </summary>
+    public void SaveControlOptionsPreferences(BlendDefinition def)
+    {
+        Settings.SetBool("Pref.AutoUpdateHistory", def.AutoUpdateHistory);
+        Settings.SetBool("Pref.ShowControlPolygon", def.ShowControlPolygon);
+        Settings.SetBool("Pref.ShowContinuityLabels", def.ShowContinuityLabels);
+        Settings.SetInteger("Pref.G2Metric", (int)def.G2Metric);
+        Settings.SetInteger("Pref.DragUpdate", (int)def.DragUpdate);
+        Settings.SetDouble("Pref.DragSensitivityPct", System.Math.Clamp(def.DragSensitivity, 0.0, 100.0));
+    }
+
+    /// <summary>
+    /// Saves the user's reusable tool options and Control Options preferences across sessions.
+    /// Per-edge instance state (Flip, Range, Parameter shift, Custom CV offsets) is intentionally excluded.
+    /// Continuity preferences are only persisted for sides that actually reference a surface edge so
+    /// curve-to-surface blends never overwrite global G2 defaults with G0.
+    /// </summary>
+    public void SaveUserPreferences(
+        BlendDefinition def,
+        bool markToolOptionsSaved = true,
+        bool side1HasSurface = true,
+        bool side2HasSurface = true)
+    {
+        Settings.SetBool("Pref.HasSavedToolOptions", markToolOptionsSaved);
+        SaveControlOptionsPreferences(def);
+
+        var p = def.Parameters;
+        if (side1HasSurface)
+            Settings.SetInteger("Pref.Side1Continuity", (int)p.Side1Continuity);
+        if (side2HasSurface)
+            Settings.SetInteger("Pref.Side2Continuity", (int)p.Side2Continuity);
+        Settings.SetInteger("Pref.BlendControl", (int)p.BlendControl);
+        Settings.SetBool("Pref.SymmetricFormFactor", p.SymmetricFormFactor);
+        Settings.SetBool("Pref.CustomLockSideScales", p.CustomLockSideScales);
+        Settings.SetBool("Pref.CustomFree3DCvDrag", p.CustomFree3DCvDrag);
+        Settings.SetDouble("Pref.FormFactor1", p.FormFactor1);
+        Settings.SetDouble("Pref.FormFactor2", p.FormFactor2);
+        Settings.SetDouble("Pref.UnifiedFormFactor", p.UnifiedFormFactor);
+        Settings.SetInteger("Pref.CrownMode", (int)p.CrownMode);
+        Settings.SetDouble("Pref.Crown", p.Crown);
+        Settings.SetBool("Pref.FlipCrown", p.FlipCrown);
+        Settings.SetDouble("Pref.CrownShape", p.CrownShape);
+        Settings.SetDouble("Pref.CrownPositionSym", System.Math.Clamp(p.CrownPosition, -1.0, 1.0));
+        Settings.SetBool("Pref.ExplicitControl", p.ExplicitControl);
+        Settings.SetInteger("Pref.UDegree", p.UDegree);
+        Settings.SetInteger("Pref.USpans", p.USpans);
+        Settings.SetInteger("Pref.VDegree", p.VDegree);
+        Settings.SetInteger("Pref.VSpans", p.VSpans);
+        Settings.SetDouble("Pref.FairingWeight", p.FairingWeight);
+        Settings.SetInteger("Pref.StartAlign", (int)p.StartAlign);
+        Settings.SetInteger("Pref.InteriorFlow", (int)p.InteriorFlow);
+        Settings.SetInteger("Pref.EndAlign", (int)p.EndAlign);
+        Settings.SetInteger("Pref.OutputType", (int)p.OutputType);
+        Settings.SetBool("Pref.BezierSurfaces", p.BezierSurfaces);
+        Settings.SetDouble("Pref.ShortEdgeTolerance", p.ShortEdgeTolerance);
+        Settings.SetBool("Pref.UseExactCvToCvV2", p.UseExactCvToCv);
+    }
+
+    public void SaveExplicitPreference(bool explicitControl)
+    {
+        Settings.SetBool("Pref.ExplicitControl", explicitControl);
+        Settings.SetBool("Pref.HasSavedExplicit", true);
+    }
+
+    /// <summary>
+    /// Restores all persisted user tool options and Control Options preferences to factory defaults.
+    /// </summary>
+    public void ResetUserPreferences()
+    {
+        var defaults = new BlendDefinition();
+        SaveUserPreferences(defaults, markToolOptionsSaved: false);
+        Settings.SetBool("Pref.HasSavedExplicit", false);
+    }
+
+    /// <summary>
+    /// Attempts to read the last saved screen coordinates of the floating control window.
+    /// </summary>
+    public bool TryGetDialogLocation(out int x, out int y)
+    {
+        if (!Settings.GetBool("UI.HasDialogLocation", false))
+        {
+            x = 0;
+            y = 0;
+            return false;
+        }
+
+        x = Settings.GetInteger("UI.DialogLocationX", 0);
+        y = Settings.GetInteger("UI.DialogLocationY", 0);
+        return true;
+    }
+
+    /// <summary>
+    /// Persists the floating control window's screen coordinates across sessions.
+    /// </summary>
+    public void SaveDialogLocation(int x, int y)
+    {
+        Settings.SetBool("UI.HasDialogLocation", true);
+        Settings.SetInteger("UI.DialogLocationX", x);
+        Settings.SetInteger("UI.DialogLocationY", y);
+    }
+
+    /// <summary>
+    /// Applies persisted Freeform Curve Blend tool options and Control Options preferences to a newly created definition.
+    /// Alignment defaults to CurveFlow for all inputs and gracefully falls back from SurfaceFlow when a side has no parent surface.
+    /// </summary>
+    public void ApplyCurveUserPreferences(CurveBlendDefinition def)
+    {
+        def.CreateMetadata = true;
+        def.CreateHistory = Settings.GetBool("CurvePref.CreateHistory", def.CreateHistory);
+        def.ShowControlPolygon = Settings.GetBool("CurvePref.ShowControlPolygon", def.ShowControlPolygon);
+
+        if (!Settings.GetBool("CurvePref.HasSavedToolOptions", false))
+            return;
+
+        var p = def.Parameters;
+        var savedS1Align = (CurveAlignMode)System.Math.Clamp(
+            Settings.GetInteger("CurvePref.Side1Alignment", (int)CurveAlignMode.CurveFlow), 0, 3);
+        var savedS2Align = (CurveAlignMode)System.Math.Clamp(
+            Settings.GetInteger("CurvePref.Side2Alignment", (int)CurveAlignMode.CurveFlow), 0, 3);
+
+        if (!def.Side1Anchor.HasSurface && savedS1Align == CurveAlignMode.SurfaceFlow)
+            savedS1Align = CurveAlignMode.CurveFlow;
+        if (!def.Side2Anchor.HasSurface && savedS2Align == CurveAlignMode.SurfaceFlow)
+            savedS2Align = CurveAlignMode.CurveFlow;
+
+        def.Parameters = p with
+        {
+            Side1Continuity = (ContinuityOrder)System.Math.Clamp(Settings.GetInteger("CurvePref.Side1Continuity", (int)ContinuityOrder.G2), 0, 3),
+            Side2Continuity = (ContinuityOrder)System.Math.Clamp(Settings.GetInteger("CurvePref.Side2Continuity", (int)ContinuityOrder.G2), 0, 3),
+            Side1Alignment = savedS1Align,
+            Side2Alignment = savedS2Align,
+            Planar = Settings.GetBool("CurvePref.Planar", false),
+            ClosestPoint = Settings.GetBool("CurvePref.ClosestPoint", false),
+            BlendControl = (CurveBlendControlMode)System.Math.Clamp(Settings.GetInteger("CurvePref.BlendControl", (int)CurveBlendControlMode.Shape), 0, 1),
+            FormFactor = System.Math.Clamp(Settings.GetDouble("CurvePref.FormFactor", 1.0), 0.1, 2.0),
+            LockShapeControls = Settings.GetBool("CurvePref.LockShapeControls", true),
+            Side1Shape = System.Math.Clamp(Settings.GetDouble("CurvePref.Side1Shape", 1.0), 0.05, 5.0),
+            Side2Shape = System.Math.Clamp(Settings.GetDouble("CurvePref.Side2Shape", 1.0), 0.05, 5.0),
+            Rebuild = def.SupportsRebuild && Settings.GetBool("CurvePref.Rebuild", false)
+        };
+    }
+
+    /// <summary>
+    /// Persists only the Control Options preferences for Freeform Curve Blend (used when committing Query Edit sessions).
+    /// </summary>
+    public void SaveCurveControlOptionsPreferences(CurveBlendDefinition def)
+    {
+        Settings.SetBool("CurvePref.CreateHistory", def.CreateHistory);
+        Settings.SetBool("CurvePref.ShowControlPolygon", def.ShowControlPolygon);
+    }
+
+    /// <summary>
+    /// Saves reusable Freeform Curve Blend tool options and Control Options preferences across sessions.
+    /// </summary>
+    public void SaveCurveUserPreferences(CurveBlendDefinition def, bool markToolOptionsSaved = true)
+    {
+        Settings.SetBool("CurvePref.HasSavedToolOptions", markToolOptionsSaved);
+        SaveCurveControlOptionsPreferences(def);
+
+        var p = def.Parameters;
+        Settings.SetInteger("CurvePref.Side1Continuity", (int)p.Side1Continuity);
+        Settings.SetInteger("CurvePref.Side2Continuity", (int)p.Side2Continuity);
+        Settings.SetInteger("CurvePref.Side1Alignment", (int)p.Side1Alignment);
+        Settings.SetInteger("CurvePref.Side2Alignment", (int)p.Side2Alignment);
+        Settings.SetBool("CurvePref.Planar", p.Planar);
+        Settings.SetBool("CurvePref.ClosestPoint", p.ClosestPoint);
+        Settings.SetInteger("CurvePref.BlendControl", (int)p.BlendControl);
+        Settings.SetDouble("CurvePref.FormFactor", System.Math.Clamp(p.FormFactor, 0.1, 2.0));
+        Settings.SetBool("CurvePref.LockShapeControls", p.LockShapeControls);
+        Settings.SetDouble("CurvePref.Side1Shape", System.Math.Clamp(p.Side1Shape, 0.05, 5.0));
+        Settings.SetDouble("CurvePref.Side2Shape", System.Math.Clamp(p.Side2Shape, 0.05, 5.0));
+        if (def.SupportsRebuild || !markToolOptionsSaved)
+            Settings.SetBool("CurvePref.Rebuild", p.Rebuild);
+    }
+
+    /// <summary>
+    /// Restores all persisted Freeform Curve Blend preferences to factory defaults (CurveFlow, G2, Shape, Lock=true, Metadata=true, History=true).
+    /// </summary>
+    public void ResetCurveUserPreferences()
+    {
+        var defaults = new CurveBlendDefinition();
+        SaveCurveUserPreferences(defaults, markToolOptionsSaved: false);
+    }
+
+    /// <summary>
+    /// Attempts to read the last saved screen coordinates of the Freeform Curve Blend floating control window.
+    /// </summary>
+    public bool TryGetCurveDialogLocation(out int x, out int y)
+    {
+        if (!Settings.GetBool("UI.CurveHasDialogLocation", false))
+        {
+            x = 0;
+            y = 0;
+            return false;
+        }
+
+        x = Settings.GetInteger("UI.CurveDialogLocationX", 0);
+        y = Settings.GetInteger("UI.CurveDialogLocationY", 0);
+        return true;
+    }
+
+    /// <summary>
+    /// Persists the Freeform Curve Blend floating control window's screen coordinates across sessions.
+    /// </summary>
+    public void SaveCurveDialogLocation(int x, int y)
+    {
+        Settings.SetBool("UI.CurveHasDialogLocation", true);
+        Settings.SetInteger("UI.CurveDialogLocationX", x);
+        Settings.SetInteger("UI.CurveDialogLocationY", y);
+    }
+}
