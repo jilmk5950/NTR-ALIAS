@@ -16,7 +16,8 @@ public enum AlignMasterKind
     SurfaceEdge = 0,
     EdgeChain = 1,
     FreeCurve = 2,
-    SurfaceIsoparm = 3
+    SurfaceIsoparm = 3,
+    ProjectedSurface = 4
 }
 
 /// <summary>
@@ -36,6 +37,7 @@ public readonly record struct AlignMasterRef(
     public bool HasSurface => Kind == AlignMasterKind.SurfaceEdge
         || Kind == AlignMasterKind.EdgeChain
         || Kind == AlignMasterKind.SurfaceIsoparm
+        || Kind == AlignMasterKind.ProjectedSurface
         || (SupportObjectId != Guid.Empty && SupportFaceIndex >= 0);
 }
 
@@ -202,6 +204,19 @@ public sealed class AlignDefinition
 
         var p = Parameters;
         d.Set("Continuity", (int)p.Continuity);
+        d.Set("AlignmentType", (int)p.AlignmentType);
+        d.Set("VectorConstraint", p.VectorConstraint);
+        d.Set("VectorMode", (int)p.VectorSpec.Mode);
+        d.Set("VectorX", p.VectorSpec.CustomDirection.X);
+        d.Set("VectorY", p.VectorSpec.CustomDirection.Y);
+        d.Set("VectorZ", p.VectorSpec.CustomDirection.Z);
+        d.Set("SavedViewX", p.VectorSpec.SavedViewDirection.X);
+        d.Set("SavedViewY", p.VectorSpec.SavedViewDirection.Y);
+        d.Set("SavedViewZ", p.VectorSpec.SavedViewDirection.Z);
+        d.Set("VectorRespectCPlane", p.VectorSpec.RespectCPlane);
+        d.Set("ShrinkToFit", p.ShrinkToFit);
+        d.Set("NoCos", p.NoCos);
+        d.Set("ExtendCos", p.ExtendCos);
         d.Set("LockPositionRow", p.LockPositionRow);
         d.Set("PositionInfluence", p.PositionInfluence);
 
@@ -286,6 +301,18 @@ public sealed class AlignDefinition
         bool autoG3 = d.GetBool("AutoScaleG3", false);
         bool autoG2 = !autoG3 && d.GetBool("AutoScaleG2", false);
 
+        var vecSpec = new AlignVectorSpec(
+            Mode: (AlignVectorMode)System.Math.Clamp(d.GetInteger("VectorMode", (int)AlignVectorMode.View), 0, 5),
+            CustomDirection: new Vec3(
+                ClampFinite(d.GetDouble("VectorX", 0.0), -1e6, 1e6, 0.0),
+                ClampFinite(d.GetDouble("VectorY", 0.0), -1e6, 1e6, 0.0),
+                ClampFinite(d.GetDouble("VectorZ", 0.0), -1e6, 1e6, 0.0)),
+            RespectCPlane: d.GetBool("VectorRespectCPlane", false),
+            SavedViewDirection: new Vec3(
+                ClampFinite(d.GetDouble("SavedViewX", 0.0), -1e6, 1e6, 0.0),
+                ClampFinite(d.GetDouble("SavedViewY", 0.0), -1e6, 1e6, 0.0),
+                ClampFinite(d.GetDouble("SavedViewZ", 0.0), -1e6, 1e6, 0.0)));
+
         definition = new AlignDefinition
         {
             OwnerObjectId = d.GetGuid("OwnerObjectId", Guid.Empty),
@@ -308,6 +335,12 @@ public sealed class AlignDefinition
             Parameters = new AlignParameters
             {
                 Continuity = (ContinuityOrder)System.Math.Clamp(d.GetInteger("Continuity", (int)ContinuityOrder.G2), 0, 3),
+                AlignmentType = (SurfaceAlignmentType)System.Math.Clamp(d.GetInteger("AlignmentType", 0), 0, 1),
+                VectorConstraint = d.GetBool("VectorConstraint", false),
+                VectorSpec = vecSpec,
+                ShrinkToFit = d.GetBool("ShrinkToFit", false),
+                NoCos = d.GetBool("NoCos", false),
+                ExtendCos = d.GetBool("ExtendCos", true),
                 LockPositionRow = d.GetBool("LockPositionRow", false),
                 PositionInfluence = ClampFinite(d.GetDouble("PositionInfluence", 0.0), 0.0, 1.0, 0.0),
                 ExplicitControl = d.GetBool("ExplicitControl", false),
@@ -456,7 +489,7 @@ public sealed class AlignDefinition
             if (id == Guid.Empty)
                 continue;
 
-            var kind = (AlignMasterKind)System.Math.Clamp(d.GetInteger($"M_{i}_Kind", 0), 0, 3);
+            var kind = (AlignMasterKind)System.Math.Clamp(d.GetInteger($"M_{i}_Kind", 0), 0, 4);
             int edge = d.GetInteger($"M_{i}_Edge", -1);
             int face = d.GetInteger($"M_{i}_Face", -1);
             int isoDir = d.GetInteger($"M_{i}_IsoDir", 0) == 1 ? 1 : 0;

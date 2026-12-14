@@ -527,7 +527,8 @@ public static class BSplineBasis
         Vec3[] targetPoints,
         int degree,
         int spans,
-        double fairingWeight = 0.0)
+        double fairingWeight = 0.0,
+        double autoD3Weight = 0.0)
     {
         if (parameters.Length != targetPoints.Length || parameters.Length < 2)
             throw new ArgumentException("Parameters and targetPoints must have identical length >= 2.");
@@ -628,6 +629,49 @@ public static class BSplineBasis
                         int idxB = termIdx[tb];
                         if (idxB <= 0 || idxB >= nCtrl - 1) continue;
                         ata[row, idxB - 1] += w * ca * termCoeff[tb];
+                    }
+                }
+            }
+        }
+
+        // Optional 3rd-difference (D3 = [1, -3, 3, -1]) anti-Runge regularization on interior CVs:
+        // zero bias on lines, parabolas, and cubics while suppressing high-degree (Deg >= 6) CV oscillations.
+        if (autoD3Weight > 0.0 && nCtrl >= 4)
+        {
+            double w3 = autoD3Weight * parameters.Length;
+            Span<int> idx3 = stackalloc int[4];
+            Span<double> c3 = stackalloc double[4] { 1.0, -3.0, 3.0, -1.0 };
+
+            for (int i = 0; i <= nCtrl - 4; i++)
+            {
+                idx3[0] = i;
+                idx3[1] = i + 1;
+                idx3[2] = i + 2;
+                idx3[3] = i + 3;
+
+                Vec3 fixedContribution = Vec3.Zero;
+                for (int t = 0; t < 4; t++)
+                {
+                    if (idx3[t] == 0) fixedContribution += ctrl[0] * c3[t];
+                    else if (idx3[t] == nCtrl - 1) fixedContribution += ctrl[nCtrl - 1] * c3[t];
+                }
+
+                Vec3 rhs = -fixedContribution;
+                for (int ta = 0; ta < 4; ta++)
+                {
+                    int idxA = idx3[ta];
+                    if (idxA <= 0 || idxA >= nCtrl - 1) continue;
+                    int row = idxA - 1;
+                    double ca = c3[ta];
+                    atb[row, 0] += w3 * ca * rhs.X;
+                    atb[row, 1] += w3 * ca * rhs.Y;
+                    atb[row, 2] += w3 * ca * rhs.Z;
+
+                    for (int tb = 0; tb < 4; tb++)
+                    {
+                        int idxB = idx3[tb];
+                        if (idxB <= 0 || idxB >= nCtrl - 1) continue;
+                        ata[row, idxB - 1] += w3 * ca * c3[tb];
                     }
                 }
             }

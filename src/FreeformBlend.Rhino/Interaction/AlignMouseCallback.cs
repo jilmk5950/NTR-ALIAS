@@ -147,7 +147,38 @@ public sealed class AlignMouseCallback : MouseCallback
             var current = isStart ? p.StartOuterEdge : p.EffectiveEndOuterEdge;
             var toggled = current == AlignOuterEdgeMode.Skew ? AlignOuterEdgeMode.EdgeAlign : AlignOuterEdgeMode.Skew;
 
-            if (p.AlignStartEndTogether)
+            var curOut = _conduit.Output;
+            if (toggled == AlignOuterEdgeMode.Skew && curOut is { Success: true })
+            {
+                if (p.AlignStartEndTogether)
+                {
+                    double seed = isStart ? curOut.CurrentStartSkewDeg : curOut.CurrentEndSkewDeg;
+                    def.Parameters = p with
+                    {
+                        StartOuterEdge = toggled,
+                        EndOuterEdge = toggled,
+                        StartSkewAngleDeg = seed,
+                        EndSkewAngleDeg = seed
+                    };
+                }
+                else if (isStart)
+                {
+                    def.Parameters = p with
+                    {
+                        StartOuterEdge = toggled,
+                        StartSkewAngleDeg = curOut.CurrentStartSkewDeg
+                    };
+                }
+                else
+                {
+                    def.Parameters = p with
+                    {
+                        EndOuterEdge = toggled,
+                        EndSkewAngleDeg = curOut.CurrentEndSkewDeg
+                    };
+                }
+            }
+            else if (p.AlignStartEndTogether)
                 def.Parameters = p with { StartOuterEdge = toggled, EndOuterEdge = toggled };
             else if (isStart)
                 def.Parameters = p with { StartOuterEdge = toggled };

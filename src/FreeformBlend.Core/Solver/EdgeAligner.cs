@@ -30,26 +30,37 @@ public static class EdgeAligner
         int count = samples.Length;
         var dirs = new Vec3[count];
 
+        // Restrict surface UV iso-flow tracking to true untrimmed natural surface edges (UntrimmedStrip != null)
+        // across ALL Control modes so interior COS / trimmed curves never leak unrelated surface UV isos.
+        bool hasIsoFlow = side.UntrimmedStrip != null
+            && samples[0].IsoCrossDirection.HasValue
+            && samples[^1].IsoCrossDirection.HasValue;
+
         double startAngle = ComputeEndTiltAngle(
             samples[0],
             oppSamples[0],
             side.AdjacentStartTangent,
             startAlign,
-            projectPlaneNormal);
+            projectPlaneNormal,
+            allowIsoFlow: hasIsoFlow);
 
         double endAngle = ComputeEndTiltAngle(
             samples[^1],
             oppSamples[^1],
             side.AdjacentEndTangent,
             endAlign,
-            projectPlaneNormal);
+            projectPlaneNormal,
+            allowIsoFlow: hasIsoFlow);
 
         double startExtraRad = startExtraAngleDeg * System.Math.PI / 180.0;
         double endExtraRad = endExtraAngleDeg * System.Math.PI / 180.0;
 
-        bool anyDefaultIso = startAlign == EdgeAlignMode.Default || endAlign == EdgeAlignMode.Default;
-        double startIsoRef = ComputeIsoTiltAngle(samples[0]);
-        double endIsoRef = ComputeIsoTiltAngle(samples[^1]);
+        bool anyDefaultIso = hasIsoFlow && (startAlign == EdgeAlignMode.Default || endAlign == EdgeAlignMode.Default);
+        bool bothPerpendicular = startAlign == EdgeAlignMode.Perpendicular && endAlign == EdgeAlignMode.Perpendicular;
+        double startIsoRef = hasIsoFlow ? ComputeIsoTiltAngle(samples[0]) : 0.0;
+        double endIsoRef = hasIsoFlow ? ComputeIsoTiltAngle(samples[^1]) : 0.0;
+        double startChordRef = ComputeChordTiltAngle(samples[0], oppSamples[0]);
+        double endChordRef = ComputeChordTiltAngle(samples[^1], oppSamples[^1]);
 
         for (int i = 0; i < count; i++)
         {
@@ -72,9 +83,19 @@ public static class EdgeAligner
                 double dEnd = endAngle - endIsoRef;
                 baseTheta = localIso + (1.0 - u) * dStart + u * dEnd;
             }
+            else if (!bothPerpendicular)
+            {
+                // All non-iso / non-Default Flow Control modes (Connect, EdgeAlign, Project, COS Default, etc.):
+                // follow natural tangent-plane projected chord fan across interior stations and smoothly blend
+                // endpoint angle deltas so interior columns never kink on curved edges.
+                double localChord = ComputeChordTiltAngle(s, oppSamples[i]);
+                double dStart = startAngle - startChordRef;
+                double dEnd = endAngle - endChordRef;
+                baseTheta = localChord + (1.0 - u) * dStart + u * dEnd;
+            }
             else
             {
-                // Linear blend of tilt angle from start to end avoids S-shaped CV oscillations.
+                // Both ends Perpendicular: strict 90-degree departure (0 deg relative to CrossTangent).
                 baseTheta = (1.0 - u) * startAngle + u * endAngle;
             }
 
@@ -104,25 +125,41 @@ public static class EdgeAligner
         return System.Math.Clamp(System.Math.Atan2(sinT, cosT), -MaxTiltRadians, MaxTiltRadians);
     }
 
+    private static double ComputeChordTiltAngle(EdgeSample sample, EdgeSample oppositeSample)
+    {
+        if (!sample.HasSurface)
+            return 0.0;
+
+        Vec3 chord = oppositeSample.Position - sample.Position;
+        Vec3 proj = chord.ProjectOntoPlane(sample.SurfaceNormal);
+        if (!proj.TryUnitize(out var uProj) || Vec3.Dot(uProj, sample.CrossTangent) <= 1e-4)
+            return 0.0;
+
+        double cosT = Vec3.Dot(uProj, sample.CrossTangent);
+        double sinT = Vec3.Dot(uProj, sample.EdgeTangent);
+        return System.Math.Clamp(System.Math.Atan2(sinT, cosT), -MaxTiltRadians, MaxTiltRadians);
+    }
+
     private static double ComputeEndTiltAngle(
         EdgeSample sample,
         EdgeSample oppositeSample,
         Vec3? adjacentSideTangent,
         EdgeAlignMode mode,
-        Vec3 customPlaneNormal)
+        Vec3 customPlaneNormal,
+        bool allowIsoFlow = true)
     {
         if (!sample.HasSurface || mode == EdgeAlignMode.Perpendicular)
             return 0.0;
 
         if (mode == EdgeAlignMode.Default)
-            return ComputeIsoTiltAngle(sample);
+            return allowIsoFlow ? ComputeIsoTiltAngle(sample) : ComputeChordTiltAngle(sample, oppositeSample);
 
         Vec3 rawDir;
         switch (mode)
         {
             case EdgeAlignMode.Edge:
                 if (adjacentSideTangent is null || !adjacentSideTangent.Value.TryUnitize(out rawDir))
-                    return ComputeIsoTiltAngle(sample);
+                    return allowIsoFlow ? ComputeIsoTiltAngle(sample) : ComputeChordTiltAngle(sample, oppositeSample);
                 break;
 
             case EdgeAlignMode.ConnectEnds:
@@ -172,9 +209,9 @@ public static class EdgeAligner
         double sinT = Vec3.Dot(unitProj, sample.EdgeTangent);
 
         // Reject nearly-collinear adjacent boundary edges (< 25 deg crossing angle) in Edge Align mode,
-        // falling back cleanly to Default (Iso) instead of shooting CVs sideways at +/-75 deg.
+        // falling back cleanly to Default (Iso or natural chord) instead of shooting CVs sideways at +/-75 deg.
         if (mode == EdgeAlignMode.Edge && cosT < 0.42261826174069944)
-            return ComputeIsoTiltAngle(sample);
+            return allowIsoFlow ? ComputeIsoTiltAngle(sample) : ComputeChordTiltAngle(sample, oppositeSample);
 
         double angle = System.Math.Atan2(sinT, cosT);
 

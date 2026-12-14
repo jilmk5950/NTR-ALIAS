@@ -1442,8 +1442,34 @@ public sealed class SingleSpanBlendSolverTests
             s2Samples[i] = new EdgeSample(u, new Vec3(u * 10.0, 10.0, 0.0), Vec3.XAxis, -Vec3.YAxis, Vec3.ZAxis, 0, 0, 0, true, 0.0, isoDir2);
         }
 
-        var side1 = new EdgeBoundaryInput { Samples = s1Samples };
-        var side2 = new EdgeBoundaryInput { Samples = s2Samples };
+        // Attach minimal mock UntrimmedStrip so EdgeAligner treats these synthetic parent boundaries as true
+        // untrimmed natural surface edges (as opposed to interior COS / trimmed curves).
+        var mockStrip1 = new UntrimmedIsoStrip
+        {
+            AlongDegree = 1,
+            AlongSpans = 1,
+            IsAlongUniform = true,
+            Row0 = new[] { new Vec3(0, 0, 0), new Vec3(10, 0, 0) },
+            Row1 = new[] { new Vec3(0, 0, 0) - isoDir1, new Vec3(10, 0, 0) - isoDir1 },
+            Row2 = new[] { new Vec3(0, 0, 0) - isoDir1 * 2.0, new Vec3(10, 0, 0) - isoDir1 * 2.0 },
+            CrossC11 = 2.0,
+            CrossC21 = -4.0,
+            CrossC22 = 2.0
+        };
+        var mockStrip2 = new UntrimmedIsoStrip
+        {
+            AlongDegree = 1,
+            AlongSpans = 1,
+            IsAlongUniform = true,
+            Row0 = new[] { new Vec3(0, 10, 0), new Vec3(10, 10, 0) },
+            Row1 = new[] { new Vec3(0, 10, 0) - isoDir2, new Vec3(10, 10, 0) - isoDir2 },
+            Row2 = new[] { new Vec3(0, 10, 0) - isoDir2 * 2.0, new Vec3(10, 10, 0) - isoDir2 * 2.0 },
+            CrossC11 = 2.0,
+            CrossC21 = -4.0,
+            CrossC22 = 2.0
+        };
+        var side1 = new EdgeBoundaryInput { Samples = s1Samples, UntrimmedStrip = mockStrip1 };
+        var side2 = new EdgeBoundaryInput { Samples = s2Samples, UntrimmedStrip = mockStrip2 };
 
         // 1. Default (Iso) must depart along the +30 deg parent UV iso direction!
         var isoRes = SingleSpanBlendSolver.Solve(side1, side2, new BlendParameters
@@ -2645,7 +2671,19 @@ public sealed class SingleSpanBlendSolverTests
             s2Samples[i] = new EdgeSample(u, new Vec3(u * 10.0, 10.0, 0.0), Vec3.XAxis, -Vec3.YAxis, Vec3.ZAxis, 0, 0, 0, true, 0.0, -Vec3.YAxis);
         }
 
-        var side1 = new EdgeBoundaryInput { Samples = s1Samples };
+        // Attach minimal mock UntrimmedStrip so EdgeAligner treats this synthetic parent boundary as a true untrimmed edge.
+        var mockStrip1 = new UntrimmedIsoStrip
+        {
+            AlongDegree = 1,
+            AlongSpans = 1,
+            IsAlongUniform = true,
+            Row0 = new[] { new Vec3(0, 0, 0), new Vec3(10, 0, 0) },
+            Row1 = new[] { new Vec3(0, -1, 0), new Vec3(10, -1, 0) },
+            CrossC11 = 1.0,
+            CrossC21 = 0.0,
+            CrossC22 = 0.0
+        };
+        var side1 = new EdgeBoundaryInput { Samples = s1Samples, UntrimmedStrip = mockStrip1 };
         var side2 = new EdgeBoundaryInput { Samples = s2Samples };
 
         var dirs = EdgeAligner.ComputeDepartureDirections(
@@ -3364,5 +3402,221 @@ public sealed class SingleSpanBlendSolverTests
         Vec3 crownAxis = SingleSpanBlendSolver.ComputeCrownDirection(s1Samples[n / 2], s2Samples[n / 2], s2Samples[n / 2].Position - s1Samples[n / 2].Position);
         Assert.True(System.Math.Abs(crownAxis.Y) < 1e-6, $"Crown axis leaked sideways into chord (Y={crownAxis.Y:F4})");
         Assert.True(System.Math.Abs(crownAxis.Z) > 0.999, $"Crown axis not perpendicular to blend plane (Z={crownAxis.Z:F4})");
+    }
+
+    [Fact]
+    public void CustomVsr_Degree8x3_G0CurveToG2CurvedCos_SmoothMonotoneCvsNoIsoLeakageAndClassA()
+    {
+        // Reproduces user's exact scenario: Custom (VSR), Single-Span 8x3,
+        // Side 1 = G0 free curve, Side 2 = G2 curved COS (UntrimmedStrip == null with skewed 45-deg IsoCrossDirection).
+        const int n = 65;
+        var s1Samples = new EdgeSample[n];
+        var s2Samples = new EdgeSample[n];
+        var s2WithoutIso = new EdgeSample[n];
+
+        double rad45 = 45.0 * System.Math.PI / 180.0;
+        for (int i = 0; i < n; i++)
+        {
+            double u = (double)i / (n - 1);
+            double x = 20.0 * u;
+
+            // Side 1: smooth G0 free curve at y = 0, gently arched in Z.
+            Vec3 p1 = new(x, 0.0, 0.6 * System.Math.Sin(System.Math.PI * u));
+            Vec3 t1 = new Vec3(20.0, 0.0, 0.6 * System.Math.PI * System.Math.Cos(System.Math.PI * u)).UnitizeOrDefault(Vec3.XAxis);
+            s1Samples[i] = new EdgeSample(u, p1, t1, Vec3.YAxis, Vec3.ZAxis, 0.0, 0.0, 0.0, HasSurface: false, 0.0);
+
+            // Side 2: curved COS on a gently domed surface (z = 0.008*x^2 - 0.012*(y-12)^2) at y(u) = 12 + 2.0*sin(pi*u).
+            double y2 = 12.0 + 2.0 * System.Math.Sin(System.Math.PI * u);
+            double dy2 = 2.0 * System.Math.PI * System.Math.Cos(System.Math.PI * u);
+            double z2 = 0.005 * (x - 10.0) * (x - 10.0) - 0.01 * (y2 - 12.0) * (y2 - 12.0) + 1.5;
+            double zx = 0.01 * (x - 10.0);
+            double zy = -0.02 * (y2 - 12.0);
+            double dz2 = 20.0 * zx + dy2 * zy;
+
+            Vec3 normal = new Vec3(-zx, -zy, 1.0).UnitizeOrDefault(Vec3.ZAxis);
+            Vec3 eTan = new Vec3(20.0, dy2, dz2).ProjectOntoPlane(normal).UnitizeOrDefault(Vec3.XAxis);
+            Vec3 cross = Vec3.Cross(normal, eTan).UnitizeOrDefault(-Vec3.YAxis);
+            if (Vec3.Dot(cross, p1 - new Vec3(x, y2, z2)) < 0.0)
+                cross = -cross;
+
+            // Populate a deliberately skewed 45-deg surface UV IsoCrossDirection that must NOT leak in Custom COS mode!
+            Vec3 skewedIso = (cross * System.Math.Cos(rad45) + eTan * System.Math.Sin(rad45)).UnitizeOrDefault(cross);
+
+            s2Samples[i] = new EdgeSample(u, new Vec3(x, y2, z2), eTan, cross, normal,
+                KappaEE: 0.01, KappaEC: 0.0, KappaCC: -0.02, HasSurface: true, CrossCurvatureRate: 0.0, IsoCrossDirection: skewedIso);
+            s2WithoutIso[i] = s2Samples[i] with { IsoCrossDirection = null };
+        }
+
+        var side1 = new EdgeBoundaryInput { Samples = s1Samples };
+        var side2WithIso = new EdgeBoundaryInput { Samples = s2Samples, UntrimmedStrip = null };
+        var side2NoIso = new EdgeBoundaryInput { Samples = s2WithoutIso, UntrimmedStrip = null };
+
+        var p = new BlendParameters
+        {
+            Side1Continuity = ContinuityOrder.G0,
+            Side2Continuity = ContinuityOrder.G2,
+            BlendControl = BlendControlMode.Custom,
+            UnifiedFormFactor = 1.0,
+            StartAlign = EdgeAlignMode.Default,
+            EndAlign = EdgeAlignMode.Default,
+            CustomSide2StartAngleDeg = -18.0,
+            CustomSide2EndAngleDeg = 8.0,
+            ExplicitControl = true,
+            UDegree = 8,
+            USpans = 1,
+            VDegree = 3,
+            VSpans = 1,
+            FairingWeight = 0.0
+        };
+
+        var resWithIso = SingleSpanBlendSolver.Solve(side1, side2WithIso, p);
+        var resNoIso = SingleSpanBlendSolver.Solve(side1, side2NoIso, p);
+
+        // 1. Zero COS UV-iso leakage: skewed IsoCrossDirection on UntrimmedStrip == null must have zero effect!
+        int uCount = resWithIso.Surface.UCount;
+        int vCount = resWithIso.Surface.VCount;
+        Assert.Equal(9, uCount);
+        Assert.Equal(4, vCount);
+        for (int i = 0; i < uCount; i++)
+        {
+            for (int j = 0; j < vCount; j++)
+            {
+                double diff = Vec3.Distance(resWithIso.Surface.ControlPoints[i, j], resNoIso.Surface.ControlPoints[i, j]);
+                Assert.True(diff < 1e-12, $"Skewed COS IsoCrossDirection leaked at CV ({i},{j}): diff={diff}");
+            }
+        }
+
+        // 2. Monotone X progression & smooth CV spacing across S2 Row 0 (v=3), Row 1 (v=2), Row 2 (v=1) — zero lateral zigzag!
+        var cps = resWithIso.Surface.ControlPoints;
+        for (int row = 1; row <= 3; row++)
+        {
+            double minDx = double.PositiveInfinity;
+            double maxDx = 0.0;
+            for (int i = 1; i < uCount; i++)
+            {
+                double dx = cps[i, row].X - cps[i - 1, row].X;
+                Assert.True(dx > 0.5, $"Row {row} CV {i - 1}->{i} zigzagged/bunched: dx={dx:F4}");
+                if (dx < minDx) minDx = dx;
+                if (dx > maxDx) maxDx = dx;
+            }
+            Assert.True(minDx / maxDx > 0.35, $"Row {row} uneven spacing: minDx={minDx:F3}, maxDx={maxDx:F3}");
+        }
+
+        // 3. Class-A G0/G1/G2 continuity on Side 2 (and G0 on Side 1).
+        Assert.True(resWithIso.Side1Metrics.MaxPositionError < 0.01, $"S1 G0={resWithIso.Side1Metrics.MaxPositionError}");
+        Assert.True(resWithIso.Side2Metrics.MaxPositionError < 0.01, $"S2 G0={resWithIso.Side2Metrics.MaxPositionError}");
+        Assert.True(resWithIso.Side2Metrics.MaxTangentAngleDeg < 0.1, $"S2 G1={resWithIso.Side2Metrics.MaxTangentAngleDeg}");
+        Assert.True(resWithIso.Side2Metrics.MaxCurvatureAliasError < 0.05, $"S2 G2={resWithIso.Side2Metrics.MaxCurvatureAliasError}");
+    }
+
+    [Fact]
+    public void FormFactor_Connect_Degree5x3_G0CurveToG2CurvedCos_SmoothInteriorColumnsWithoutKink()
+    {
+        // Matches user screenshot: FormFactor = 1.0, Start = Connect, End = Connect, Single-Span 5x3,
+        // Side 1 = G0 free curve, Side 2 = G2 curved COS with skewed parent IsoCrossDirection.
+        const int n = 65;
+        var s1Samples = new EdgeSample[n];
+        var s2Samples = new EdgeSample[n];
+        var s2WithoutIso = new EdgeSample[n];
+
+        double rad50 = 50.0 * System.Math.PI / 180.0;
+        for (int i = 0; i < n; i++)
+        {
+            double u = (double)i / (n - 1);
+            double x1 = 16.0 * u;
+            Vec3 p1 = new(x1, 0.0, 0.4 * System.Math.Sin(System.Math.PI * u));
+            Vec3 t1 = new Vec3(16.0, 0.0, 0.4 * System.Math.PI * System.Math.Cos(System.Math.PI * u)).UnitizeOrDefault(Vec3.XAxis);
+            s1Samples[i] = new EdgeSample(u, p1, t1, Vec3.YAxis, Vec3.ZAxis, 0.0, 0.0, 0.0, HasSurface: false, 0.0);
+
+            // Smooth parabolic COS bow on a domed surface: y2(u) = 10 + 10 * u * (1 - u),
+            // x2 shifted slightly to test oblique Connect ends.
+            double x2 = -1.5 + 19.0 * u;
+            double y2 = 10.0 + 10.0 * u * (1.0 - u);
+            double dy2 = 10.0 * (1.0 - 2.0 * u);
+            double z2 = 0.004 * (x2 - 8.0) * (x2 - 8.0) - 0.008 * (y2 - 10.0) * (y2 - 10.0) + 1.0;
+            double zx = 0.008 * (x2 - 8.0);
+            double zy = -0.016 * (y2 - 10.0);
+            double dz2 = 19.0 * zx + dy2 * zy;
+
+            Vec3 normal = new Vec3(-zx, -zy, 1.0).UnitizeOrDefault(Vec3.ZAxis);
+            Vec3 eTan = new Vec3(19.0, dy2, dz2).ProjectOntoPlane(normal).UnitizeOrDefault(Vec3.XAxis);
+            Vec3 cross = Vec3.Cross(normal, eTan).UnitizeOrDefault(-Vec3.YAxis);
+            if (Vec3.Dot(cross, p1 - new Vec3(x2, y2, z2)) < 0.0)
+                cross = -cross;
+
+            Vec3 skewedIso = (cross * System.Math.Cos(rad50) + eTan * System.Math.Sin(rad50)).UnitizeOrDefault(cross);
+
+            s2Samples[i] = new EdgeSample(u, new Vec3(x2, y2, z2), eTan, cross, normal,
+                KappaEE: 0.008, KappaEC: 0.0, KappaCC: -0.016, HasSurface: true, CrossCurvatureRate: 0.0, IsoCrossDirection: skewedIso);
+            s2WithoutIso[i] = s2Samples[i] with { IsoCrossDirection = null };
+        }
+
+        var side1 = new EdgeBoundaryInput { Samples = s1Samples };
+        var side2WithIso = new EdgeBoundaryInput { Samples = s2Samples, UntrimmedStrip = null };
+        var side2NoIso = new EdgeBoundaryInput { Samples = s2WithoutIso, UntrimmedStrip = null };
+
+        var p = new BlendParameters
+        {
+            Side1Continuity = ContinuityOrder.G0,
+            Side2Continuity = ContinuityOrder.G2,
+            BlendControl = BlendControlMode.FormFactor,
+            UnifiedFormFactor = 1.0,
+            StartAlign = EdgeAlignMode.ConnectEnds,
+            EndAlign = EdgeAlignMode.ConnectEnds,
+            ExplicitControl = true,
+            UDegree = 5,
+            USpans = 1,
+            VDegree = 3,
+            VSpans = 1,
+            FairingWeight = 0.0
+        };
+
+        var resWithIso = SingleSpanBlendSolver.Solve(side1, side2WithIso, p);
+        var resNoIso = SingleSpanBlendSolver.Solve(side1, side2NoIso, p);
+
+        // 1. Zero COS UV-iso leakage in FormFactor + Connect mode.
+        int uCount = resWithIso.Surface.UCount;
+        int vCount = resWithIso.Surface.VCount;
+        Assert.Equal(6, uCount);
+        Assert.Equal(4, vCount);
+        for (int i = 0; i < uCount; i++)
+        {
+            for (int j = 0; j < vCount; j++)
+            {
+                double diff = Vec3.Distance(resWithIso.Surface.ControlPoints[i, j], resNoIso.Surface.ControlPoints[i, j]);
+                Assert.True(diff < 1e-12, $"IsoCrossDirection leaked in FormFactor+Connect at ({i},{j}): diff={diff}");
+            }
+        }
+
+        // 2. Smooth radiating interior columns without kink or zigzag across S2 Row 0 (v=3), Row 1 (v=2), Row 2 (v=1).
+        var cps = resWithIso.Surface.ControlPoints;
+        for (int row = 1; row <= 3; row++)
+        {
+            double minDx = double.PositiveInfinity;
+            double maxDx = 0.0;
+            for (int i = 1; i < uCount; i++)
+            {
+                double dx = cps[i, row].X - cps[i - 1, row].X;
+                Assert.True(dx > 1.0, $"Row {row} CV {i - 1}->{i} kinked/bunched: dx={dx:F4}");
+                if (dx < minDx) minDx = dx;
+                if (dx > maxDx) maxDx = dx;
+            }
+            Assert.True(minDx / maxDx > 0.5, $"Row {row} uneven spacing: minDx={minDx:F3}, maxDx={maxDx:F3}");
+        }
+
+        // Verify straight radiating columns between S2 Row 0->1 and Row 1->2 (no interior column bend/kink).
+        for (int i = 0; i < uCount; i++)
+        {
+            Vec3 leg01 = (cps[i, 2] - cps[i, 3]).UnitizeOrDefault(-Vec3.YAxis);
+            Vec3 leg12 = (cps[i, 1] - cps[i, 2]).UnitizeOrDefault(-Vec3.YAxis);
+            double colAngleDeg = Vec3.AngleDegrees(leg01, leg12);
+            Assert.True(colAngleDeg < 12.0, $"Column {i} kinked between S2 Row0->1 and Row1->2: {colAngleDeg:F2} deg");
+        }
+
+        // 3. Class-A G0/G1/G2 continuity.
+        Assert.True(resWithIso.Side1Metrics.MaxPositionError < 0.01, $"S1 G0={resWithIso.Side1Metrics.MaxPositionError}");
+        Assert.True(resWithIso.Side2Metrics.MaxPositionError < 0.01, $"S2 G0={resWithIso.Side2Metrics.MaxPositionError}");
+        Assert.True(resWithIso.Side2Metrics.MaxTangentAngleDeg < 0.05, $"S2 G1={resWithIso.Side2Metrics.MaxTangentAngleDeg}");
+        Assert.True(resWithIso.Side2Metrics.MaxCurvatureAliasError < 0.02, $"S2 G2={resWithIso.Side2Metrics.MaxCurvatureAliasError}");
     }
 }

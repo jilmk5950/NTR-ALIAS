@@ -200,6 +200,18 @@ public sealed class AlignHistoryHandler : IFeatureHistoryHandler
             return null;
 
         var first = def.MasterSegments[0];
+        if (first.Kind == AlignMasterKind.ProjectedSurface)
+        {
+            var targetIds = new List<Guid>(def.MasterSegments.Count);
+            var seen = new HashSet<Guid>();
+            foreach (var m in def.MasterSegments)
+            {
+                if (m.ObjectId != Guid.Empty && seen.Add(m.ObjectId))
+                    targetIds.Add(m.ObjectId);
+            }
+            return targetIds.Count > 0 ? AlignMasterSpec.FromProjectedTargets(targetIds) : null;
+        }
+
         if (first.Kind == AlignMasterKind.SurfaceIsoparm)
         {
             return AlignMasterSpec.FromIsoparm(
@@ -280,7 +292,15 @@ public sealed class AlignHistoryHandler : IFeatureHistoryHandler
         if (!initialized)
             return false;
 
-        if (!service.TrySolve(def.Parameters, out var output) || output is null || !output.Success)
+        Vector3d? resolvedVec = null;
+        if (def.Parameters.AlignmentType == SurfaceAlignmentType.Project ||
+            (def.Parameters.AlignmentType == SurfaceAlignmentType.Edge && def.Parameters.VectorConstraint))
+        {
+            if (AlignVectorHelper.TryResolveVector(doc, null, def.Parameters.VectorSpec, out Vector3d vec, preferSavedViewDirection: true))
+                resolvedVec = vec;
+        }
+
+        if (!service.TrySolve(def.Parameters, resolvedVec, out var output) || output is null || !output.Success)
         {
             output?.Dispose();
             return false;

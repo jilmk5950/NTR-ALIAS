@@ -1943,4 +1943,915 @@ public sealed class AlignSolverTests
         Assert.True(ratio > minToMaxRatioThreshold,
             $"Row {row} interior CVs bunched: minSeg={minSeg:F3}, maxSeg={maxSeg:F3}, ratio={ratio:F3} <= {minToMaxRatioThreshold}");
     }
+
+    // -------------------------------------------------------------------------
+    // P1-A: Edge + Vector Constraint & Surface Project Tests
+    // -------------------------------------------------------------------------
+
+    /// <summary>
+    /// Builds an interior-projected style AlignMasterBoundary (UntrimmedStrip == null, HasSurface == true)
+    /// along a doubly-curved polynomial surface z(x, y) = a*x^2 + b*y^2 + c*y^3 + d*x*y at y = y0.
+    /// </summary>
+    private static AlignMasterBoundary CreateAnalyticSurfaceInteriorMaster(
+        double x0,
+        double x1,
+        double y0,
+        double a,
+        double b,
+        double c,
+        double d,
+        int sampleCount = 65)
+    {
+        var samples = new EdgeSample[sampleCount];
+        for (int k = 0; k < sampleCount; k++)
+        {
+            double u = (double)k / (sampleCount - 1);
+            double x = x0 + (x1 - x0) * u;
+            double y = y0;
+
+            double z = a * x * x + b * y * y + c * y * y * y + d * x * y;
+            double zx = 2 * a * x + d * y;
+            double zy = 2 * b * y + 3 * c * y * y + d * x;
+            double zxx = 2 * a;
+            double zxy = d;
+            double zyy = 2 * b + 6 * c * y;
+            double zyyy = 6 * c;
+
+            Vec3 su = new(1.0, 0.0, zx);
+            Vec3 sv = new(0.0, 1.0, zy);
+            Vec3 suu = new(0.0, 0.0, zxx);
+            Vec3 suv = new(0.0, 0.0, zxy);
+            Vec3 svv = new(0.0, 0.0, zyy);
+            Vec3 svvv = new(0.0, 0.0, zyyy);
+
+            var frame = SurfaceDifferentialFrame.FromPartials(
+                su, sv, suu, suv, svv, Vec3.Zero, Vec3.Zero, Vec3.Zero, svvv,
+                edgeTangent: su.UnitizeOrDefault(Vec3.XAxis),
+                outwardCrossTangent: sv.UnitizeOrDefault(Vec3.YAxis));
+
+            double rate = frame.NormalCurvatureRateAlong(frame.OutwardCrossTangent);
+
+            samples[k] = new EdgeSample(
+                NormalizedU: u,
+                Position: new Vec3(x, y, z),
+                EdgeTangent: frame.EdgeTangent,
+                CrossTangent: frame.OutwardCrossTangent,
+                SurfaceNormal: frame.SurfaceNormal,
+                KappaEE: frame.KappaEE,
+                KappaEC: frame.KappaEC,
+                KappaCC: frame.KappaCC,
+                HasSurface: true,
+                CrossCurvatureRate: rate);
+        }
+
+        return new AlignMasterBoundary
+        {
+            Samples = samples,
+            UntrimmedStrip = null,
+            HasSurface = true
+        };
+    }
+
+    [Fact]
+    public void EdgePlusVector_WorldZ_G1_PreservesRow1XYProjectionExactly()
+    {
+        var master = CreateAnalyticSurfaceInteriorMaster(0.0, 10.0, 0.0, a: 0.015, b: 0.025, c: 0.002, d: 0.005);
+        var input = CreateGridSurface(3, 2, 3, 1, x0: 0.0, x1: 10.0, y0: 0.0, y1: 8.0,
+            zFunc: (u, v) => 0.4 + 0.3 * v - 0.1 * u);
+
+        var result = AlignSolver.Solve(
+            input,
+            SurfaceBoundarySide.SouthVMin,
+            master,
+            new AlignParameters
+            {
+                AlignmentType = SurfaceAlignmentType.Edge,
+                VectorConstraint = true,
+                VectorSpec = new AlignVectorSpec(Mode: AlignVectorMode.Z),
+                Continuity = ContinuityOrder.G1,
+                ExplicitControl = true
+            },
+            resolvedConstraintVector: Vec3.ZAxis);
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.False(result.UsedExactRegimeA);
+        Assert.True(result.Diagnostics!.Metrics.MaxPositionError < 5e-4, $"G0={result.Diagnostics.Metrics.MaxPositionError}");
+        Assert.True(result.Diagnostics.Metrics.MaxTangentAngleDeg < 0.02, $"G1={result.Diagnostics.Metrics.MaxTangentAngleDeg}");
+
+        // Row 1 XY coordinates must remain invariant to < 1e-9!
+        var solved = result.Surface!;
+        for (int i = 0; i < solved.UCount; i++)
+        {
+            Assert.True(System.Math.Abs(solved.ControlPoints[i, 1].X - input.ControlPoints[i, 1].X) < 1e-9);
+            Assert.True(System.Math.Abs(solved.ControlPoints[i, 1].Y - input.ControlPoints[i, 1].Y) < 1e-9);
+        }
+    }
+
+    [Fact]
+    public void EdgePlusVector_WorldZ_G2_PreservesRow1And2XYProjectionExactly()
+    {
+        var master = CreateAnalyticSurfaceInteriorMaster(0.0, 10.0, 0.0, a: 0.012, b: 0.03, c: 0.003, d: -0.004);
+        var input = CreateGridSurface(4, 2, 4, 1, x0: 0.0, x1: 10.0, y0: 0.0, y1: 9.0,
+            zFunc: (u, v) => 0.5 + 0.2 * u - 0.15 * v * v);
+
+        var result = AlignSolver.Solve(
+            input,
+            SurfaceBoundarySide.SouthVMin,
+            master,
+            new AlignParameters
+            {
+                AlignmentType = SurfaceAlignmentType.Edge,
+                VectorConstraint = true,
+                VectorSpec = new AlignVectorSpec(Mode: AlignVectorMode.Z),
+                Continuity = ContinuityOrder.G2,
+                ExplicitControl = true
+            },
+            resolvedConstraintVector: Vec3.ZAxis);
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.True(result.Diagnostics!.Metrics.MaxPositionError < 1e-5);
+        Assert.True(result.Diagnostics.Metrics.MaxTangentAngleDeg < 1e-3);
+        Assert.True(result.Diagnostics.Metrics.MaxCurvatureAliasError < 1e-3);
+
+        var solved = result.Surface!;
+        for (int r = 1; r <= 2; r++)
+        {
+            for (int i = 0; i < solved.UCount; i++)
+            {
+                Assert.True(System.Math.Abs(solved.ControlPoints[i, r].X - input.ControlPoints[i, r].X) < 1e-9);
+                Assert.True(System.Math.Abs(solved.ControlPoints[i, r].Y - input.ControlPoints[i, r].Y) < 1e-9);
+            }
+        }
+    }
+
+    [Fact]
+    public void EdgePlusVector_WorldZ_G3_PreservesRow1To3XYProjectionExactly()
+    {
+        var master = CreateAnalyticSurfaceInteriorMaster(0.0, 10.0, 0.0, a: 0.01, b: 0.025, c: 0.004, d: 0.003);
+        var input = CreateGridSurface(5, 2, 5, 1, x0: 0.0, x1: 10.0, y0: 0.0, y1: 10.0,
+            zFunc: (u, v) => 0.3 + 0.15 * u + 0.1 * v * v);
+
+        var result = AlignSolver.Solve(
+            input,
+            SurfaceBoundarySide.SouthVMin,
+            master,
+            new AlignParameters
+            {
+                AlignmentType = SurfaceAlignmentType.Edge,
+                VectorConstraint = true,
+                VectorSpec = new AlignVectorSpec(Mode: AlignVectorMode.Z),
+                Continuity = ContinuityOrder.G3,
+                ExplicitControl = true
+            },
+            resolvedConstraintVector: Vec3.ZAxis);
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.True(result.Diagnostics!.Metrics.MaxPositionError < 1e-5);
+        Assert.True(result.Diagnostics.Metrics.MaxTangentAngleDeg < 1e-3);
+        Assert.True(result.Diagnostics.Metrics.MaxCurvatureAliasError < 1e-3);
+        Assert.True(result.Diagnostics.Metrics.MaxCurvatureRateError < 2e-3);
+
+        var solved = result.Surface!;
+        for (int r = 1; r <= 3; r++)
+        {
+            for (int i = 0; i < solved.UCount; i++)
+            {
+                Assert.True(System.Math.Abs(solved.ControlPoints[i, r].X - input.ControlPoints[i, r].X) < 1e-9);
+                Assert.True(System.Math.Abs(solved.ControlPoints[i, r].Y - input.ControlPoints[i, r].Y) < 1e-9);
+            }
+        }
+    }
+
+    [Fact]
+    public void EdgePlusVector_ObliqueVector_G3_PreservesPerpendicular2DSilhouetteExactly()
+    {
+        Vec3 obliqueD = new Vec3(0.25, -0.30, 1.0).UnitizeOrDefault(Vec3.ZAxis);
+        var master = CreateAnalyticSurfaceInteriorMaster(0.0, 10.0, 0.0, a: 0.012, b: 0.02, c: 0.003, d: -0.002);
+        var input = CreateGridSurface(5, 2, 5, 1, x0: 0.0, x1: 10.0, y0: 0.0, y1: 10.0,
+            zFunc: (u, v) => 0.6 - 0.2 * v);
+
+        var result = AlignSolver.Solve(
+            input,
+            SurfaceBoundarySide.SouthVMin,
+            master,
+            new AlignParameters
+            {
+                AlignmentType = SurfaceAlignmentType.Edge,
+                VectorConstraint = true,
+                VectorSpec = new AlignVectorSpec(Mode: AlignVectorMode.Picked, CustomDirection: obliqueD),
+                Continuity = ContinuityOrder.G3,
+                ExplicitControl = true
+            },
+            resolvedConstraintVector: obliqueD);
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.True(result.Diagnostics!.Metrics.MaxTangentAngleDeg < 1e-3);
+        Assert.True(result.Diagnostics.Metrics.MaxCurvatureAliasError < 1e-3);
+        Assert.True(result.Diagnostics.Metrics.MaxCurvatureRateError < 2e-3);
+
+        // Displacement of every CV in Rows 1..3 must be strictly collinear with obliqueD: ||delta x d|| < 1e-9!
+        var solved = result.Surface!;
+        for (int r = 1; r <= 3; r++)
+        {
+            for (int i = 0; i < solved.UCount; i++)
+            {
+                Vec3 delta = solved.ControlPoints[i, r] - input.ControlPoints[i, r];
+                double perpErr = Vec3.Cross(delta, obliqueD).Length;
+                Assert.True(perpErr < 1e-9, $"Row {r}, CV {i} drifted {perpErr} perpendicular to constraint vector.");
+            }
+        }
+    }
+
+    [Fact]
+    public void EdgePlusVector_RationalWeightedSurface_G2_PreservesSilhouetteAndWeights()
+    {
+        var master = CreateAnalyticSurfaceInteriorMaster(0.0, 10.0, 0.0, a: 0.01, b: 0.02, c: 0.0, d: 0.0);
+        var input = CreateGridSurface(3, 2, 3, 1, x0: 0.0, x1: 10.0, y0: 0.0, y1: 8.0,
+            zFunc: (u, v) => 0.35 + 0.2 * v,
+            weightFunc: (i, j) => 1.0 + 0.12 * System.Math.Sin(i + j));
+
+        var result = AlignSolver.Solve(
+            input,
+            SurfaceBoundarySide.SouthVMin,
+            master,
+            new AlignParameters
+            {
+                AlignmentType = SurfaceAlignmentType.Edge,
+                VectorConstraint = true,
+                VectorSpec = new AlignVectorSpec(Mode: AlignVectorMode.Z),
+                Continuity = ContinuityOrder.G2,
+                ExplicitControl = true
+            },
+            resolvedConstraintVector: Vec3.ZAxis);
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.True(result.Surface!.IsRational);
+        Assert.True(result.Diagnostics!.Metrics.MaxTangentAngleDeg < 0.05, $"Rational G1={result.Diagnostics.Metrics.MaxTangentAngleDeg}");
+        Assert.True(result.Diagnostics.Metrics.MaxCurvatureAliasError < 0.02, $"Rational G2={result.Diagnostics.Metrics.MaxCurvatureAliasError}");
+
+        for (int r = 1; r <= 2; r++)
+        {
+            for (int i = 0; i < result.Surface.UCount; i++)
+            {
+                Assert.True(System.Math.Abs(result.Surface.ControlPoints[i, r].X - input.ControlPoints[i, r].X) < 1e-9);
+                Assert.True(System.Math.Abs(result.Surface.ControlPoints[i, r].Y - input.ControlPoints[i, r].Y) < 1e-9);
+                Assert.Equal(input.Weights![i, r], result.Surface.Weights![i, r], 12);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(SurfaceBoundarySide.SouthVMin)]
+    [InlineData(SurfaceBoundarySide.NorthVMax)]
+    [InlineData(SurfaceBoundarySide.WestUMin)]
+    [InlineData(SurfaceBoundarySide.EastUMax)]
+    public void EdgePlusVector_AllFourBoundarySides_PreservesRow1And2XYProjection(SurfaceBoundarySide side)
+    {
+        var input = CreateGridSurface(3, 2, 3, 2, x0: 0.0, x1: 10.0, y0: 0.0, y1: 10.0,
+            zFunc: (u, v) => 0.25 + 0.15 * u - 0.1 * v);
+
+        // Build a geometrically consistent planar tilted master along the selected input boundary side
+        // (points lie strictly on the plane with normal nMaster: nMaster . (P - P0) = 0).
+        var canonical = AlignCanonicalizer.ToCanonical(input, side, out _);
+        const int sampleCount = 33;
+        var samples = new EdgeSample[sampleCount];
+        Vec3 nMaster = new Vec3(0.08, -0.10, 1.0).UnitizeOrDefault(Vec3.ZAxis);
+        for (int k = 0; k < sampleCount; k++)
+        {
+            double u = (double)k / (sampleCount - 1);
+            BSplineBasis.EvaluateSurfaceRational(canonical, u, 0.0, out Vec3 pRaw, out Vec3 su, out Vec3 sv, out _, out _, out _);
+            double zPlane = (-nMaster.X * pRaw.X - nMaster.Y * pRaw.Y) / nMaster.Z;
+            Vec3 p = new(pRaw.X, pRaw.Y, zPlane);
+            Vec3 eTan = new Vec3(su.X, su.Y, (-nMaster.X * su.X - nMaster.Y * su.Y) / nMaster.Z).UnitizeOrDefault(Vec3.XAxis);
+            Vec3 cross = Vec3.Cross(nMaster, eTan).UnitizeOrDefault(Vec3.YAxis);
+            if (Vec3.Dot(cross, sv) < 0.0) cross = -cross;
+            samples[k] = new EdgeSample(u, p, eTan, cross, nMaster, 0.0, 0.0, 0.0, true, 0.0);
+        }
+        var master = new AlignMasterBoundary { Samples = samples, HasSurface = true };
+
+        var result = AlignSolver.Solve(
+            input,
+            side,
+            master,
+            new AlignParameters
+            {
+                AlignmentType = SurfaceAlignmentType.Edge,
+                VectorConstraint = true,
+                VectorSpec = new AlignVectorSpec(Mode: AlignVectorMode.Z),
+                Continuity = ContinuityOrder.G2,
+                ExplicitControl = true
+            },
+            resolvedConstraintVector: Vec3.ZAxis);
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.True(result.Diagnostics!.Metrics.MaxTangentAngleDeg < 1e-3);
+
+        var solvedCanon = AlignCanonicalizer.ToCanonical(result.Surface!, side, out _);
+        for (int r = 1; r <= 2; r++)
+        {
+            for (int i = 0; i < solvedCanon.UCount; i++)
+            {
+                Assert.True(System.Math.Abs(solvedCanon.ControlPoints[i, r].X - canonical.ControlPoints[i, r].X) < 1e-9);
+                Assert.True(System.Math.Abs(solvedCanon.ControlPoints[i, r].Y - canonical.ControlPoints[i, r].Y) < 1e-9);
+            }
+        }
+    }
+
+    [Fact]
+    public void EdgePlusVector_NormalMode_G3_MovesStrictlyAlongGrevilleNormals()
+    {
+        var master = CreateAnalyticSurfaceInteriorMaster(0.0, 10.0, 0.0, a: 0.015, b: 0.025, c: 0.003, d: 0.004);
+        var input = CreateGridSurface(5, 2, 5, 1, x0: 0.0, x1: 10.0, y0: 0.0, y1: 10.0,
+            zFunc: (u, v) => 0.4 + 0.1 * v);
+
+        var result = AlignSolver.Solve(
+            input,
+            SurfaceBoundarySide.SouthVMin,
+            master,
+            new AlignParameters
+            {
+                AlignmentType = SurfaceAlignmentType.Edge,
+                VectorConstraint = true,
+                VectorSpec = new AlignVectorSpec(Mode: AlignVectorMode.Normal),
+                Continuity = ContinuityOrder.G3,
+                PositionInfluence = 1.0,
+                ExplicitControl = true
+            },
+            resolvedConstraintVector: null);
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Empty(result.Warnings);
+        Assert.True(result.Diagnostics!.Metrics.MaxTangentAngleDeg < 1e-3);
+        Assert.True(result.Diagnostics.Metrics.MaxCurvatureAliasError < 1e-3);
+        Assert.True(result.Diagnostics.Metrics.MaxCurvatureRateError < 2e-3);
+
+        // Verify each CV in Rows 1..3 moved strictly along its local master Greville normal.
+        var solved = result.Surface!;
+        var grevilleU = BSplineBasis.ComputeGrevilleAbscissae(input.UCount, input.UDegree, input.UKnots);
+        for (int r = 1; r <= 3; r++)
+        {
+            for (int i = 0; i < solved.UCount; i++)
+            {
+                Vec3 nG = master.EvaluateAt(grevilleU[i]).SurfaceNormal;
+                Vec3 delta = solved.ControlPoints[i, r] - input.ControlPoints[i, r];
+                Assert.True(Vec3.Cross(delta, nG).Length < 1e-8);
+            }
+        }
+    }
+
+    [Fact]
+    public void EdgePlusVector_GrazingVectorNearlyParallelToTangentPlane_EmitsWarningAndStaysFinite()
+    {
+        // Flat XY master (normal = +Z); constraint vector is nearly horizontal (d · n = 0.02 < 0.08).
+        var master = CreateAnalyticSurfaceInteriorMaster(0.0, 10.0, 0.0, a: 0.0, b: 0.0, c: 0.0, d: 0.0);
+        var input = CreateGridSurface(3, 1, 3, 1, x0: 0.0, x1: 10.0, y0: 0.0, y1: 8.0,
+            zFunc: (u, v) => 0.2 * v);
+        Vec3 grazingD = new Vec3(0.0, 0.9998, 0.02).UnitizeOrDefault(Vec3.YAxis);
+
+        var result = AlignSolver.Solve(
+            input,
+            SurfaceBoundarySide.SouthVMin,
+            master,
+            new AlignParameters
+            {
+                AlignmentType = SurfaceAlignmentType.Edge,
+                VectorConstraint = true,
+                VectorSpec = new AlignVectorSpec(Mode: AlignVectorMode.Picked, CustomDirection: grazingD),
+                Continuity = ContinuityOrder.G2,
+                ExplicitControl = true
+            },
+            resolvedConstraintVector: grazingD);
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Contains(result.Warnings, w => w.Contains("nearly parallel", StringComparison.OrdinalIgnoreCase));
+        for (int i = 0; i < result.Surface!.UCount; i++)
+            for (int j = 0; j < result.Surface.VCount; j++)
+                Assert.True(result.Surface.ControlPoints[i, j].IsFinite);
+    }
+
+    [Fact]
+    public void EdgePlusVector_PickedUnsetVector_EmitsPickWarningAndFallsBackSafely()
+    {
+        var master = CreateAnalyticSurfaceInteriorMaster(0.0, 10.0, 0.0, a: 0.01, b: 0.02, c: 0.0, d: 0.0);
+        var input = CreateGridSurface(4, 1, 4, 1, x0: 0.0, x1: 10.0, y0: 0.0, y1: 8.0,
+            zFunc: (u, v) => 0.5 + 0.1 * v);
+
+        var result = AlignSolver.Solve(
+            input,
+            SurfaceBoundarySide.SouthVMin,
+            master,
+            new AlignParameters
+            {
+                AlignmentType = SurfaceAlignmentType.Edge,
+                VectorConstraint = true,
+                VectorSpec = new AlignVectorSpec(Mode: AlignVectorMode.Picked),
+                Continuity = ContinuityOrder.G2,
+                ExplicitControl = true
+            },
+            resolvedConstraintVector: null);
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Contains(result.Warnings, w => w.Contains("No picked vector set yet", StringComparison.OrdinalIgnoreCase));
+        Assert.True(result.Diagnostics!.Metrics.MaxCurvatureAliasError < 1e-3);
+    }
+
+    [Fact]
+    public void EdgePlusVector_ExplicitControlFalse_BypassesRegimeAAndPreservesSilhouette()
+    {
+        // Even with an exact untrimmed master strip and ExplicitControl = false, Edge+Vector must bypass Regime A.
+        var masterSurf = CreateGridSurface(3, 1, 3, 1, x0: 0.0, x1: 10.0, y0: 0.0, y1: -8.0,
+            zFunc: (u, v) => 0.25 * v * v);
+        var master = BuildMasterFromSurfaceV0(masterSurf, includeStrip: true);
+        var input = CreateGridSurface(3, 1, 3, 1, x0: 0.0, x1: 10.0, y0: 0.0, y1: 8.0,
+            zFunc: (u, v) => 0.3 * v);
+
+        var result = AlignSolver.Solve(
+            input,
+            SurfaceBoundarySide.SouthVMin,
+            master,
+            new AlignParameters
+            {
+                AlignmentType = SurfaceAlignmentType.Edge,
+                VectorConstraint = true,
+                VectorSpec = new AlignVectorSpec(Mode: AlignVectorMode.Z),
+                Continuity = ContinuityOrder.G2,
+                ExplicitControl = false
+            },
+            resolvedConstraintVector: Vec3.ZAxis);
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.False(result.UsedExactRegimeA);
+        Assert.True(result.Diagnostics!.Metrics.MaxTangentAngleDeg < 1e-3);
+        Assert.True(result.Diagnostics.Metrics.MaxCurvatureAliasError < 1e-3);
+
+        for (int r = 1; r <= 2; r++)
+        {
+            for (int i = 0; i < result.Surface!.UCount; i++)
+            {
+                Assert.True(System.Math.Abs(result.Surface.ControlPoints[i, r].X - input.ControlPoints[i, r].X) < 1e-9);
+                Assert.True(System.Math.Abs(result.Surface.ControlPoints[i, r].Y - input.ControlPoints[i, r].Y) < 1e-9);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(ContinuityOrder.G0)]
+    [InlineData(ContinuityOrder.G1)]
+    [InlineData(ContinuityOrder.G2)]
+    [InlineData(ContinuityOrder.G3)]
+    public void ProjectMode_PlanarInteriorTarget_ConvergesToMachinePrecision(ContinuityOrder order)
+    {
+        // Tilted planar projected target surface: z(x, y) = 0.2*x - 0.15*y + 1.0 (zero curvature).
+        var master = CreateAnalyticSurfaceInteriorMaster(0.0, 10.0, 2.0, a: 0.0, b: 0.0, c: 0.0, d: 0.0);
+        var input = CreateGridSurface(4, 1, 4, 1, x0: 0.0, x1: 10.0, y0: 2.0, y1: 10.0,
+            zFunc: (u, v) => 2.0 + 0.5 * v - 0.3 * u);
+
+        var result = AlignSolver.Solve(
+            input,
+            SurfaceBoundarySide.SouthVMin,
+            master,
+            new AlignParameters
+            {
+                AlignmentType = SurfaceAlignmentType.Project,
+                Continuity = order,
+                ShrinkToFit = false,
+                NoCos = true
+            });
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.False(result.UsedExactRegimeA);
+        Assert.True(result.Diagnostics!.Metrics.MaxPositionError < 1e-8);
+        if (order >= ContinuityOrder.G1)
+            Assert.True(result.Diagnostics.Metrics.MaxTangentAngleDeg < 1e-6);
+        if (order >= ContinuityOrder.G2)
+            Assert.True(result.Diagnostics.Metrics.MaxCurvatureAbsoluteError < 1e-6);
+        if (order >= ContinuityOrder.G3)
+            Assert.True(result.Diagnostics.Metrics.MaxCurvatureRateError < 1e-5);
+    }
+
+    [Fact]
+    public void ProjectMode_CylindricalInteriorTarget_G2AndG3_MatchesExactNormalCurvatureAndRate()
+    {
+        // Cylindrical target along X: z(x, y) = R*(cos(y/R) - 1) around y = 0 => exact normal curvature -1/R along Y.
+        double radius = 25.0;
+        const int sampleCount = 65;
+        var samples = new EdgeSample[sampleCount];
+        for (int k = 0; k < sampleCount; k++)
+        {
+            double u = (double)k / (sampleCount - 1);
+            double x = 10.0 * u;
+            samples[k] = new EdgeSample(
+                NormalizedU: u,
+                Position: new Vec3(x, 0.0, 0.0),
+                EdgeTangent: Vec3.XAxis,
+                CrossTangent: Vec3.YAxis,
+                SurfaceNormal: Vec3.ZAxis,
+                KappaEE: 0.0,
+                KappaEC: 0.0,
+                KappaCC: -1.0 / radius,
+                HasSurface: true,
+                CrossCurvatureRate: 0.0);
+        }
+        var master = new AlignMasterBoundary { Samples = samples, HasSurface = true };
+        var input = CreateGridSurface(4, 1, 5, 1, x0: 0.0, x1: 10.0, y0: 0.0, y1: 8.0,
+            zFunc: (u, v) => 1.2 + 0.1 * u);
+
+        var result = AlignSolver.Solve(
+            input,
+            SurfaceBoundarySide.SouthVMin,
+            master,
+            new AlignParameters
+            {
+                AlignmentType = SurfaceAlignmentType.Project,
+                Continuity = ContinuityOrder.G3
+            });
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.True(result.Diagnostics!.Metrics.MaxPositionError < 1e-8);
+        Assert.True(result.Diagnostics.Metrics.MaxTangentAngleDeg < 1e-6);
+        Assert.True(result.Diagnostics.Metrics.MaxCurvatureAliasError < 1e-5);
+        Assert.True(result.Diagnostics.Metrics.MaxCurvatureRateError < 1e-4);
+    }
+
+    [Fact]
+    public void ProjectMode_DoublyCurvedArchTarget_G3_WithPartialSubDomain_MatchesSmoothly()
+    {
+        var master = CreateAnalyticSurfaceInteriorMaster(0.0, 12.0, 1.0, a: -0.02, b: 0.03, c: 0.004, d: -0.005);
+        var input = CreateGridSurface(5, 2, 5, 1, x0: 2.0, x1: 10.0, y0: 1.0, y1: 9.0,
+            zFunc: (u, v) => 0.8 + 0.2 * v);
+
+        var result = AlignSolver.Solve(
+            input,
+            SurfaceBoundarySide.SouthVMin,
+            master,
+            new AlignParameters
+            {
+                AlignmentType = SurfaceAlignmentType.Project,
+                Continuity = ContinuityOrder.G3,
+                Partial = true,
+                PartialStart = 0.15,
+                PartialEnd = 0.85,
+                ShrinkToFit = true
+            });
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.True(result.Diagnostics!.Metrics.MaxPositionError < 1e-4);
+        Assert.True(result.Diagnostics.Metrics.MaxTangentAngleDeg < 0.05);
+        Assert.True(result.Diagnostics.Metrics.MaxCurvatureAliasError < 0.01);
+        Assert.True(result.Diagnostics.Metrics.MaxCurvatureRateError < 0.005);
+    }
+
+    [Fact]
+    public void ProjectMode_IgnoresStaleEdgeSkewAndTangentBalance()
+    {
+        var master = CreateAnalyticSurfaceInteriorMaster(0.0, 10.0, 0.0, a: 0.01, b: 0.02, c: 0.0, d: 0.0);
+        var input = CreateGridSurface(4, 1, 4, 1, x0: 0.0, x1: 10.0, y0: 0.0, y1: 8.0,
+            zFunc: (u, v) => 0.3 + 0.1 * v);
+
+        var cleanProj = AlignSolver.Solve(input, SurfaceBoundarySide.SouthVMin, master, new AlignParameters
+        {
+            AlignmentType = SurfaceAlignmentType.Project,
+            Continuity = ContinuityOrder.G2
+        });
+        var staleEdgePropsProj = AlignSolver.Solve(input, SurfaceBoundarySide.SouthVMin, master, new AlignParameters
+        {
+            AlignmentType = SurfaceAlignmentType.Project,
+            Continuity = ContinuityOrder.G2,
+            StartOuterEdge = AlignOuterEdgeMode.Skew,
+            EndOuterEdge = AlignOuterEdgeMode.Skew,
+            StartSkewAngleDeg = 35.0,
+            EndSkewAngleDeg = -35.0,
+            TangentBalance = true
+        });
+
+        Assert.True(cleanProj.Success && staleEdgePropsProj.Success);
+        for (int i = 0; i < cleanProj.Surface!.UCount; i++)
+            for (int j = 0; j < cleanProj.Surface.VCount; j++)
+                Assert.True(Vec3.Distance(cleanProj.Surface.ControlPoints[i, j], staleEdgePropsProj.Surface!.ControlPoints[i, j]) < 1e-12);
+    }
+
+    [Fact]
+    public void AlignParameters_P1ADefaults_AreBackwardsCompatible()
+    {
+        var p = new AlignParameters();
+        Assert.Equal(SurfaceAlignmentType.Edge, p.AlignmentType);
+        Assert.False(p.VectorConstraint);
+        Assert.Equal(AlignVectorMode.View, p.VectorSpec.Mode);
+        Assert.False(p.ShrinkToFit);
+        Assert.False(p.NoCos);
+        Assert.True(p.ExtendCos);
+    }
+
+    [Fact]
+    public void HighDegree9_MultiSegmentG1KinkedMaster_FairingZero_NoZigzagOrExplosion()
+    {
+        // Multi-segment G1 master with a sharp curvature jump at midpoint u = 0.5 (kink in 2nd derivative)
+        // aligned at Deg 9 / 1sp (4x10 CVs) with user FairingWeight = 0.0:
+        // Direct CV-column prior + degree-adaptive D2 auto-fairing must keep Rows 0, 1, 2 strictly monotone along X!
+        const int sampleCount = 65;
+        var samples = new EdgeSample[sampleCount];
+        for (int k = 0; k < sampleCount; k++)
+        {
+            double u = (double)k / (sampleCount - 1);
+            double x = 20.0 * u;
+            // Piecewise smooth G1 curve in XZ with curvature jump at u = 0.5 (x = 10).
+            double z = u <= 0.5
+                ? 0.01 * x * x
+                : 1.0 + 0.2 * (x - 10.0) - 0.015 * (x - 10.0) * (x - 10.0);
+            double zx = u <= 0.5
+                ? 0.02 * x
+                : 0.2 - 0.03 * (x - 10.0);
+            double kappaCC = u <= 0.5 ? -0.02 : -0.06; // Step jump in cross curvature across segment seam!
+
+            Vec3 eTan = new Vec3(1.0, 0.0, zx).UnitizeOrDefault(Vec3.XAxis);
+            Vec3 normal = new Vec3(-zx, 0.0, 1.0).UnitizeOrDefault(Vec3.ZAxis);
+            Vec3 cross = Vec3.Cross(normal, eTan).UnitizeOrDefault(Vec3.YAxis);
+
+            samples[k] = new EdgeSample(
+                NormalizedU: u,
+                Position: new Vec3(x, 0.0, z),
+                EdgeTangent: eTan,
+                CrossTangent: cross,
+                SurfaceNormal: normal,
+                KappaEE: u <= 0.5 ? 0.02 : -0.03,
+                KappaEC: 0.0,
+                KappaCC: kappaCC,
+                HasSurface: true,
+                CrossCurvatureRate: 0.0);
+        }
+
+        var master = new AlignMasterBoundary { Samples = samples, UntrimmedStrip = null, HasSurface = true };
+        var input = CreateGridSurface(3, 1, 3, 1, x0: 0.0, x1: 20.0, y0: 0.0, y1: 12.0,
+            zFunc: (u, v) => 0.5 + 0.1 * v);
+
+        var result = AlignSolver.Solve(input, SurfaceBoundarySide.SouthVMin, master, new AlignParameters
+        {
+            Continuity = ContinuityOrder.G2,
+            ExplicitControl = true,
+            ExplicitUDegree = 9,
+            ExplicitUSpans = 1,
+            ExplicitVDegree = 3,
+            ExplicitVSpans = 1,
+            FairingWeight = 0.0,
+            PositionInfluence = 0.0
+        });
+
+        Assert.True(result.Success, result.ErrorMessage);
+        var surf = result.Surface!;
+        Assert.Equal(9, surf.UDegree);
+        Assert.Equal(10, surf.UCount);
+
+        // Verify Rows 0, 1, 2 progress strictly monotonically along X with NO Runge zigzagging or CV explosion!
+        for (int r = 0; r <= 2; r++)
+        {
+            for (int i = 1; i < surf.UCount; i++)
+            {
+                double dx = surf.ControlPoints[i, r].X - surf.ControlPoints[i - 1, r].X;
+                Assert.True(dx > 0.25, $"Row {r} CV {i - 1}->{i} zigzagged/bunched: dx={dx:F4}");
+                Assert.True(System.Math.Abs(surf.ControlPoints[i, r].Z) < 10.0,
+                    $"Row {r} CV {i} exploded in Z: {surf.ControlPoints[i, r].Z:F4}");
+            }
+        }
+
+        Assert.True(result.Diagnostics!.Metrics.MaxPositionError < 0.05, $"G0={result.Diagnostics.Metrics.MaxPositionError}");
+        // Single-span Deg 9 polynomial across a sharp C1 inflection-reversal curvature jump stays bounded without explosion.
+        Assert.True(result.Diagnostics.Metrics.MaxTangentAngleDeg < 2.0, $"G1={result.Diagnostics.Metrics.MaxTangentAngleDeg}");
+    }
+
+    [Fact]
+    public void Degree5_PosInflZero_FormsStraightRadiatingCvColumns()
+    {
+        var master = CreateAnalyticSurfaceInteriorMaster(0.0, 12.0, 0.0, a: 0.012, b: 0.02, c: 0.002, d: 0.003);
+        var input = CreateGridSurface(5, 1, 3, 1, x0: 0.0, x1: 12.0, y0: 0.0, y1: 10.0,
+            zFunc: (u, v) => 0.3 + 0.1 * v);
+
+        var result = AlignSolver.Solve(input, SurfaceBoundarySide.SouthVMin, master, new AlignParameters
+        {
+            Continuity = ContinuityOrder.G2,
+            ExplicitControl = true,
+            ExplicitUDegree = 5,
+            ExplicitUSpans = 1,
+            ExplicitVDegree = 3,
+            ExplicitVSpans = 1,
+            PositionInfluence = 0.0
+        });
+
+        Assert.True(result.Success, result.ErrorMessage);
+        var surf = result.Surface!;
+        Assert.True(result.Diagnostics!.Metrics.MaxPositionError < 0.01);
+        Assert.True(result.Diagnostics.Metrics.MaxTangentAngleDeg < 0.05);
+        Assert.True(result.Diagnostics.Metrics.MaxCurvatureAliasError < 0.02);
+
+        // Verify even spacing along Rows 0, 1, 2 and straight radiating columns (Row0->Row1 aligned with Row1->Row2).
+        for (int r = 0; r <= 2; r++)
+            AssertEvenRowSpacing(surf, r, minToMaxRatioThreshold: 0.65);
+
+        for (int i = 0; i < surf.UCount; i++)
+        {
+            Vec3 leg01 = (surf.ControlPoints[i, 1] - surf.ControlPoints[i, 0]).UnitizeOrDefault(Vec3.YAxis);
+            Vec3 leg12 = (surf.ControlPoints[i, 2] - surf.ControlPoints[i, 1]).UnitizeOrDefault(Vec3.YAxis);
+            double colAngleDeg = Vec3.AngleDegrees(leg01, leg12);
+            Assert.True(colAngleDeg < 15.0, $"Column {i} kinked between Row0->1 and Row1->2: {colAngleDeg:F2} deg");
+        }
+    }
+
+    [Fact]
+    public void InteriorCos_EdgeAlignWithSkewedIsoCrossDirection_MatchesProjectWithZeroJump()
+    {
+        // Interior COS (UntrimmedStrip == null) whose underlying surface has a heavily skewed IsoCrossDirection (45 deg):
+        // Clicking "Use COS" (Project -> Edge with EdgeAlign) must produce identical CVs (< 1e-3), NOT pull onto skewed UV iso!
+        var baseMaster = CreateAnalyticSurfaceInteriorMaster(0.0, 10.0, 0.0, a: 0.01, b: 0.02, c: 0.0, d: 0.0);
+        var skewedSamples = new EdgeSample[baseMaster.Samples.Length];
+        for (int k = 0; k < baseMaster.Samples.Length; k++)
+        {
+            EdgeSample s = baseMaster.Samples[k];
+            Vec3 skewedIso = (s.CrossTangent * 0.70710678 + s.EdgeTangent * 0.70710678).UnitizeOrDefault(s.CrossTangent);
+            skewedSamples[k] = s with { IsoCrossDirection = skewedIso };
+        }
+        var cosMaster = new AlignMasterBoundary { Samples = skewedSamples, UntrimmedStrip = null, HasSurface = true };
+        var input = CreateGridSurface(3, 1, 3, 1, x0: 0.0, x1: 10.0, y0: 0.0, y1: 8.0,
+            zFunc: (u, v) => 0.4 + 0.1 * v);
+
+        var projRes = AlignSolver.Solve(input, SurfaceBoundarySide.SouthVMin, cosMaster, new AlignParameters
+        {
+            AlignmentType = SurfaceAlignmentType.Project,
+            Continuity = ContinuityOrder.G2,
+            ExplicitControl = true
+        });
+        var edgeCosRes = AlignSolver.Solve(input, SurfaceBoundarySide.SouthVMin, cosMaster, new AlignParameters
+        {
+            AlignmentType = SurfaceAlignmentType.Edge,
+            StartOuterEdge = AlignOuterEdgeMode.EdgeAlign,
+            EndOuterEdge = AlignOuterEdgeMode.EdgeAlign,
+            Continuity = ContinuityOrder.G2,
+            ExplicitControl = true
+        });
+
+        Assert.True(projRes.Success && edgeCosRes.Success);
+        double maxDiff = 0.0;
+        for (int i = 0; i < projRes.Surface!.UCount; i++)
+        {
+            for (int j = 0; j < projRes.Surface.VCount; j++)
+            {
+                double d = Vec3.Distance(projRes.Surface.ControlPoints[i, j], edgeCosRes.Surface!.ControlPoints[i, j]);
+                if (d > maxDiff) maxDiff = d;
+            }
+        }
+        Assert.True(maxDiff < 1e-3, $"Use COS jumped by {maxDiff:F6} mm between Project and Edge (EdgeAlign)!");
+    }
+
+    [Fact]
+    public void CurvedEdge_Skew_PreservesSmoothInteriorFanFlowAndBlendsEndpointDeltas()
+    {
+        // Strongly curved planar S-bow / arched edge in XY (normal = +Z) while the input surface has
+        // parallel +Y columns (so priorSv has large varying angles relative to local CrossTangent(u) along the arc!).
+        // Specifically: master edge is y(u) = 3.0 * sin(pi * u) on x in [0, 12], so local CrossTangent tilts by
+        // ~-38 deg at u=0, 0 deg at u=0.5, and +38 deg at u=1, while priorSv is parallel to +Y (+38 deg at u=0, 0 at u=0.5, -38 at u=1).
+        const int sampleCount = 65;
+        var samples = new EdgeSample[sampleCount];
+        for (int k = 0; k < sampleCount; k++)
+        {
+            double u = (double)k / (sampleCount - 1);
+            double x = 12.0 * u;
+            double y = 3.0 * System.Math.Sin(System.Math.PI * u);
+            double dx = 12.0;
+            double dy = 3.0 * System.Math.PI * System.Math.Cos(System.Math.PI * u);
+            Vec3 eTan = new Vec3(dx, dy, 0.0).UnitizeOrDefault(Vec3.XAxis);
+            Vec3 normal = Vec3.ZAxis;
+            Vec3 cross = Vec3.Cross(normal, eTan).UnitizeOrDefault(Vec3.YAxis);
+            if (cross.Y < 0.0) cross = -cross;
+
+            samples[k] = new EdgeSample(
+                NormalizedU: u,
+                Position: new Vec3(x, y, 0.0),
+                EdgeTangent: eTan,
+                CrossTangent: cross,
+                SurfaceNormal: normal,
+                KappaEE: 0.0,
+                KappaEC: 0.0,
+                KappaCC: 0.0,
+                HasSurface: true,
+                CrossCurvatureRate: 0.0);
+        }
+        var master = new AlignMasterBoundary { Samples = samples, UntrimmedStrip = null, HasSurface = true };
+
+        // Input surface (5x4 CVs) whose columns run straight in +Y (creating natural corner skews at u=0 and u=1).
+        var input = CreateGridSurface(4, 1, 3, 1, x0: 0.0, x1: 12.0, y0: 0.0, y1: 10.0,
+            zFunc: (u, v) => 0.2 * v);
+
+        // Compute natural prior corner angles in master frame at u=0 and u=1.
+        double startNatDeg = System.Math.Atan2(Vec3.Dot(Vec3.YAxis, samples[0].EdgeTangent), Vec3.Dot(Vec3.YAxis, samples[0].CrossTangent)) * (180.0 / System.Math.PI);
+        double endNatDeg = System.Math.Atan2(Vec3.Dot(Vec3.YAxis, samples[^1].EdgeTangent), Vec3.Dot(Vec3.YAxis, samples[^1].CrossTangent)) * (180.0 / System.Math.PI);
+
+        // (a) When StartSkewAngleDeg/EndSkewAngleDeg match the natural corner angles, Skew must match Project identically!
+        var projRes = AlignSolver.Solve(input, SurfaceBoundarySide.SouthVMin, master, new AlignParameters
+        {
+            AlignmentType = SurfaceAlignmentType.Project,
+            Continuity = ContinuityOrder.G2,
+            ExplicitControl = true
+        });
+        var naturalSkewRes = AlignSolver.Solve(input, SurfaceBoundarySide.SouthVMin, master, new AlignParameters
+        {
+            AlignmentType = SurfaceAlignmentType.Edge,
+            StartOuterEdge = AlignOuterEdgeMode.Skew,
+            EndOuterEdge = AlignOuterEdgeMode.Skew,
+            StartSkewAngleDeg = startNatDeg,
+            EndSkewAngleDeg = endNatDeg,
+            Continuity = ContinuityOrder.G2,
+            ExplicitControl = true
+        });
+
+        Assert.True(projRes.Success && naturalSkewRes.Success);
+        double maxMatchDiff = 0.0;
+        for (int i = 0; i < projRes.Surface!.UCount; i++)
+        {
+            for (int j = 0; j < projRes.Surface.VCount; j++)
+            {
+                double d = Vec3.Distance(projRes.Surface.ControlPoints[i, j], naturalSkewRes.Surface!.ControlPoints[i, j]);
+                if (d > maxMatchDiff) maxMatchDiff = d;
+            }
+        }
+        Assert.True(maxMatchDiff < 1e-4, $"Natural-angle Skew diverged from Project by {maxMatchDiff:F6} mm (interior column kink)!");
+
+        // (b) Dialing StartSkew by +15 deg and EndSkew by -15 deg smoothly rotates endpoints while preserving smooth interior columns.
+        double targetStartDeg = startNatDeg + 15.0;
+        double targetEndDeg = endNatDeg - 15.0;
+        var dialSkewRes = AlignSolver.Solve(input, SurfaceBoundarySide.SouthVMin, master, new AlignParameters
+        {
+            AlignmentType = SurfaceAlignmentType.Edge,
+            StartOuterEdge = AlignOuterEdgeMode.Skew,
+            EndOuterEdge = AlignOuterEdgeMode.Skew,
+            StartSkewAngleDeg = targetStartDeg,
+            EndSkewAngleDeg = targetEndDeg,
+            Continuity = ContinuityOrder.G2,
+            ExplicitControl = true
+        });
+
+        Assert.True(dialSkewRes.Success, dialSkewRes.ErrorMessage);
+        var surf = dialSkewRes.Surface!;
+        Assert.True(dialSkewRes.Diagnostics!.Metrics.MaxTangentAngleDeg < 1e-4);
+
+        // Verify both corner departure tangents hit their target Skew angles accurately.
+        BSplineBasis.EvaluateSurfaceRational(surf, 0.0, 0.0, out _, out _, out Vec3 svStart, out _, out _, out _);
+        BSplineBasis.EvaluateSurfaceRational(surf, 1.0, 0.0, out _, out _, out Vec3 svEnd, out _, out _, out _);
+        Vec3 tStart = svStart.ProjectOntoPlane(samples[0].SurfaceNormal).UnitizeOrDefault(Vec3.YAxis);
+        Vec3 tEnd = svEnd.ProjectOntoPlane(samples[^1].SurfaceNormal).UnitizeOrDefault(Vec3.YAxis);
+        double actualStartDeg = System.Math.Atan2(Vec3.Dot(tStart, samples[0].EdgeTangent), Vec3.Dot(tStart, samples[0].CrossTangent)) * (180.0 / System.Math.PI);
+        double actualEndDeg = System.Math.Atan2(Vec3.Dot(tEnd, samples[^1].EdgeTangent), Vec3.Dot(tEnd, samples[^1].CrossTangent)) * (180.0 / System.Math.PI);
+
+        Assert.True(System.Math.Abs(actualStartDeg - targetStartDeg) < 0.5, $"Start skew expected {targetStartDeg:F2}, got {actualStartDeg:F2}");
+        Assert.True(System.Math.Abs(actualEndDeg - targetEndDeg) < 0.5, $"End skew expected {targetEndDeg:F2}, got {actualEndDeg:F2}");
+
+        // Interior columns stay smoothly ordered without crossing or bunching.
+        AssertEvenRowSpacing(surf, row: 1, minToMaxRatioThreshold: 0.4);
+        AssertEvenRowSpacing(surf, row: 2, minToMaxRatioThreshold: 0.35);
+    }
+
+    [Fact]
+    public void TrimmedCos_MixedEdgeAlignAndSkew_DoesNotLeakSkewedIsoCrossDirection()
+    {
+        // Trimmed / COS master (UntrimmedStrip == null) with a heavily skewed 50-deg IsoCrossDirection populated:
+        // Mixed Start = EdgeAlign + End = Skew (0 deg) must NOT leak IsoCrossDirection into either Start or interior columns!
+        var baseMaster = CreateAnalyticSurfaceInteriorMaster(0.0, 10.0, 0.0, a: 0.01, b: 0.02, c: 0.0, d: 0.0);
+        var withIsoSamples = new EdgeSample[baseMaster.Samples.Length];
+        var withoutIsoSamples = new EdgeSample[baseMaster.Samples.Length];
+        double rad50 = 50.0 * System.Math.PI / 180.0;
+
+        for (int k = 0; k < baseMaster.Samples.Length; k++)
+        {
+            EdgeSample s = baseMaster.Samples[k];
+            Vec3 skewedIso = (s.CrossTangent * System.Math.Cos(rad50) + s.EdgeTangent * System.Math.Sin(rad50))
+                .UnitizeOrDefault(s.CrossTangent);
+            withIsoSamples[k] = s with { IsoCrossDirection = skewedIso };
+            withoutIsoSamples[k] = s with { IsoCrossDirection = null };
+        }
+
+        var cosWithIso = new AlignMasterBoundary { Samples = withIsoSamples, UntrimmedStrip = null, HasSurface = true };
+        var cosWithoutIso = new AlignMasterBoundary { Samples = withoutIsoSamples, UntrimmedStrip = null, HasSurface = true };
+        var input = CreateGridSurface(3, 1, 3, 1, x0: 0.0, x1: 10.0, y0: 0.0, y1: 8.0,
+            zFunc: (u, v) => 0.3 + 0.1 * v);
+
+        var mixedParams = new AlignParameters
+        {
+            AlignmentType = SurfaceAlignmentType.Edge,
+            StartOuterEdge = AlignOuterEdgeMode.EdgeAlign,
+            EndOuterEdge = AlignOuterEdgeMode.Skew,
+            EndSkewAngleDeg = 12.0,
+            Continuity = ContinuityOrder.G2,
+            ExplicitControl = true
+        };
+
+        var resWithIso = AlignSolver.Solve(input, SurfaceBoundarySide.SouthVMin, cosWithIso, mixedParams);
+        var resWithoutIso = AlignSolver.Solve(input, SurfaceBoundarySide.SouthVMin, cosWithoutIso, mixedParams);
+
+        Assert.True(resWithIso.Success && resWithoutIso.Success);
+        for (int i = 0; i < resWithIso.Surface!.UCount; i++)
+        {
+            for (int j = 0; j < resWithIso.Surface.VCount; j++)
+            {
+                double diff = Vec3.Distance(resWithIso.Surface.ControlPoints[i, j], resWithoutIso.Surface!.ControlPoints[i, j]);
+                Assert.True(diff < 1e-12, $"IsoCrossDirection leaked on trimmed/COS mixed EdgeAlign+Skew at ({i},{j}): diff={diff}");
+            }
+        }
+    }
 }

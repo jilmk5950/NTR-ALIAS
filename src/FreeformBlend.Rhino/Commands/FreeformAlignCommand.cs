@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using FreeformBlend.Core.Align;
+using FreeformBlend.Core.Math;
 using FreeformBlend.Core.Models;
 using FreeformBlend.Rhino.Geometry;
 using FreeformBlend.Rhino.Interaction;
@@ -159,17 +160,26 @@ public sealed class FreeformAlignCommand : Command
             }
 
             var inputInfo = solveService.InputInfo!;
-            var masterCtx = solveService.MasterContext!;
-            bool hasMasterSurface = masterCtx.HasSurface;
+            var masterCtx = solveService.MasterContext;
+            bool isProjectedMaster = masterSpec.IsProjectedTarget;
+            bool hasMasterSurface = solveService.HasMasterSurface;
             var baseSrf = inputInfo.CoreSurface;
 
-            double suggStart = masterCtx.SuggestedPartialStart;
-            double suggEnd = masterCtx.SuggestedPartialEnd;
-            bool suggestPartial = suggStart > 1e-3 || suggEnd < 1.0 - 1e-3;
+            double suggStart = masterCtx?.SuggestedPartialStart ?? 0.0;
+            double suggEnd = masterCtx?.SuggestedPartialEnd ?? 1.0;
+            bool suggestPartial = !isProjectedMaster && (suggStart > 1e-3 || suggEnd < 1.0 - 1e-3);
+
+            AlignVectorSpec initialVecSpec = new();
+            if (isProjectedMaster && AlignVectorHelper.TryCaptureActiveViewDirection(doc, out Vec3 viewDir))
+                initialVecSpec = new AlignVectorSpec(AlignVectorMode.View, default, false, viewDir);
 
             var initialParams = new AlignParameters
             {
                 Continuity = hasMasterSurface ? _lastContinuity : ContinuityOrder.G0,
+                AlignmentType = isProjectedMaster ? SurfaceAlignmentType.Project : SurfaceAlignmentType.Edge,
+                VectorSpec = initialVecSpec,
+                NoCos = false,
+                ExtendCos = true,
                 ExplicitControl = false,
                 ExplicitUDegree = null,
                 ExplicitVDegree = null,
@@ -531,9 +541,9 @@ public sealed class FreeformAlignCommand : Command
         {
             using var go = new GetObject();
             go.SetCommandPrompt(chainMaster
-                ? "Select master surface edge to chain, or free curve"
-                : "Select master surface edge or curve to align to");
-            go.GeometryFilter = ObjectType.EdgeFilter | ObjectType.Curve;
+                ? "Select master surface edge to chain, curve, or surface to project onto"
+                : "Select master surface edge, curve, or surface to project onto");
+            go.GeometryFilter = ObjectType.EdgeFilter | ObjectType.Curve | ObjectType.Surface;
             go.SubObjectSelect = true;
             go.EnablePreSelect(false, true);
             go.DeselectAllBeforePostSelect = true;
@@ -543,6 +553,7 @@ public sealed class FreeformAlignCommand : Command
             go.AddOptionToggle("ChainMaster", ref optChain);
             go.AddOptionToggle("AutoCOS", ref optAutoCos);
             int optIsoIdx = go.AddOption("Isoparm");
+            int optProjectIdx = go.AddOption("Project");
 
             GetResult res = go.Get();
             if (res == GetResult.Option)
@@ -554,6 +565,11 @@ public sealed class FreeformAlignCommand : Command
                     if (TryPickMasterIsoparm(doc, inputObjectId, ref lastIsoDirection, out masterSpec, out masterRefs))
                         return true;
                 }
+                else if (go.OptionIndex() == optProjectIdx)
+                {
+                    if (TryPickProjectTargetSurfaces(doc, inputObjectId, out masterSpec, out masterRefs))
+                        return true;
+                }
                 continue;
             }
 
@@ -562,8 +578,23 @@ public sealed class FreeformAlignCommand : Command
 
             chainMaster = optChain.CurrentValue;
             autoCos = optAutoCos.CurrentValue;
-            ObjRef picked = go.Object(0);
+            using ObjRef picked = go.Object(0);
             doc.Objects.UnselectAll();
+
+            // Inspect Edge first, then Curve (Edge Align), else Surface/Brep face (Project Align).
+            if (picked.Edge() is null && picked.Curve() is null &&
+                (picked.Face() is not null || picked.Surface() is not null || picked.Brep() is not null))
+            {
+                if (picked.ObjectId == inputObjectId)
+                {
+                    RhinoApp.WriteLine("FreeformAlign: Project target surface cannot be the same object as the input surface.");
+                    continue;
+                }
+
+                masterSpec = AlignMasterSpec.FromProjectedTargets([picked.ObjectId]);
+                masterRefs = [new AlignMasterRef(AlignMasterKind.ProjectedSurface, picked.ObjectId)];
+                return true;
+            }
 
             var seed = ExtractSegmentRef(picked);
             if (seed.ObjectId == inputObjectId && seed.EdgeIndex == inputEdgeIndex)
@@ -632,6 +663,47 @@ public sealed class FreeformAlignCommand : Command
             masterSpec = AlignMasterSpec.FromSegments(segs);
             return true;
         }
+    }
+
+    private static bool TryPickProjectTargetSurfaces(
+        RhinoDoc doc,
+        Guid inputObjectId,
+        out AlignMasterSpec? masterSpec,
+        out List<AlignMasterRef> masterRefs)
+    {
+        masterSpec = null;
+        masterRefs = new List<AlignMasterRef>();
+
+        using var go = new GetObject();
+        go.SetCommandPrompt("Select one or more target surfaces/polysurfaces to project onto, then press Enter");
+        go.GeometryFilter = ObjectType.Surface | ObjectType.Brep | ObjectType.Extrusion;
+        go.SubObjectSelect = false;
+        go.EnablePreSelect(false, true);
+        go.DeselectAllBeforePostSelect = true;
+        go.SetCustomGeometryFilter((rhObj, _, _) => rhObj is not null && rhObj.Id != inputObjectId);
+
+        GetResult res = go.GetMultiple(1, 0);
+        doc.Objects.UnselectAll();
+        if (res != GetResult.Object || go.ObjectCount == 0)
+            return false;
+
+        var targetIds = new List<Guid>(go.ObjectCount);
+        var seen = new HashSet<Guid>();
+        for (int i = 0; i < go.ObjectCount; i++)
+        {
+            using ObjRef objRef = go.Object(i);
+            if (objRef.ObjectId != Guid.Empty && objRef.ObjectId != inputObjectId && seen.Add(objRef.ObjectId))
+            {
+                targetIds.Add(objRef.ObjectId);
+                masterRefs.Add(new AlignMasterRef(AlignMasterKind.ProjectedSurface, objRef.ObjectId));
+            }
+        }
+
+        if (targetIds.Count == 0)
+            return false;
+
+        masterSpec = AlignMasterSpec.FromProjectedTargets(targetIds);
+        return true;
     }
 
     private static bool TryPickMasterIsoparm(

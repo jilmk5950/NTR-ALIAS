@@ -60,7 +60,8 @@ public static class AlignSolver
         SurfaceBoundarySide side,
         AlignMasterBoundary master,
         AlignParameters parameters,
-        AlignSolverCache? cache = null)
+        AlignSolverCache? cache = null,
+        Vec3? resolvedConstraintVector = null)
     {
         if (input == null)
             return Fail("Input surface cannot be null.");
@@ -171,6 +172,8 @@ public static class AlignSolver
         bool regimeAParamsCompatible =
             !canonical.IsRational &&
             master.UntrimmedStrip != null &&
+            parameters.AlignmentType == SurfaceAlignmentType.Edge &&
+            !parameters.VectorConstraint &&
             !parameters.LockPositionRow &&
             parameters.StartOuterEdge == AlignOuterEdgeMode.EdgeAlign &&
             parameters.EffectiveEndOuterEdge == AlignOuterEdgeMode.EdgeAlign &&
@@ -216,7 +219,7 @@ public static class AlignSolver
 
             solvedCanonical = SolveRegimeB(
                 canonical, master, parameters, t0, t1, requestedK, oppLockRows, edgeChordSpan,
-                warnings, cache, out diagMasterParams);
+                resolvedConstraintVector, warnings, cache, out diagMasterParams);
         }
 
         if (!AreAllControlPointsFinite(solvedCanonical))
@@ -524,6 +527,7 @@ public static class AlignSolver
         int requestedK,
         int oppLockRows,
         double edgeChordSpan,
+        Vec3? resolvedConstraintVector,
         List<string> warnings,
         AlignSolverCache? cache,
         out double[] diagMasterParams)
@@ -622,8 +626,53 @@ public static class AlignSolver
                 .SurfaceNormal.UnitizeOrDefault(Vec3.ZAxis);
         }
 
+        // Resolve Edge + Vector constraint mode (fixed direction d or local Greville normals).
+        bool isProjectMode = parameters.AlignmentType == SurfaceAlignmentType.Project;
+        bool useVectorConstraint = false;
+        Vec3[]? constraintMoveDirs = null;
+        double vectorConstraintDamping = 0.0;
+
+        if (!isProjectMode && parameters.VectorConstraint && effectiveK >= 1)
+        {
+            if (parameters.VectorSpec.Mode == AlignVectorMode.Normal)
+            {
+                useVectorConstraint = true;
+                constraintMoveDirs = grevilleNormals;
+            }
+            else if (resolvedConstraintVector.HasValue && resolvedConstraintVector.Value.TryUnitize(out Vec3 unitD))
+            {
+                useVectorConstraint = true;
+                constraintMoveDirs = new Vec3[nU];
+                for (int i = 0; i < nU; i++)
+                    constraintMoveDirs[i] = unitD;
+
+                double minAbsDot = 1.0;
+                for (int s = 0; s < kCount; s++)
+                {
+                    double absDot = System.Math.Abs(Vec3.Dot(unitD, masterSamples[s].SurfaceNormal));
+                    if (absDot < minAbsDot)
+                        minAbsDot = absDot;
+                }
+
+                if (minAbsDot < 0.08)
+                {
+                    warnings.Add("Constraint vector is nearly parallel to the target tangent plane; alignment may be inaccurate.");
+                    vectorConstraintDamping = 1e-3 * (1.0 - minAbsDot / 0.08) * kCount;
+                }
+            }
+            else if (parameters.VectorSpec.Mode == AlignVectorMode.Picked)
+            {
+                warnings.Add("No picked vector set yet; click Pick... to choose a direction.");
+            }
+        }
+
+        // Degree-adaptive auto-fairing suppresses Runge oscillations on Deg 6..11 multi-segment edges
+        // while keeping Deg <= 5 exact-fit accuracy unchanged (Row 0 uses zero-cubic-bias D3 fairing).
+        double normalFairing = ComputeAutoFairing(uDeg, nU, fairing);
+        double row0AutoD3 = ComputeRow0AutoD3Fairing(uDeg, nU);
+
         // Check/prepare cached SPD Cholesky factorizations for interactive drag performance.
-        ulong matrixKey = ComputeMatrixCacheKey(nU, uDeg, canonical.UKnots, isRational, weights, masterSamples, fairing);
+        ulong matrixKey = ComputeMatrixCacheKey(nU, uDeg, canonical.UKnots, isRational, weights, masterSamples, normalFairing, row0AutoD3);
         bool cacheHit = cache != null &&
             cache.MatrixCacheKey == matrixKey &&
             cache.CholeskyPriorRow != null &&
@@ -655,7 +704,8 @@ public static class AlignSolver
                 pinEnd: targetPos[kCount - 1],
                 fairingWeight: fairing,
                 cachedCholesky: row0FactorIn,
-                out var cholesky0);
+                out var cholesky0,
+                autoD3Weight: row0AutoD3);
 
             if (cache != null && row0FactorIn == null)
                 cache.CholeskyRow0 = cholesky0;
@@ -705,10 +755,11 @@ public static class AlignSolver
             }
             meanPriorLen /= kCount;
 
-            // Optional Tangent Balance length profile from master untrimmed strip.
+            // Optional Tangent Balance length profile from master untrimmed strip (ignored in Project mode).
+            bool useTangentBalance = !isProjectMode && parameters.TangentBalance;
             double[]? masterSpeedProfile = null;
             double masterMeanSpeed = 0.0;
-            if (parameters.TangentBalance && master.UntrimmedStrip?.Row1 != null)
+            if (useTangentBalance && master.UntrimmedStrip?.Row1 != null)
             {
                 masterSpeedProfile = EvaluateMasterStripSpeedProfile(master.UntrimmedStrip, stationMasterT, parameters.FlipMasterDirection);
                 for (int s = 0; s < kCount; s++) masterMeanSpeed += masterSpeedProfile[s];
@@ -719,34 +770,42 @@ public static class AlignSolver
             // and ignore master endpoint adjacent tangents when Partial places that end in the master interior.
             Vec3? startAdjTan = parameters.FlipMasterDirection ? master.AdjacentEndTangent : master.AdjacentStartTangent;
             Vec3? endAdjTan = parameters.FlipMasterDirection ? master.AdjacentStartTangent : master.AdjacentEndTangent;
-            if (parameters.Partial)
+            if (parameters.Partial || isProjectMode)
             {
-                if (t0 > 1e-3) startAdjTan = null;
-                if (t1 < 1.0 - 1e-3) endAdjTan = null;
+                if (isProjectMode || t0 > 1e-3) startAdjTan = null;
+                if (isProjectMode || t1 < 1.0 - 1e-3) endAdjTan = null;
             }
 
-            bool hasIsoFlow = masterSamples[0].IsoCrossDirection.HasValue && masterSamples[kCount - 1].IsoCrossDirection.HasValue;
+            // Restrict isoparametric cross-flow override to true untrimmed natural surface edges (UntrimmedStrip != null)
+            // so interior COS / trimmed curves cleanly preserve Input's natural tangent-plane fan flow (zero jump on Use COS).
+            bool hasIsoFlow = master.UntrimmedStrip != null &&
+                masterSamples[0].IsoCrossDirection.HasValue &&
+                masterSamples[kCount - 1].IsoCrossDirection.HasValue;
             bool anyEdgeAlign =
                 parameters.StartOuterEdge == AlignOuterEdgeMode.EdgeAlign ||
                 parameters.EffectiveEndOuterEdge == AlignOuterEdgeMode.EdgeAlign;
 
-            // Compute corner departure angles (start & end) in master tangent plane.
-            bool useExplicitCornerFlow =
+            // Compute corner departure angles (start & end) in master tangent plane (ignored in Project mode).
+            bool useExplicitCornerFlow = !isProjectMode && (
                 parameters.StartOuterEdge == AlignOuterEdgeMode.Skew ||
                 parameters.EffectiveEndOuterEdge == AlignOuterEdgeMode.Skew ||
                 startAdjTan.HasValue ||
                 endAdjTan.HasValue ||
-                (anyEdgeAlign && hasIsoFlow);
+                (anyEdgeAlign && hasIsoFlow));
 
             double startAngle = ComputeCornerTiltAngle(
                 masterSamples[0], priorSv[0], startAdjTan,
-                parameters.StartOuterEdge, parameters.StartSkewAngleDeg);
+                parameters.StartOuterEdge, parameters.StartSkewAngleDeg,
+                allowIsoFlow: hasIsoFlow);
             double endAngle = ComputeCornerTiltAngle(
                 masterSamples[kCount - 1], priorSv[kCount - 1], endAdjTan,
-                parameters.EffectiveEndOuterEdge, parameters.EffectiveEndSkewAngleDeg);
+                parameters.EffectiveEndOuterEdge, parameters.EffectiveEndSkewAngleDeg,
+                allowIsoFlow: hasIsoFlow);
 
-            double startIsoRef = ComputeSampleIsoAngle(masterSamples[0]);
-            double endIsoRef = ComputeSampleIsoAngle(masterSamples[kCount - 1]);
+            double startIsoRef = hasIsoFlow ? ComputeSampleIsoAngle(masterSamples[0]) : 0.0;
+            double endIsoRef = hasIsoFlow ? ComputeSampleIsoAngle(masterSamples[kCount - 1]) : 0.0;
+            double startPriorRef = ComputePriorAngleInFrame(priorSv[0], masterSamples[0]);
+            double endPriorRef = ComputePriorAngleInFrame(priorSv[kCount - 1], masterSamples[kCount - 1]);
 
             var r1Target = new Vec3[kCount];
             var g1Normal = new double[kCount];
@@ -761,7 +820,7 @@ public static class AlignSolver
                 if (useExplicitCornerFlow)
                 {
                     double theta;
-                    if (anyEdgeAlign && ms.IsoCrossDirection.HasValue)
+                    if (anyEdgeAlign && hasIsoFlow && ms.IsoCrossDirection.HasValue)
                     {
                         // Track Master's local isoparametric cross flow seamlessly (matching Exact Regime A),
                         // blending any endpoint override delta (e.g. Skew or AdjacentTangent) smoothly across u.
@@ -770,7 +829,10 @@ public static class AlignSolver
                     }
                     else
                     {
-                        theta = (1.0 - u) * startAngle + u * endAngle;
+                        // Preserve Input's natural tangent-plane fan flow across interior stations,
+                        // blending endpoint Skew / EdgeAlign deltas smoothly so curved edges never kink internally.
+                        double localPrior = ComputePriorAngleInFrame(priorSv[s], ms);
+                        theta = localPrior + (1.0 - u) * (startAngle - startPriorRef) + u * (endAngle - endPriorRef);
                     }
                     theta = System.Math.Clamp(theta, -MaxSkewRadians, MaxSkewRadians);
                     refDir = (ms.CrossTangent * System.Math.Cos(theta) + ms.EdgeTangent * System.Math.Sin(theta))
@@ -798,19 +860,63 @@ public static class AlignSolver
                 g1Normal[s] = -Vec3.Dot(b1, n) / c11;
             }
 
-            int factorSlot = isRational ? 1 : 0;
-            var solvedRow1 = SolveDecoupledNormalRow(
-                rb1, masterSamples, grevilleNormals, r1Target, g1Normal, nU,
-                anchorPrevRow: ExtractRow(newCps, 0, nU),
-                fairingWeight: fairing,
-                cachedPriorFactor: cachedPrior[factorSlot],
-                cachedNormalFactor: cachedNormal[factorSlot],
-                out var priorFactor1,
-                out var normalFactor1,
-                endpointWeight: Row12EndpointWeight);
+            Vec3[] solvedRow1;
+            if (useVectorConstraint && constraintMoveDirs != null)
+            {
+                var baseRow1 = new Vec3[nU];
+                for (int i = 0; i < nU; i++)
+                {
+                    double uG = System.Math.Clamp(grevilleU[i], 0.0, 1.0);
+                    double s1i = (1.0 - uG) * s1Start + uG * s1End;
+                    baseRow1[i] = origCps[i, 1] + (origCps[i, 1] - origCps[i, 0]) * (s1i - 1.0);
+                }
 
-            cachedPrior[factorSlot] = priorFactor1;
-            cachedNormal[factorSlot] = normalFactor1;
+                solvedRow1 = SolveConstrainedDirectionRow(
+                    rb1, masterSamples, constraintMoveDirs, baseRow1, g1Normal, nU,
+                    fairingWeight: normalFairing,
+                    extraDamping: vectorConstraintDamping,
+                    endpointWeight: Row12EndpointWeight,
+                    cachedFactor: null,
+                    factorOut: out _);
+            }
+            else
+            {
+                // Direct CV-column prior anchored on solved Row 0 eliminates high-degree (Deg 5..11)
+                // lateral Bernstein zigzagging and forms clean radiating CV columns.
+                var priorRow1 = new Vec3[nU];
+                for (int i = 0; i < nU; i++)
+                {
+                    double uG = System.Math.Clamp(grevilleU[i], 0.0, 1.0);
+                    Vec3 nI = grevilleNormals[i];
+                    Vec3 refDirI = InterpolateUnitVector(stationsU, refDirs, uG, Vec3.YAxis)
+                        .ProjectOntoPlane(nI)
+                        .UnitizeOrDefault(InterpolateUnitVector(stationsU, refDirs, uG, Vec3.YAxis));
+
+                    double origLenI = System.Math.Max(Vec3.Distance(origCps[i, 1], origCps[i, 0]), 1e-3 * edgeChordSpan);
+                    double arm01LenI = (masterSpeedProfile != null && masterMeanSpeed > 1e-12)
+                        ? System.Math.Max((meanPriorLen / (c11 * masterMeanSpeed)) * InterpolateScalarTable(stationsU, masterSpeedProfile, uG), 1e-3 * edgeChordSpan)
+                        : origLenI;
+
+                    double s1i = (1.0 - uG) * s1Start + uG * s1End;
+                    double wScale = (isRational && weights != null && weights[i, 1] > 1e-12)
+                        ? (weights[i, 0] / weights[i, 1])
+                        : 1.0;
+
+                    priorRow1[i] = newCps[i, 0] + refDirI * (arm01LenI * s1i * wScale);
+                }
+
+                int factorSlot = isRational ? 1 : 0;
+                solvedRow1 = SolveConstrainedDirectionRow(
+                    rb1, masterSamples, grevilleNormals, priorRow1, g1Normal, nU,
+                    fairingWeight: normalFairing,
+                    extraDamping: 0.0,
+                    endpointWeight: Row12EndpointWeight,
+                    cachedFactor: cachedNormal[factorSlot],
+                    factorOut: out var normalFactor1);
+
+                cachedNormal[factorSlot] = normalFactor1;
+            }
+
             for (int i = 0; i < nU; i++)
                 newCps[i, 1] = solvedRow1[i];
 
@@ -863,6 +969,7 @@ public static class AlignSolver
 
             var r2Target = new Vec3[kCount];
             var g2Normal = new double[kCount];
+            var latBend2 = new Vec3[kCount];
             bool highCurvatureWarned = false;
 
             for (int s = 0; s < kCount; s++)
@@ -910,7 +1017,7 @@ public static class AlignSolver
                 double effS2 = s2 * (parameters.EffectiveAutoScaleG2 ? System.Math.Abs(s1) : 1.0);
 
                 double arm12Len = System.Math.Max(arm12.Length, 1e-3 * edgeChordSpan);
-                if (parameters.TangentBalance)
+                if (!isProjectMode && parameters.TangentBalance)
                 {
                     double orig01Len = arm01.Length;
                     double ratio12 = orig01Len > 1e-9 ? arm12Len / orig01Len : 1.0;
@@ -932,26 +1039,81 @@ public static class AlignSolver
                         double curLatTerm = Vec3.Dot(b2 + evalP1[s] * c22, latDir);
                         double delta2Lat = (targetLatAccel - curLatTerm) / c22;
                         double maxLat = 2.0 * System.Math.Max(arm12Len * System.Math.Max(System.Math.Abs(effS2), 0.25), edgeChordSpan * 0.25);
-                        p2Prior += latDir * System.Math.Clamp(delta2Lat, -maxLat, maxLat);
+                        Vec3 bendVec = latDir * System.Math.Clamp(delta2Lat, -maxLat, maxLat);
+                        latBend2[s] = bendVec;
+                        p2Prior += bendVec;
                     }
                 }
 
                 r2Target[s] = p2Prior + n * (g2 - Vec3.Dot(p2Prior, n));
             }
 
-            int factorSlot = isRational ? 2 : 0;
-            var solvedRow2 = SolveDecoupledNormalRow(
-                rb2, masterSamples, grevilleNormals, r2Target, g2Normal, nU,
-                anchorPrevRow: ExtractRow(newCps, 1, nU),
-                fairingWeight: fairing,
-                cachedPriorFactor: cachedPrior[factorSlot],
-                cachedNormalFactor: cachedNormal[factorSlot],
-                out var priorFactor2,
-                out var normalFactor2,
-                endpointWeight: Row12EndpointWeight);
+            Vec3[] solvedRow2;
+            if (useVectorConstraint && constraintMoveDirs != null)
+            {
+                var baseRow2 = new Vec3[nU];
+                for (int i = 0; i < nU; i++)
+                {
+                    double uG = System.Math.Clamp(grevilleU[i], 0.0, 1.0);
+                    double s1i = (1.0 - uG) * s1Start + uG * s1End;
+                    double s2i = (1.0 - uG) * s2Start + uG * s2End;
+                    double effS2i = s2i * (parameters.EffectiveAutoScaleG2 ? System.Math.Abs(s1i) : 1.0);
+                    baseRow2[i] = origCps[i, 2] + (origCps[i, 2] - origCps[i, 1]) * (effS2i - 1.0);
+                }
 
-            cachedPrior[factorSlot] = priorFactor2;
-            cachedNormal[factorSlot] = normalFactor2;
+                solvedRow2 = SolveConstrainedDirectionRow(
+                    rb2, masterSamples, constraintMoveDirs, baseRow2, g2Normal, nU,
+                    fairingWeight: normalFairing,
+                    extraDamping: vectorConstraintDamping,
+                    endpointWeight: Row12EndpointWeight,
+                    cachedFactor: null,
+                    factorOut: out _);
+            }
+            else
+            {
+                // Direct CV-column prior anchored on solved Row 1 preserves smooth radiating CV columns.
+                var priorRow2 = new Vec3[nU];
+                for (int i = 0; i < nU; i++)
+                {
+                    double uG = System.Math.Clamp(grevilleU[i], 0.0, 1.0);
+                    Vec3 nI = grevilleNormals[i];
+                    Vec3 refDirI = InterpolateUnitVector(stationsU, refDirs, uG, Vec3.YAxis)
+                        .ProjectOntoPlane(nI)
+                        .UnitizeOrDefault(InterpolateUnitVector(stationsU, refDirs, uG, Vec3.YAxis));
+
+                    double orig12Len = System.Math.Max(Vec3.Distance(origCps[i, 2], origCps[i, 1]), 1e-3 * edgeChordSpan);
+                    double arm12LenI = orig12Len;
+                    if (!isProjectMode && parameters.TangentBalance)
+                    {
+                        double orig01Len = Vec3.Distance(origCps[i, 1], origCps[i, 0]);
+                        double cur01Len = Vec3.Distance(newCps[i, 1], newCps[i, 0]);
+                        double ratio12 = orig01Len > 1e-9 ? orig12Len / orig01Len : 1.0;
+                        arm12LenI = System.Math.Max(cur01Len * ratio12, 1e-3 * edgeChordSpan);
+                    }
+
+                    double s1i = (1.0 - uG) * s1Start + uG * s1End;
+                    double s2i = (1.0 - uG) * s2Start + uG * s2End;
+                    double effS2i = s2i * (parameters.EffectiveAutoScaleG2 ? System.Math.Abs(s1i) : 1.0);
+
+                    Vec3 bendI = masterMwOut != null && masterMwwOut != null
+                        ? InterpolateVec3Table(stationsU, latBend2, uG)
+                        : Vec3.Zero;
+
+                    priorRow2[i] = newCps[i, 1] + refDirI * (arm12LenI * effS2i) + bendI;
+                }
+
+                int factorSlot = isRational ? 2 : 0;
+                solvedRow2 = SolveConstrainedDirectionRow(
+                    rb2, masterSamples, grevilleNormals, priorRow2, g2Normal, nU,
+                    fairingWeight: normalFairing,
+                    extraDamping: 0.0,
+                    endpointWeight: Row12EndpointWeight,
+                    cachedFactor: cachedNormal[factorSlot],
+                    factorOut: out var normalFactor2);
+
+                cachedNormal[factorSlot] = normalFactor2;
+            }
+
             for (int i = 0; i < nU; i++)
                 newCps[i, 2] = solvedRow2[i];
 
@@ -986,6 +1148,7 @@ public static class AlignSolver
 
             var r3Target = new Vec3[kCount];
             var g3Normal = new double[kCount];
+            var latBend3 = new Vec3[kCount];
 
             for (int s = 0; s < kCount; s++)
             {
@@ -1041,7 +1204,7 @@ public static class AlignSolver
                     : (parameters.EffectiveAutoScaleG2 ? System.Math.Abs(s1) : 1.0));
 
                 double arm23Len = System.Math.Max(arm23.Length, 1e-3 * edgeChordSpan);
-                if (parameters.TangentBalance)
+                if (!isProjectMode && parameters.TangentBalance)
                 {
                     double orig01Len = arm01G3.Length;
                     double ratio23 = orig01Len > 1e-9 ? arm23Len / orig01Len : 1.0;
@@ -1064,29 +1227,88 @@ public static class AlignSolver
                         double curLatTerm = Vec3.Dot(b3 + evalP2[s] * c33, latDir);
                         double delta3Lat = (targetLatJerk - curLatTerm) / c33;
                         double maxLat = 2.5 * System.Math.Max(arm23Len * System.Math.Max(System.Math.Abs(effS3), 0.25), edgeChordSpan * 0.25);
-                        p3Prior += latDir * System.Math.Clamp(delta3Lat, -maxLat, maxLat);
+                        Vec3 bendVec = latDir * System.Math.Clamp(delta3Lat, -maxLat, maxLat);
+                        latBend3[s] = bendVec;
+                        p3Prior += bendVec;
                     }
                 }
 
                 r3Target[s] = p3Prior + n * (g3 - Vec3.Dot(p3Prior, n));
             }
 
-            // Use dedicated cache slot 3 with moderated endpoint weight (2.0) and subtle CV-hull fairness floor (1e-4);
-            // decoupled 1D normal displacement makes along-U tangential CV bunching mathematically impossible.
-            const int row3FactorSlot = 3;
-            double row3Fairing = nU >= 3 ? System.Math.Max(fairing, 1e-4) : fairing;
-            var solvedRow3 = SolveDecoupledNormalRow(
-                rb3, masterSamples, grevilleNormals, r3Target, g3Normal, nU,
-                anchorPrevRow: ExtractRow(newCps, 2, nU),
-                fairingWeight: row3Fairing,
-                cachedPriorFactor: cachedPrior[row3FactorSlot],
-                cachedNormalFactor: cachedNormal[row3FactorSlot],
-                out var priorFactor3,
-                out var normalFactor3,
-                endpointWeight: Row3EndpointWeight);
+            Vec3[] solvedRow3;
+            if (useVectorConstraint && constraintMoveDirs != null)
+            {
+                var baseRow3 = new Vec3[nU];
+                for (int i = 0; i < nU; i++)
+                {
+                    double uG = System.Math.Clamp(grevilleU[i], 0.0, 1.0);
+                    double s1i = (1.0 - uG) * s1Start + uG * s1End;
+                    double s2i = (1.0 - uG) * s2Start + uG * s2End;
+                    double s3i = (1.0 - uG) * s3Start + uG * s3End;
+                    double effS3i = s3i * (parameters.EffectiveAutoScaleG3
+                        ? System.Math.Abs(s1i) * System.Math.Abs(s2i)
+                        : (parameters.EffectiveAutoScaleG2 ? System.Math.Abs(s1i) : 1.0));
+                    baseRow3[i] = origCps[i, 3] + (origCps[i, 3] - origCps[i, 2]) * (effS3i - 1.0);
+                }
 
-            cachedPrior[row3FactorSlot] = priorFactor3;
-            cachedNormal[row3FactorSlot] = normalFactor3;
+                solvedRow3 = SolveConstrainedDirectionRow(
+                    rb3, masterSamples, constraintMoveDirs, baseRow3, g3Normal, nU,
+                    fairingWeight: normalFairing,
+                    extraDamping: vectorConstraintDamping,
+                    endpointWeight: Row3EndpointWeight,
+                    cachedFactor: null,
+                    factorOut: out _);
+            }
+            else
+            {
+                // Direct CV-column prior anchored on solved Row 2 + degree-adaptive normal fairness.
+                var priorRow3 = new Vec3[nU];
+                for (int i = 0; i < nU; i++)
+                {
+                    double uG = System.Math.Clamp(grevilleU[i], 0.0, 1.0);
+                    Vec3 nI = grevilleNormals[i];
+                    Vec3 refDirI = InterpolateUnitVector(stationsU, refDirs, uG, Vec3.YAxis)
+                        .ProjectOntoPlane(nI)
+                        .UnitizeOrDefault(InterpolateUnitVector(stationsU, refDirs, uG, Vec3.YAxis));
+
+                    double orig23Len = System.Math.Max(Vec3.Distance(origCps[i, 3], origCps[i, 2]), 1e-3 * edgeChordSpan);
+                    double arm23LenI = orig23Len;
+                    if (!isProjectMode && parameters.TangentBalance)
+                    {
+                        double orig01Len = Vec3.Distance(origCps[i, 1], origCps[i, 0]);
+                        double cur01Len = Vec3.Distance(newCps[i, 1], newCps[i, 0]);
+                        double ratio23 = orig01Len > 1e-9 ? orig23Len / orig01Len : 1.0;
+                        arm23LenI = System.Math.Max(cur01Len * ratio23, 1e-3 * edgeChordSpan);
+                    }
+
+                    double s1i = (1.0 - uG) * s1Start + uG * s1End;
+                    double s2i = (1.0 - uG) * s2Start + uG * s2End;
+                    double s3i = (1.0 - uG) * s3Start + uG * s3End;
+                    double effS3i = s3i * (parameters.EffectiveAutoScaleG3
+                        ? System.Math.Abs(s1i) * System.Math.Abs(s2i)
+                        : (parameters.EffectiveAutoScaleG2 ? System.Math.Abs(s1i) : 1.0));
+
+                    Vec3 bendI = masterMwOut != null && masterMwwOut != null && masterMwwwOut != null
+                        ? InterpolateVec3Table(stationsU, latBend3, uG)
+                        : Vec3.Zero;
+
+                    priorRow3[i] = newCps[i, 2] + refDirI * (arm23LenI * effS3i) + bendI;
+                }
+
+                const int row3FactorSlot = 3;
+                double row3Fairing = nU >= 3 ? System.Math.Max(normalFairing, 1e-4) : normalFairing;
+                solvedRow3 = SolveConstrainedDirectionRow(
+                    rb3, masterSamples, grevilleNormals, priorRow3, g3Normal, nU,
+                    fairingWeight: row3Fairing,
+                    extraDamping: 0.0,
+                    endpointWeight: Row3EndpointWeight,
+                    cachedFactor: cachedNormal[row3FactorSlot],
+                    factorOut: out var normalFactor3);
+
+                cachedNormal[row3FactorSlot] = normalFactor3;
+            }
+
             for (int i = 0; i < nU; i++)
                 newCps[i, 3] = solvedRow3[i];
         }
@@ -1180,7 +1402,8 @@ public static class AlignSolver
         Vec3 pinEnd,
         double fairingWeight,
         double[,]? cachedCholesky,
-        out double[,]? choleskyOut)
+        out double[,]? choleskyOut,
+        double autoD3Weight = 0.0)
     {
         choleskyOut = cachedCholesky;
         var ctrl = new Vec3[nU];
@@ -1260,6 +1483,54 @@ public static class AlignSolver
                             int c = ib - 1;
                             if (c >= r)
                                 ata[r, c] += wca * coeff[tb];
+                        }
+                    }
+                }
+            }
+        }
+
+        if (autoD3Weight > 0.0 && nU >= 4)
+        {
+            // 3rd-difference (D3 = [1, -3, 3, -1]) anti-Runge regularization has zero bias on lines,
+            // parabolas, and cubics while strongly suppressing alternating high-degree CV zigzags.
+            double w3 = autoD3Weight * kCount;
+            Span<int> idx3 = stackalloc int[4];
+            Span<double> c3 = stackalloc double[4] { 1.0, -3.0, 3.0, -1.0 };
+
+            for (int i = 0; i <= nU - 4; i++)
+            {
+                idx3[0] = i;
+                idx3[1] = i + 1;
+                idx3[2] = i + 2;
+                idx3[3] = i + 3;
+
+                Vec3 fixedTerm = Vec3.Zero;
+                for (int t = 0; t < 4; t++)
+                {
+                    if (idx3[t] == 0) fixedTerm += pinStart * c3[t];
+                    else if (idx3[t] == nU - 1) fixedTerm += pinEnd * c3[t];
+                }
+
+                Vec3 rhs = -fixedTerm;
+                for (int ta = 0; ta < 4; ta++)
+                {
+                    int ia = idx3[ta];
+                    if (ia <= 0 || ia >= nU - 1) continue;
+                    int r = ia - 1;
+                    double wca = w3 * c3[ta];
+                    atbX[r] += wca * rhs.X;
+                    atbY[r] += wca * rhs.Y;
+                    atbZ[r] += wca * rhs.Z;
+
+                    if (ata != null)
+                    {
+                        for (int tb = ta; tb < 4; tb++)
+                        {
+                            int ib = idx3[tb];
+                            if (ib <= 0 || ib >= nU - 1) continue;
+                            int c = ib - 1;
+                            if (c >= r)
+                                ata[r, c] += wca * c3[tb];
                         }
                     }
                 }
@@ -1564,6 +1835,196 @@ public static class AlignSolver
         return result;
     }
 
+    /// <summary>
+    /// Constrained-direction 1D CV row solver for Alias Edge + Vector mode:
+    /// moves each control point strictly along <paramref name="moveDirs"/>[i] from <paramref name="baseCtrl"/>[i]
+    /// (P_i = P_base_i + lambda_i * d_i) to satisfy P(u_s) . n(u_s) = targetNormalScalar[s] via an nU x nU SPD system,
+    /// preserving the 2D silhouette perpendicular to d_i.
+    /// </summary>
+    private static Vec3[] SolveConstrainedDirectionRow(
+        double[,] basis,
+        EdgeSample[] masterSamples,
+        Vec3[] moveDirs,
+        Vec3[] baseCtrl,
+        double[] targetNormalScalar,
+        int nU,
+        double fairingWeight,
+        double extraDamping,
+        double endpointWeight,
+        double[,]? cachedFactor,
+        out double[,]? factorOut)
+    {
+        factorOut = cachedFactor;
+        int kCount = masterSamples.Length;
+        var rhsLambda = new double[nU];
+        double[,]? aMat = cachedFactor == null ? new double[nU, nU] : null;
+        Span<double> mRow = nU <= 32 ? stackalloc double[nU] : new double[nU];
+
+        for (int s = 0; s < kCount; s++)
+        {
+            double sw = (s == 0 || s == kCount - 1) ? endpointWeight : 1.0;
+            Vec3 n = masterSamples[s].SurfaceNormal;
+
+            Vec3 pBaseAtS = Vec3.Zero;
+            for (int i = 0; i < nU; i++)
+            {
+                double ni = basis[s, i];
+                if (ni == 0.0)
+                {
+                    mRow[i] = 0.0;
+                    continue;
+                }
+                pBaseAtS += baseCtrl[i] * ni;
+                mRow[i] = ni * Vec3.Dot(moveDirs[i], n);
+            }
+
+            double residual = targetNormalScalar[s] - Vec3.Dot(pBaseAtS, n);
+            for (int i = 0; i < nU; i++)
+            {
+                double mi = mRow[i];
+                if (mi == 0.0) continue;
+                double wmi = sw * mi;
+                rhsLambda[i] += wmi * residual;
+
+                if (aMat != null)
+                {
+                    for (int j = i; j < nU; j++)
+                    {
+                        double mj = mRow[j];
+                        if (mj == 0.0) continue;
+                        aMat[i, j] += wmi * mj;
+                    }
+                }
+            }
+        }
+
+        if (fairingWeight > 0.0 && nU >= 3 && aMat != null)
+        {
+            double wf = fairingWeight * kCount;
+            Span<int> idx = stackalloc int[3];
+            Span<double> coeff = stackalloc double[3] { 1.0, -2.0, 1.0 };
+            for (int i = 1; i <= nU - 2; i++)
+            {
+                idx[0] = i - 1;
+                idx[1] = i;
+                idx[2] = i + 1;
+                for (int ta = 0; ta < 3; ta++)
+                    for (int tb = ta; tb < 3; tb++)
+                        aMat[idx[ta], idx[tb]] += wf * coeff[ta] * coeff[tb];
+            }
+        }
+
+        double[] lambda;
+        if (cachedFactor != null)
+        {
+            lambda = DenseLinearSolver.SolveCholesky(cachedFactor, rhsLambda);
+        }
+        else
+        {
+            double trace = 0.0;
+            for (int r = 0; r < nU; r++)
+            {
+                trace += aMat![r, r];
+                for (int c = r + 1; c < nU; c++)
+                    aMat[c, r] = aMat[r, c];
+            }
+
+            double reg = System.Math.Max(1e-12, 1e-10 * (trace / nU)) + System.Math.Max(0.0, extraDamping);
+            for (int r = 0; r < nU; r++)
+                aMat![r, r] += reg;
+
+            if (DenseLinearSolver.TryFactorizeCholesky(aMat!, out var lower))
+            {
+                factorOut = lower;
+                lambda = DenseLinearSolver.SolveCholesky(lower, rhsLambda);
+            }
+            else
+            {
+                lambda = DenseLinearSolver.Solve(aMat!, rhsLambda);
+            }
+        }
+
+        var result = new Vec3[nU];
+        for (int i = 0; i < nU; i++)
+            result[i] = baseCtrl[i] + moveDirs[i] * lambda[i];
+        return result;
+    }
+
+    private static double ComputeAutoFairing(int alongDeg, int nU, double userFairing)
+    {
+        double baseF = System.Math.Max(0.0, userFairing);
+        if (nU < 3 || alongDeg <= 5)
+            return baseF;
+
+        double autoFloor = alongDeg switch
+        {
+            6 => 5e-5,
+            7 => 1.5e-4,
+            8 => 3e-4,
+            _ => 6e-4
+        };
+        return System.Math.Max(baseF, autoFloor);
+    }
+
+    private static double ComputeRow0AutoD3Fairing(int alongDeg, int nU)
+    {
+        if (nU < 4 || alongDeg <= 5)
+            return 0.0;
+
+        return alongDeg switch
+        {
+            6 => 1e-5,
+            7 => 4e-5,
+            8 => 1e-4,
+            _ => 2.5e-4
+        };
+    }
+
+    private static double InterpolateScalarTable(double[] xs, double[] ys, double x)
+    {
+        int n = xs.Length;
+        if (n == 0) return 0.0;
+        if (n == 1 || x <= xs[0]) return ys[0];
+        if (x >= xs[n - 1]) return ys[n - 1];
+
+        int lo = 0, hi = n - 1;
+        while (hi - lo > 1)
+        {
+            int mid = (lo + hi) >> 1;
+            if (xs[mid] <= x) lo = mid;
+            else hi = mid;
+        }
+
+        double span = xs[hi] - xs[lo];
+        double alpha = span > 1e-14 ? (x - xs[lo]) / span : 0.0;
+        return ys[lo] + (ys[hi] - ys[lo]) * alpha;
+    }
+
+    private static Vec3 InterpolateVec3Table(double[] xs, Vec3[] vs, double x)
+    {
+        int n = xs.Length;
+        if (n == 0) return Vec3.Zero;
+        if (n == 1 || x <= xs[0]) return vs[0];
+        if (x >= xs[n - 1]) return vs[n - 1];
+
+        int lo = 0, hi = n - 1;
+        while (hi - lo > 1)
+        {
+            int mid = (lo + hi) >> 1;
+            if (xs[mid] <= x) lo = mid;
+            else hi = mid;
+        }
+
+        double span = xs[hi] - xs[lo];
+        double alpha = span > 1e-14 ? (x - xs[lo]) / span : 0.0;
+        return Vec3.Lerp(vs[lo], vs[hi], alpha);
+    }
+
+    private static Vec3 InterpolateUnitVector(double[] xs, Vec3[] vs, double x, Vec3 fallback)
+    {
+        return InterpolateVec3Table(xs, vs, x).UnitizeOrDefault(fallback);
+    }
+
     private static bool AreKnotsMatching(double[] a, double[] b, double tol)
     {
         if (a.Length != b.Length)
@@ -1687,12 +2148,13 @@ public static class AlignSolver
         Vec3 priorSv,
         Vec3? adjacentTangent,
         AlignOuterEdgeMode mode,
-        double skewAngleDeg)
+        double skewAngleDeg,
+        bool allowIsoFlow = true)
     {
         if (mode == AlignOuterEdgeMode.Skew)
             return System.Math.Clamp(skewAngleDeg * (System.Math.PI / 180.0), -MaxSkewRadians, MaxSkewRadians);
 
-        Vec3 rawDir = adjacentTangent ?? sample.IsoCrossDirection ?? priorSv;
+        Vec3 rawDir = adjacentTangent ?? (allowIsoFlow ? sample.IsoCrossDirection : null) ?? priorSv;
         Vec3 proj = rawDir.ProjectOntoPlane(sample.SurfaceNormal);
         if (!proj.TryUnitize(out var uProj))
             return 0.0;
@@ -1706,6 +2168,17 @@ public static class AlignSolver
         if (adjacentTangent.HasValue && cosT < 0.42261826174069944)
             return 0.0;
 
+        return System.Math.Clamp(System.Math.Atan2(sinT, cosT), -MaxSkewRadians, MaxSkewRadians);
+    }
+
+    private static double ComputePriorAngleInFrame(Vec3 priorSv, in EdgeSample sample)
+    {
+        Vec3 proj = priorSv.ProjectOntoPlane(sample.SurfaceNormal);
+        if (!proj.TryUnitize(out var uProj) || Vec3.Dot(uProj, sample.CrossTangent) <= 1e-4)
+            return 0.0;
+
+        double cosT = Vec3.Dot(uProj, sample.CrossTangent);
+        double sinT = Vec3.Dot(uProj, sample.EdgeTangent);
         return System.Math.Clamp(System.Math.Atan2(sinT, cosT), -MaxSkewRadians, MaxSkewRadians);
     }
 
@@ -2000,7 +2473,8 @@ public static class AlignSolver
         bool isRational,
         double[,]? weights,
         EdgeSample[] masterSamples,
-        double fairingWeight)
+        double fairingWeight,
+        double stayCloseWeight = 0.0)
     {
         unchecked
         {
@@ -2013,6 +2487,7 @@ public static class AlignSolver
             Mix((ulong)uDeg);
             Mix(isRational ? 1UL : 0UL);
             Mix((ulong)BitConverter.DoubleToInt64Bits(fairingWeight));
+            Mix((ulong)BitConverter.DoubleToInt64Bits(stayCloseWeight));
             for (int i = 0; i < uKnots.Length; i++)
                 Mix((ulong)BitConverter.DoubleToInt64Bits(System.Math.Round(uKnots[i], 7)));
 

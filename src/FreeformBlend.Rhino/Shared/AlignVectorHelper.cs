@@ -189,6 +189,7 @@ public sealed class VectorOptionsPanel : StackLayout
     private readonly CheckBox _respectCPlaneCheck;
     private readonly Button _refreshViewBtn;
     private readonly Button _pickBtn;
+    private readonly Button? _extraActionButton;
     private readonly Label _readoutLabel;
     private readonly Panel _cplaneRow;
     private readonly Panel _actionRow;
@@ -200,15 +201,18 @@ public sealed class VectorOptionsPanel : StackLayout
 
     public IEnumerable<DropDown> TrackedDropDowns => [_modeDropDown];
     public IEnumerable<Control> TrackedSpaceConsumingControls => [_respectCPlaneCheck];
-    public IEnumerable<Button> TrackedButtons => [_refreshViewBtn, _pickBtn];
+    public IEnumerable<Button> TrackedButtons => _extraActionButton is not null
+        ? [_refreshViewBtn, _pickBtn, _extraActionButton]
+        : [_refreshViewBtn, _pickBtn];
 
     public event Action<AlignVectorSpec>? SpecChanged;
     public event Action? RefreshViewRequested;
     public event Action? PickVectorRequested;
 
-    public VectorOptionsPanel(bool includeNormalOption = false, int labelWidth = 64)
+    public VectorOptionsPanel(bool includeNormalOption = false, int labelWidth = 64, Button? extraActionButton = null)
     {
         _includeNormalOption = includeNormalOption;
+        _extraActionButton = extraActionButton;
 
         Orientation = Orientation.Vertical;
         HorizontalContentAlignment = HorizontalAlignment.Stretch;
@@ -242,18 +246,21 @@ public sealed class VectorOptionsPanel : StackLayout
         };
 
         _cplaneRow = new Panel { Content = _respectCPlaneCheck };
+        var actionRowCells = new List<TableCell>(4)
+        {
+            new TableCell(_refreshViewBtn, false),
+            new TableCell(_pickBtn, false)
+        };
+        if (_extraActionButton is not null)
+            actionRowCells.Add(new TableCell(_extraActionButton, false));
+        actionRowCells.Add(new TableCell(_readoutLabel, true));
+
         _actionRow = new Panel
         {
             Content = new TableLayout
             {
                 Spacing = new Size(4, 0),
-                Rows =
-                {
-                    new TableRow(
-                        new TableCell(_refreshViewBtn, false),
-                        new TableCell(_pickBtn, false),
-                        new TableCell(_readoutLabel, true))
-                }
+                Rows = { new TableRow(actionRowCells) }
             }
         };
 

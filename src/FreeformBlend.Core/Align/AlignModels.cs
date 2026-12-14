@@ -57,10 +57,28 @@ public enum AlignContinuityCheckType
 }
 
 /// <summary>
-/// Immutable parameter record for Alias-style Surface Edge Align.
+/// Surface alignment mode matching Alias 2026 Surface Align:
+/// Edge (align to boundary edge / curve / isoparm) or Project (project boundary onto target surfaces).
+/// </summary>
+public enum SurfaceAlignmentType
+{
+    Edge = 0,
+    Project = 1
+}
+
+/// <summary>
+/// Immutable parameter record for Alias-style Surface Align (Edge, Edge+Vector, and Project).
 /// </summary>
 public sealed record AlignParameters
 {
+    // Alignment mode & projection / vector constraint options (P1-A)
+    public SurfaceAlignmentType AlignmentType { get; init; } = SurfaceAlignmentType.Edge;
+    public bool VectorConstraint { get; init; } = false;
+    public AlignVectorSpec VectorSpec { get; init; } = new();
+    public bool ShrinkToFit { get; init; } = false;
+    public bool NoCos { get; init; } = false;
+    public bool ExtendCos { get; init; } = true;
+
     // Continuity & position row controls
     public ContinuityOrder Continuity { get; init; } = ContinuityOrder.G2;
     public bool LockPositionRow { get; init; } = false;

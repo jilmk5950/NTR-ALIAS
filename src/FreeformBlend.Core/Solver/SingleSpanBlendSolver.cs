@@ -1691,10 +1691,11 @@ public static class SingleSpanBlendSolver
             }
         }
 
-        // Never apply fairing regularization to G0 contact rows (0 / last), as shrinking CVs toward the chord breaks G0!
-        void FitAndStoreRow(int rowIdx, double rowFairing)
+        // Never apply D2 fairing regularization to G0 contact rows (0 / last), as shrinking CVs toward the chord breaks G0!
+        // For non-exact high-degree (Deg >= 6) Row 0, apply zero-cubic-bias D3 anti-Runge regularization instead.
+        void FitAndStoreRow(int rowIdx, double rowFairing, double rowAutoD3 = 0.0)
         {
-            var fitted = BSplineBasis.FitCurvePinnedEnds(uParams, rowSamples[rowIdx], uDegree, uSpans, rowFairing);
+            var fitted = BSplineBasis.FitCurvePinnedEnds(uParams, rowSamples[rowIdx], uDegree, uSpans, rowFairing, rowAutoD3);
             for (int i = 0; i < uCount; i++)
                 controlPoints[i, rowIdx] = fitted[i];
             fixedRows[rowIdx] = true;
@@ -1703,47 +1704,168 @@ public static class SingleSpanBlendSolver
         int effC1 = c1 >= 3 && !hasB33 ? (hasB22 ? 2 : 1) : (c1 == 2 && !hasB22 ? 1 : c1);
         int effC2 = c2 >= 3 && !hasB33 ? (hasB22 ? 2 : 1) : (c2 == 2 && !hasB22 ? 1 : c2);
 
-        if (solveSide1)
+        double row0AutoD3 = ComputeRow0AutoD3Fairing(uDegree, uCount);
+        double normalAutoFairing = ComputeNormalAutoFairing(uDegree, uCount);
+        double[] grevilleU = ComputeGrevilleAbscissae(uCount, uDegree, uKnots);
+
+        // Degree-adaptive anti-oscillation fairing floor for Deg >= 5 on non-exact inner rows when using LSQ path.
+        double highDegFloor = uDegree switch
         {
-            int startRow = 0;
-            if (exactRow0Side1 is not null && exactRow0Side1.Length == uCount)
+            <= 4 => 0.0,
+            5 => 5e-5,
+            6 => 2e-4,
+            7 => 8e-4,
+            8 => 2e-3,
+            _ => 5e-3
+        };
+
+        void SolveNonExactInnerRowsByColumnPrior(
+            EdgeBoundaryInput side,
+            Vec3[] sideDirs,
+            int effC,
+            bool isSide2)
+        {
+            int idx0 = isSide2 ? last : 0;
+            int idx1 = isSide2 ? last - 1 : 1;
+            int idx2 = isSide2 ? last - 2 : 2;
+            int idx3 = isSide2 ? last - 3 : 3;
+
+            var dist1 = new double[sampleCount];
+            var dist2 = effC >= 2 ? new double[sampleCount] : null;
+            var dist3 = effC >= 3 ? new double[sampleCount] : null;
+            var normH2 = effC >= 2 ? new double[sampleCount] : null;
+            var normH3 = effC >= 3 ? new double[sampleCount] : null;
+
+            for (int s = 0; s < sampleCount; s++)
             {
-                for (int i = 0; i < uCount; i++)
-                    controlPoints[i, 0] = exactRow0Side1[i];
-                fixedRows[0] = true;
-                startRow = 1;
+                Vec3 q0 = rowSamples[idx0][s];
+                Vec3 d = sideDirs[s];
+                Vec3 n = side.Samples[s].SurfaceNormal;
+                double d1 = System.Math.Max(Vec3.Dot(rowSamples[idx1][s] - q0, d), 1e-6);
+                dist1[s] = d1;
+                if (dist2 != null)
+                {
+                    Vec3 rel2 = rowSamples[idx2][s] - q0;
+                    dist2[s] = System.Math.Max(Vec3.Dot(rel2, d), d1 * 1.1);
+                    normH2![s] = Vec3.Dot(rel2, n);
+                }
+                if (dist3 != null)
+                {
+                    Vec3 rel3 = rowSamples[idx3][s] - q0;
+                    dist3[s] = System.Math.Max(Vec3.Dot(rel3, d), dist2![s] * 1.1);
+                    normH3![s] = Vec3.Dot(rel3, n);
+                }
             }
 
-            for (int j = startRow; j <= effC1; j++)
-                FitAndStoreRow(j, j == 0 ? 0.0 : parameters.FairingWeight);
+            SmoothScalarProfilePreserveEnds(dist1, iterations: 2);
+            if (dist2 != null) SmoothScalarProfilePreserveEnds(dist2, iterations: 2);
+            if (dist3 != null) SmoothScalarProfilePreserveEnds(dist3, iterations: 2);
 
-            if (parameters.FairingWeight > 0.0 && effC1 >= 1 && Array.Exists(side1.Samples, s => s.HasSurface))
+            for (int i = 0; i < uCount; i++)
             {
-                ReMatchSideContinuity(
-                    controlPoints, side1, uDegree, uKnots,
-                    isSide2: false, effC1, b11, b21, b22, b31, b32, b33);
+                double uG = System.Math.Clamp(grevilleU[i], 0.0, 1.0);
+                Vec3 nI = InterpolateSampleNormal(side.Samples, uG);
+                Vec3 rawDirI = InterpolateUnitDirection(uParams, sideDirs, uG, side.Samples);
+                Vec3 dirI = rawDirI.ProjectOntoPlane(nI).UnitizeOrDefault(rawDirI);
+
+                Vec3 p0 = controlPoints[i, idx0];
+                controlPoints[i, idx1] = p0 + dirI * InterpolateScalarTable(uParams, dist1, uG);
+                fixedRows[idx1] = true;
+
+                if (dist2 != null && idx2 > 0 && idx2 < last)
+                {
+                    controlPoints[i, idx2] = p0 + dirI * InterpolateScalarTable(uParams, dist2, uG)
+                        + nI * InterpolateScalarTable(uParams, normH2!, uG);
+                    fixedRows[idx2] = true;
+                }
+
+                if (dist3 != null && idx3 > 0 && idx3 < last)
+                {
+                    controlPoints[i, idx3] = p0 + dirI * InterpolateScalarTable(uParams, dist3, uG)
+                        + nI * InterpolateScalarTable(uParams, normH3!, uG);
+                    fixedRows[idx3] = true;
+                }
+            }
+
+            ReMatchSideContinuity(
+                controlPoints, side, uDegree, uKnots,
+                isSide2: isSide2, effC, b11, b21, b22, b31, b32, b33,
+                normalFairingWeight: normalAutoFairing);
+        }
+
+        if (solveSide1)
+        {
+            bool isExactSide1 = exactRow0Side1 is not null && exactRow0Side1.Length == uCount;
+            if (isExactSide1)
+            {
+                for (int i = 0; i < uCount; i++)
+                    controlPoints[i, 0] = exactRow0Side1![i];
+                fixedRows[0] = true;
+            }
+            else
+            {
+                FitAndStoreRow(0, 0.0, row0AutoD3);
+            }
+
+            bool hasSurf1 = Array.Exists(side1.Samples, s => s.HasSurface);
+            if (effC1 >= 1 && !isExactSide1 && hasSurf1 && dir1.Length == sampleCount)
+            {
+                SolveNonExactInnerRowsByColumnPrior(side1, dir1, effC1, isSide2: false);
+            }
+            else
+            {
+                double side1InnerFairing = !isExactSide1
+                    ? System.Math.Max(parameters.FairingWeight, highDegFloor)
+                    : parameters.FairingWeight;
+
+                for (int j = 1; j <= effC1; j++)
+                    FitAndStoreRow(j, side1InnerFairing);
+
+                if (side1InnerFairing > 0.0 && effC1 >= 1 && hasSurf1)
+                {
+                    ReMatchSideContinuity(
+                        controlPoints, side1, uDegree, uKnots,
+                        isSide2: false, effC1, b11, b21, b22, b31, b32, b33,
+                        normalFairingWeight: normalAutoFairing);
+                }
             }
         }
 
         if (solveSide2)
         {
-            int startRow = 0;
-            if (exactRow0Side2 is not null && exactRow0Side2.Length == uCount)
+            bool isExactSide2 = exactRow0Side2 is not null && exactRow0Side2.Length == uCount;
+            if (isExactSide2)
             {
                 for (int i = 0; i < uCount; i++)
-                    controlPoints[i, last] = exactRow0Side2[i];
+                    controlPoints[i, last] = exactRow0Side2![i];
                 fixedRows[last] = true;
-                startRow = 1;
+            }
+            else
+            {
+                FitAndStoreRow(last, 0.0, row0AutoD3);
             }
 
-            for (int j = startRow; j <= effC2; j++)
-                FitAndStoreRow(last - j, j == 0 ? 0.0 : parameters.FairingWeight);
-
-            if (parameters.FairingWeight > 0.0 && effC2 >= 1 && Array.Exists(side2.Samples, s => s.HasSurface))
+            bool hasSurf2 = Array.Exists(side2.Samples, s => s.HasSurface);
+            if (effC2 >= 1 && !isExactSide2 && hasSurf2 && dir2.Length == sampleCount)
             {
-                ReMatchSideContinuity(
-                    controlPoints, side2, uDegree, uKnots,
-                    isSide2: true, effC2, b11, b21, b22, b31, b32, b33);
+                SolveNonExactInnerRowsByColumnPrior(side2, dir2, effC2, isSide2: true);
+            }
+            else
+            {
+                double side2InnerFairing = !isExactSide2
+                    ? System.Math.Max(parameters.FairingWeight, highDegFloor)
+                    : parameters.FairingWeight;
+
+                for (int j = 1; j <= effC2; j++)
+                    FitAndStoreRow(last - j, side2InnerFairing);
+
+                if (side2InnerFairing > 0.0 && effC2 >= 1 && hasSurf2)
+                {
+                    ReMatchSideContinuity(
+                        controlPoints, side2, uDegree, uKnots,
+                        isSide2: true, effC2, b11, b21, b22, b31, b32, b33,
+                        normalFairingWeight: normalAutoFairing);
+                }
             }
         }
     }
@@ -2453,14 +2575,18 @@ public static class SingleSpanBlendSolver
             {
                 ReMatchSideContinuity(
                     controlPoints, side1, uDegree, uKnots,
-                    isSide2: false, c1, b11, b21, b22, b31, b32, b33);
+                    isSide2: false, c1, b11, b21, b22, b31, b32, b33,
+                    normalFairingWeight: ComputeNormalAutoFairing(uDegree, uCount),
+                    allowLowDegree3DRelaxation: uDegree <= 5);
             }
 
             if (touchedSide2 && c2 >= 1 && Array.Exists(side2.Samples, s => s.HasSurface))
             {
                 ReMatchSideContinuity(
                     controlPoints, side2, uDegree, uKnots,
-                    isSide2: true, c2, b11, b21, b22, b31, b32, b33);
+                    isSide2: true, c2, b11, b21, b22, b31, b32, b33,
+                    normalFairingWeight: ComputeNormalAutoFairing(uDegree, uCount),
+                    allowLowDegree3DRelaxation: uDegree <= 5);
             }
         }
     }
@@ -2473,7 +2599,9 @@ public static class SingleSpanBlendSolver
         bool isSide2,
         int cSide,
         double b11, double b21, double b22,
-        double b31, double b32, double b33)
+        double b31, double b32, double b33,
+        double normalFairingWeight = 0.0,
+        bool allowLowDegree3DRelaxation = false)
     {
         int uCount = controlPoints.GetLength(0);
         int vCount = controlPoints.GetLength(1);
@@ -2502,17 +2630,19 @@ public static class SingleSpanBlendSolver
 
         Vec3[] row0 = ExtractRow(idx0);
 
-        // 1. Re-Match G1: exact weighted normal-constraint solve (R1(u) - R0(u)) . n(u) == 0 across all u
-        //    while keeping interior CVs minimally perturbed from the user's dragged positions!
+        // 1. Re-Match G1: decoupled 1D Greville-normal solve (R1(u) - R0(u)) . n(u) == 0 across all u
+        //    so interior CVs never slide laterally along U!
         Vec3[] row1 = ExtractRow(idx1);
         var zeroTargetH = new double[sampleCount];
-        row1 = ProjectRowNormalConstraint(row1, row0, side.Samples, zeroTargetH, uDegree, uKnots, enforceOutward: true);
+        row1 = allowLowDegree3DRelaxation
+            ? ProjectRowNormalConstraint3D(row1, row0, side.Samples, zeroTargetH, uDegree, uKnots, enforceOutward: true)
+            : ProjectRowNormalConstraint(row1, row0, side.Samples, zeroTargetH, uDegree, uKnots, enforceOutward: true, normalFairingWeight: normalFairingWeight);
         StoreRow(idx1, row1);
 
         if (cSide < 2 || System.Math.Abs(b22) < 1e-12 || idx2 <= 0 || idx2 >= lastV)
             return;
 
-        // 2. Re-Match G2: exact weighted normal-constraint solve (R2(u) - R0(u)) . n(u) == hN2(u) across all u!
+        // 2. Re-Match G2: decoupled 1D Greville-normal solve (R2(u) - R0(u)) . n(u) == hN2(u) across all u!
         Vec3[] row2 = ExtractRow(idx2);
         var hN2Samples = new double[sampleCount];
         for (int s = 0; s < sampleCount; s++)
@@ -2529,13 +2659,15 @@ public static class SingleSpanBlendSolver
             hN2Samples[s] = (kappa * svSpeed * svSpeed) / b22;
         }
 
-        row2 = ProjectRowNormalConstraint(row2, row0, side.Samples, hN2Samples, uDegree, uKnots, enforceOutward: false);
+        row2 = allowLowDegree3DRelaxation
+            ? ProjectRowNormalConstraint3D(row2, row0, side.Samples, hN2Samples, uDegree, uKnots, enforceOutward: false)
+            : ProjectRowNormalConstraint(row2, row0, side.Samples, hN2Samples, uDegree, uKnots, enforceOutward: false, normalFairingWeight: normalFairingWeight);
         StoreRow(idx2, row2);
 
         if (cSide < 3 || System.Math.Abs(b33) < 1e-12 || idx3 <= 0 || idx3 >= lastV)
             return;
 
-        // 3. Re-Match G3: exact weighted normal-constraint solve (R3(u) - R0(u)) . n(u) == hN3(u) across all u!
+        // 3. Re-Match G3: decoupled 1D Greville-normal solve (R3(u) - R0(u)) . n(u) == hN3(u) across all u!
         Vec3[] row3 = ExtractRow(idx3);
         var hN3Samples = new double[sampleCount];
         for (int s = 0; s < sampleCount; s++)
@@ -2558,14 +2690,17 @@ public static class SingleSpanBlendSolver
             hN3Samples[s] = ((e.CrossCurvatureRate * svSpeed * svSpeed * svSpeed + 3.0 * kappa * svDotSvv) - b32 * hN2Samples[s]) / b33;
         }
 
-        row3 = ProjectRowNormalConstraint(row3, row0, side.Samples, hN3Samples, uDegree, uKnots, enforceOutward: false);
+        row3 = allowLowDegree3DRelaxation
+            ? ProjectRowNormalConstraint3D(row3, row0, side.Samples, hN3Samples, uDegree, uKnots, enforceOutward: false)
+            : ProjectRowNormalConstraint(row3, row0, side.Samples, hN3Samples, uDegree, uKnots, enforceOutward: false, normalFairingWeight: normalFairingWeight);
         StoreRow(idx3, row3);
     }
 
     /// <summary>
-    /// Solves the minimum-perturbation SPD linear system keeping interior CVs as close as possible to
-    /// the user's dragged positions `rowDragged` while strictly enforcing:
-    ///   (R(u_s) - R0(u_s)) . n(u_s) == targetNormalH[s]  for all boundary samples s.
+    /// Decoupled 1D Greville-normal SPD solver (matching AlignSolver.SolveConstrainedDirectionRow):
+    /// moves each interior CV strictly along its local Greville unit normal n_i (P_i = P_base_i + lambda_i * n_i)
+    /// to satisfy (R(u_s) - R0(u_s)) . n(u_s) == targetNormalH[s] across all boundary stations with zero lateral CV sliding,
+    /// plus optional degree-adaptive D2 auto-fairing on lambda_i for high-degree (Deg >= 6) anti-oscillation.
     /// Pins Start (i=0) and End (i=uCount-1) directly to their exact normal height.
     /// </summary>
     private static Vec3[] ProjectRowNormalConstraint(
@@ -2575,7 +2710,8 @@ public static class SingleSpanBlendSolver
         double[] targetNormalH,
         int uDegree,
         double[] uKnots,
-        bool enforceOutward)
+        bool enforceOutward,
+        double normalFairingWeight = 0.0)
     {
         int n = rowDragged.Length;
         var res = (Vec3[])rowDragged.Clone();
@@ -2609,11 +2745,158 @@ public static class SingleSpanBlendSolver
         if (m <= 0)
             return res;
 
+        double[] grevilleU = ComputeGrevilleAbscissae(n, uDegree, uKnots);
+        var grevilleNormals = new Vec3[m];
+        for (int k = 0; k < m; k++)
+            grevilleNormals[k] = InterpolateSampleNormal(samples, System.Math.Clamp(grevilleU[k + 1], 0.0, 1.0));
+
+        var aMat = new double[m, m];
+        var bVec = new double[m];
+        Span<double> mRow = m <= 32 ? stackalloc double[m] : new double[m];
+        int uStride = uDegree + 1;
+        Span<double> basis = uStride <= 32 ? stackalloc double[uStride] : new double[uStride];
+
+        for (int s = 0; s < samples.Length; s++)
+        {
+            var e = samples[s];
+            if (!e.HasSurface)
+                continue;
+
+            double sw = (s == 0 || s == samples.Length - 1) ? 4.0 : 1.0;
+            double u = e.NormalizedU;
+            Vec3 norm = e.SurfaceNormal;
+            Vec3 r0u = EvalBezierPoint(row0, uDegree, uKnots, u);
+
+            int span = BSplineBasis.FindSpan(n, uDegree, uKnots, u);
+            BSplineBasis.EvaluateBasisDerivativesInto(span, u, uDegree, uKnots, 0, basis);
+            int iStart = span - uDegree;
+
+            mRow.Clear();
+            Vec3 baseAtS = Vec3.Zero;
+            for (int r = 0; r <= uDegree; r++)
+            {
+                int i = iStart + r;
+                double bVal = basis[r];
+                if (bVal == 0.0) continue;
+
+                Vec3 pt = (i == 0 || i == n - 1) ? res[i] : rowDragged[i];
+                baseAtS += pt * bVal;
+
+                if (i > 0 && i < n - 1)
+                {
+                    int k = i - 1;
+                    mRow[k] = bVal * Vec3.Dot(grevilleNormals[k], norm);
+                }
+            }
+
+            double residual = (Vec3.Dot(r0u, norm) + targetNormalH[s]) - Vec3.Dot(baseAtS, norm);
+            for (int p = 0; p < m; p++)
+            {
+                double mp = mRow[p];
+                if (mp == 0.0) continue;
+                double wmp = sw * mp;
+                bVec[p] += wmp * residual;
+                for (int q = p; q < m; q++)
+                {
+                    double mq = mRow[q];
+                    if (mq != 0.0)
+                        aMat[p, q] += wmp * mq;
+                }
+            }
+        }
+
+        if (normalFairingWeight > 0.0 && n >= 3)
+        {
+            // 2nd-difference (D2 = [1, -2, 1]) fairing on lambda (with boundary lambdas pinned at 0).
+            double wf = normalFairingWeight * samples.Length;
+            Span<int> idx = stackalloc int[3];
+            Span<double> coeff = stackalloc double[3] { 1.0, -2.0, 1.0 };
+            for (int i = 1; i <= n - 2; i++)
+            {
+                idx[0] = i - 1;
+                idx[1] = i;
+                idx[2] = i + 1;
+                for (int ta = 0; ta < 3; ta++)
+                {
+                    int ia = idx[ta];
+                    if (ia <= 0 || ia >= n - 1) continue;
+                    int pa = ia - 1;
+                    for (int tb = ta; tb < 3; tb++)
+                    {
+                        int ib = idx[tb];
+                        if (ib <= 0 || ib >= n - 1) continue;
+                        int pb = ib - 1;
+                        if (pb >= pa)
+                            aMat[pa, pb] += wf * coeff[ta] * coeff[tb];
+                    }
+                }
+            }
+        }
+
+        double trace = 0.0;
+        for (int r = 0; r < m; r++)
+        {
+            trace += aMat[r, r];
+            for (int c = r + 1; c < m; c++)
+                aMat[c, r] = aMat[r, c];
+        }
+        double reg = System.Math.Max(1e-12, 1e-10 * (trace / m));
+        for (int r = 0; r < m; r++)
+            aMat[r, r] += reg;
+
+        double[] lambda = DenseLinearSolver.TryFactorizeCholesky(aMat, out var lower)
+            ? DenseLinearSolver.SolveCholesky(lower, bVec)
+            : DenseLinearSolver.Solve(aMat, bVec);
+
+        for (int k = 0; k < m; k++)
+            res[k + 1] = rowDragged[k + 1] + grevilleNormals[k] * lambda[k];
+
+        return res;
+    }
+
+    private static Vec3[] ProjectRowNormalConstraint3D(
+        Vec3[] rowDragged,
+        Vec3[] row0,
+        EdgeSample[] samples,
+        double[] targetNormalH,
+        int uDegree,
+        double[] uKnots,
+        bool enforceOutward)
+    {
+        int n = rowDragged.Length;
+        var res = (Vec3[])rowDragged.Clone();
+        if (n < 2)
+            return res;
+
+        static Vec3 PinEndpoint(Vec3 p, Vec3 p0, EdgeSample e, double hTarget, bool outward)
+        {
+            if (!e.HasSurface)
+                return p;
+
+            Vec3 rel = p - p0;
+            Vec3 tan = rel - e.SurfaceNormal * Vec3.Dot(rel, e.SurfaceNormal);
+            if (outward)
+            {
+                double edgeComp = Vec3.Dot(tan, e.EdgeTangent);
+                double crossComp = Vec3.Dot(tan, e.CrossTangent);
+                double minOutward = System.Math.Max(1e-3, System.Math.Abs(edgeComp) * 0.267949);
+                if (crossComp < minOutward)
+                    tan = e.EdgeTangent * edgeComp + e.CrossTangent * minOutward;
+            }
+            return p0 + tan + e.SurfaceNormal * hTarget;
+        }
+
+        res[0] = PinEndpoint(rowDragged[0], row0[0], samples[0], targetNormalH[0], enforceOutward);
+        res[n - 1] = PinEndpoint(rowDragged[n - 1], row0[n - 1], samples[^1], targetNormalH[^1], enforceOutward);
+
+        int m = n - 2;
+        if (m <= 0)
+            return res;
+
         int dim = 3 * m;
         var aMat = new double[dim, dim];
         var bVec = new double[dim];
 
-        // Identity stay-close term: sum_{i=1..n-2} || P_i - rowDragged[i] ||^2 (weight = 1.0)
         for (int k = 0; k < m; k++)
         {
             Vec3 p0Drag = rowDragged[k + 1];
@@ -2626,7 +2909,6 @@ public static class SingleSpanBlendSolver
             bVec[idx + 2] = p0Drag.Z;
         }
 
-        // High-weight normal constraint: W * sum_s ((R(u_s) - R0(u_s)) . n_s - h_s)^2
         const double normalWeight = 10000.0;
         double sampleScale = normalWeight / System.Math.Max(samples.Length, 1);
 
@@ -2693,6 +2975,111 @@ public static class SingleSpanBlendSolver
         }
 
         return res;
+    }
+
+    private static double ComputeRow0AutoD3Fairing(int uDegree, int uCount)
+    {
+        if (uCount < 4 || uDegree <= 6)
+            return 0.0;
+
+        return uDegree switch
+        {
+            7 => 2e-5,
+            8 => 8e-5,
+            _ => 2.5e-4
+        };
+    }
+
+    private static double ComputeNormalAutoFairing(int uDegree, int uCount)
+    {
+        if (uCount < 3 || uDegree <= 5)
+            return 0.0;
+
+        return uDegree switch
+        {
+            6 => 5e-5,
+            7 => 1.5e-4,
+            8 => 3e-4,
+            _ => 6e-4
+        };
+    }
+
+    private static void SmoothScalarProfilePreserveEnds(double[] values, int iterations)
+    {
+        int n = values.Length;
+        if (n < 3 || iterations <= 0)
+            return;
+
+        var buf = new double[n];
+        for (int iter = 0; iter < iterations; iter++)
+        {
+            buf[0] = values[0];
+            buf[n - 1] = values[n - 1];
+            for (int i = 1; i < n - 1; i++)
+                buf[i] = 0.25 * values[i - 1] + 0.50 * values[i] + 0.25 * values[i + 1];
+            Array.Copy(buf, values, n);
+        }
+    }
+
+    private static double InterpolateScalarTable(double[] xs, double[] ys, double x)
+    {
+        int n = xs.Length;
+        if (n == 0) return 0.0;
+        if (n == 1 || x <= xs[0]) return ys[0];
+        if (x >= xs[n - 1]) return ys[n - 1];
+
+        int lo = 0, hi = n - 1;
+        while (hi - lo > 1)
+        {
+            int mid = (lo + hi) >> 1;
+            if (xs[mid] <= x) lo = mid;
+            else hi = mid;
+        }
+
+        double span = xs[hi] - xs[lo];
+        double alpha = span > 1e-14 ? (x - xs[lo]) / span : 0.0;
+        return ys[lo] + (ys[hi] - ys[lo]) * alpha;
+    }
+
+    private static Vec3 InterpolateUnitDirection(double[] xs, Vec3[] dirs, double x, EdgeSample[] samples)
+    {
+        int n = xs.Length;
+        if (n == 0) return Vec3.YAxis;
+        if (n == 1 || x <= xs[0]) return dirs[0].UnitizeOrDefault(samples[0].CrossTangent);
+        if (x >= xs[n - 1]) return dirs[n - 1].UnitizeOrDefault(samples[^1].CrossTangent);
+
+        int lo = 0, hi = n - 1;
+        while (hi - lo > 1)
+        {
+            int mid = (lo + hi) >> 1;
+            if (xs[mid] <= x) lo = mid;
+            else hi = mid;
+        }
+
+        double span = xs[hi] - xs[lo];
+        double alpha = span > 1e-14 ? (x - xs[lo]) / span : 0.0;
+        return Vec3.Lerp(dirs[lo], dirs[hi], alpha).UnitizeOrDefault(dirs[lo]);
+    }
+
+    private static Vec3 InterpolateSampleNormal(EdgeSample[] samples, double u)
+    {
+        int n = samples.Length;
+        if (n == 0) return Vec3.ZAxis;
+        if (n == 1 || u <= samples[0].NormalizedU) return samples[0].SurfaceNormal.UnitizeOrDefault(Vec3.ZAxis);
+        if (u >= samples[n - 1].NormalizedU) return samples[n - 1].SurfaceNormal.UnitizeOrDefault(Vec3.ZAxis);
+
+        int lo = 0, hi = n - 1;
+        while (hi - lo > 1)
+        {
+            int mid = (lo + hi) >> 1;
+            if (samples[mid].NormalizedU <= u) lo = mid;
+            else hi = mid;
+        }
+
+        double span = samples[hi].NormalizedU - samples[lo].NormalizedU;
+        double alpha = span > 1e-14 ? (u - samples[lo].NormalizedU) / span : 0.0;
+        return Vec3.Lerp(samples[lo].SurfaceNormal, samples[hi].SurfaceNormal, alpha)
+            .UnitizeOrDefault(samples[lo].SurfaceNormal.UnitizeOrDefault(Vec3.ZAxis));
     }
 
     /// <summary>

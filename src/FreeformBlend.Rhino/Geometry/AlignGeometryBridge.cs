@@ -7,6 +7,7 @@ using FreeformBlend.Rhino.Persistence;
 using Rhino;
 using Rhino.DocObjects;
 using Rhino.Geometry;
+using Rhino.Geometry.Intersect;
 
 namespace FreeformBlend.Rhino.Geometry;
 
@@ -58,11 +59,23 @@ public sealed class AlignMasterSpec
 {
     public IReadOnlyList<BoundarySegmentRef> Segments { get; init; } = Array.Empty<BoundarySegmentRef>();
     public AlignMasterIsoparmSpec? Isoparm { get; init; }
+    public IReadOnlyList<Guid> ProjectedTargetObjectIds { get; init; } = Array.Empty<Guid>();
     public bool IsIsoparm => Isoparm.HasValue;
+    public bool IsProjectedTarget => ProjectedTargetObjectIds.Count > 0;
 
     public IReadOnlyList<Guid> GetParentObjectIds()
     {
         var ids = new List<Guid>();
+        if (IsProjectedTarget)
+        {
+            foreach (var id in ProjectedTargetObjectIds)
+            {
+                if (id != Guid.Empty && !ids.Contains(id))
+                    ids.Add(id);
+            }
+            return ids;
+        }
+
         if (Isoparm.HasValue)
         {
             if (Isoparm.Value.SurfaceObjectId != Guid.Empty)
@@ -78,6 +91,18 @@ public sealed class AlignMasterSpec
                 ids.Add(seg.SupportObjectId);
         }
         return ids;
+    }
+
+    public static AlignMasterSpec FromProjectedTargets(IReadOnlyList<Guid> targetObjectIds)
+    {
+        ArgumentNullException.ThrowIfNull(targetObjectIds);
+        var dedup = new List<Guid>(targetObjectIds.Count);
+        foreach (var id in targetObjectIds)
+        {
+            if (id != Guid.Empty && !dedup.Contains(id))
+                dedup.Add(id);
+        }
+        return new AlignMasterSpec { ProjectedTargetObjectIds = dedup };
     }
 
     public static AlignMasterSpec FromObjRef(ObjRef masterRef)
@@ -776,6 +801,11 @@ public static class AlignGeometryBridge
                 rhObj.Geometry, seg.EdgeIndex, resolvedFaceIdx, autoFlipDir)
                 ?? ctx.BoundaryInput.UntrimmedStrip;
 
+            // Gently filter G1/C0 seam spikes on trimmed edges, COS curves, and multi-segment polycurves
+            // without altering Positions or endpoint samples.
+            if (exactStrip is null)
+                samples = SmoothNonIsoEdgeSamples(samples, iterations: 2);
+
             bool useArcLength = exactStrip is null;
             ComputeSuggestedPartialRange(fullCurve, inputInfo.InputEdgeCurve, useArcLength, out double pStart, out double pEnd);
 
@@ -863,6 +893,7 @@ public static class AlignGeometryBridge
             var exactRateSamples = RefineMasterCrossCurvatureRateExact(doc, segments, ctx.BoundaryInput.Samples);
 
             var samples = AlignSampleNormalsToInput(exactRateSamples, inputMeanNormal, out bool autoFlipNormal);
+            samples = SmoothNonIsoEdgeSamples(samples, iterations: 2);
             bool hasSurface = samples.Length > 0 && samples[0].HasSurface;
 
             ComputeSuggestedPartialRange(fullCurve, inputInfo.InputEdgeCurve, useArcLength: true, out double pStart, out double pEnd);
@@ -1628,5 +1659,694 @@ public static class AlignGeometryBridge
                     ctx.Brep.Dispose();
             }
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // P1-A: Surface Project Target Resolution & 3rd-Order Differential Sampling
+    // -------------------------------------------------------------------------
+
+    private readonly struct ProjectedStationHit
+    {
+        public bool IsHit { get; init; }
+        public Point3d Point { get; init; }
+        public BrepFace? Face { get; init; }
+        public double U { get; init; }
+        public double V { get; init; }
+    }
+
+    internal static bool TryValidateProjectedTargets(
+        RhinoDoc doc,
+        IReadOnlyList<Guid> targetObjectIds,
+        out string error)
+    {
+        error = string.Empty;
+        if (doc is null)
+        {
+            error = "Active Rhino document is null.";
+            return false;
+        }
+
+        if (targetObjectIds is null || targetObjectIds.Count == 0)
+        {
+            error = "No target surfaces specified for Project alignment.";
+            return false;
+        }
+
+        int validCount = 0;
+        foreach (Guid id in targetObjectIds)
+        {
+            var rhObj = doc.Objects.FindId(id);
+            if (rhObj is null || rhObj.IsDeleted)
+                continue;
+
+            if (RhinoEdgeSampler.TryResolveBrep(rhObj.Geometry, out Brep? brep, out bool owns) && brep is not null)
+            {
+                bool hasFaces = brep.Faces.Count > 0;
+                if (owns)
+                    brep.Dispose();
+                if (hasFaces)
+                    validCount++;
+            }
+        }
+
+        if (validCount == 0)
+        {
+            error = "Project target surface(s) could not be found or are not valid surfaces/Breps.";
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Projects the input surface's aligned boundary edge onto one or more target Brep/Surface/Extrusion objects
+    /// along <paramref name="resolvedDirection"/> (or closest-point surface normal when <see cref="AlignVectorMode.Normal"/>),
+    /// with optional <paramref name="shrinkToFit"/> binary-search overhang trimming and exact 3rd-order surface partials.
+    /// </summary>
+    public static bool TryBuildProjectedMasterContext(
+        RhinoDoc doc,
+        IReadOnlyList<Guid> targetObjectIds,
+        AlignInputSurfaceInfo inputInfo,
+        AlignVectorSpec vectorSpec,
+        Vector3d? resolvedDirection,
+        bool shrinkToFit,
+        out AlignMasterContext? masterContext,
+        out IReadOnlyList<string> projectionWarnings,
+        out string error,
+        int sampleCount = 65)
+    {
+        masterContext = null;
+        var warnings = new List<string>();
+        projectionWarnings = warnings;
+        error = string.Empty;
+
+        if (doc is null || inputInfo is null)
+        {
+            error = "Invalid document or input surface info.";
+            return false;
+        }
+
+        if (targetObjectIds is null || targetObjectIds.Count == 0)
+        {
+            error = "Project alignment requires at least one target surface or polysurface.";
+            return false;
+        }
+
+        bool useNormal = vectorSpec.Mode == AlignVectorMode.Normal;
+        Vector3d unitDir = Vector3d.ZAxis;
+        if (!useNormal)
+        {
+            if (!resolvedDirection.HasValue || !resolvedDirection.Value.IsValid || resolvedDirection.Value.Length <= 1e-8)
+            {
+                if (vectorSpec.Mode == AlignVectorMode.Picked)
+                    warnings.Add("No picked vector set yet; click Pick... to choose a direction. Falling back to closest-point Normal projection.");
+                else
+                    warnings.Add("Projection direction is unavailable; falling back to closest-point Normal projection.");
+                useNormal = true;
+            }
+            else
+            {
+                unitDir = resolvedDirection.Value;
+                unitDir.Unitize();
+            }
+        }
+
+        sampleCount = System.Math.Max(17, sampleCount);
+        double tol = doc.ModelAbsoluteTolerance > 0.0 ? doc.ModelAbsoluteTolerance : 0.001;
+        ComputeInputReferenceFrame(inputInfo, out _, out Vector3d inputOutwardApproach, out Vector3d inputMeanNormal);
+
+        var resolvedTargets = new List<(Brep Brep, bool Owns)>(targetObjectIds.Count);
+        var brepList = new List<Brep>(targetObjectIds.Count);
+        Curve? projectedCurve = null;
+
+        try
+        {
+            foreach (Guid id in targetObjectIds)
+            {
+                if (id == Guid.Empty)
+                    continue;
+
+                var rhObj = doc.Objects.FindId(id);
+                if (rhObj is null || rhObj.IsDeleted)
+                    continue;
+
+                if (RhinoEdgeSampler.TryResolveBrep(rhObj.Geometry, out Brep? brep, out bool owns) &&
+                    brep is not null && brep.Faces.Count > 0)
+                {
+                    resolvedTargets.Add((brep, owns));
+                    brepList.Add(brep);
+                }
+                else if (owns && brep is not null)
+                {
+                    brep.Dispose();
+                }
+            }
+
+            if (brepList.Count == 0)
+            {
+                error = "No valid target surfaces or polysurfaces were found for Project alignment.";
+                return false;
+            }
+
+            Curve inputEdge = inputInfo.InputEdgeCurve;
+            Interval edgeDom = inputEdge.Domain;
+
+            var queryPts = new Point3d[sampleCount];
+            var queryFracs = new double[sampleCount];
+            for (int k = 0; k < sampleCount; k++)
+            {
+                double frac = (double)k / (sampleCount - 1);
+                queryFracs[k] = frac;
+                queryPts[k] = inputEdge.PointAt(edgeDom.ParameterAt(frac));
+            }
+
+            ProjectedStationHit[] hits = ProjectBatchPoints(brepList, queryPts, useNormal, unitDir, tol);
+            FindLongestContiguousHitRun(hits, out int runStart, out int runEnd, out int totalHits);
+
+            if (totalHits == 0 || runStart < 0)
+            {
+                error = "Input edge projection missed all target surfaces. Adjust the projection vector or enable Normal mode.";
+                return false;
+            }
+
+            bool partialMiss = totalHits < sampleCount;
+            if (partialMiss && shrinkToFit)
+            {
+                double uIn = queryFracs[runStart];
+                if (runStart > 0)
+                {
+                    double lo = queryFracs[runStart - 1];
+                    double hi = queryFracs[runStart];
+                    for (int iter = 0; iter < 12; iter++)
+                    {
+                        double mid = 0.5 * (lo + hi);
+                        Point3d pMid = inputEdge.PointAt(edgeDom.ParameterAt(mid));
+                        var probe = ProjectBatchPoints(brepList, new[] { pMid }, useNormal, unitDir, tol);
+                        if (probe[0].IsHit)
+                            hi = mid;
+                        else
+                            lo = mid;
+                    }
+                    uIn = hi;
+                }
+
+                double uOut = queryFracs[runEnd];
+                if (runEnd < sampleCount - 1)
+                {
+                    double lo = queryFracs[runEnd];
+                    double hi = queryFracs[runEnd + 1];
+                    for (int iter = 0; iter < 12; iter++)
+                    {
+                        double mid = 0.5 * (lo + hi);
+                        Point3d pMid = inputEdge.PointAt(edgeDom.ParameterAt(mid));
+                        var probe = ProjectBatchPoints(brepList, new[] { pMid }, useNormal, unitDir, tol);
+                        if (probe[0].IsHit)
+                            lo = mid;
+                        else
+                            hi = mid;
+                    }
+                    uOut = lo;
+                }
+
+                if (uOut - uIn < 1e-4)
+                {
+                    error = "Projected overlap on target surface(s) is too short to align.";
+                    return false;
+                }
+
+                for (int k = 0; k < sampleCount; k++)
+                {
+                    double frac = uIn + (uOut - uIn) * ((double)k / (sampleCount - 1));
+                    queryPts[k] = inputEdge.PointAt(edgeDom.ParameterAt(frac));
+                }
+
+                hits = ProjectBatchPoints(brepList, queryPts, useNormal, unitDir, tol);
+                FindLongestContiguousHitRun(hits, out runStart, out runEnd, out totalHits);
+                if (totalHits < 2 || runStart < 0)
+                {
+                    error = "Shrink-to-Fit projection produced insufficient valid surface hits.";
+                    return false;
+                }
+            }
+            else if (partialMiss)
+            {
+                warnings.Add("Input edge partially overhangs target surface(s); enable Shrink to Fit or adjust the projection vector.");
+            }
+
+            // Collect valid hits inside the contiguous span [runStart, runEnd].
+            var validHits = new List<ProjectedStationHit>(runEnd - runStart + 1);
+            for (int k = runStart; k <= runEnd; k++)
+            {
+                if (hits[k].IsHit && hits[k].Face is not null)
+                    validHits.Add(hits[k]);
+            }
+
+            if (validHits.Count < 2)
+            {
+                error = "Insufficient projection hits on target surface(s) to construct an alignment boundary.";
+                return false;
+            }
+
+            int m = validHits.Count;
+            var projectedPoints = new Point3d[m];
+            for (int k = 0; k < m; k++)
+                projectedPoints[k] = validHits[k].Point;
+
+            // Build exact 3rd-order differential EdgeSamples along the projected path.
+            var rawSamples = new EdgeSample[m];
+            Vector3d prevEdgeTan = Vector3d.XAxis;
+            Vector3d prevNormal = Vector3d.ZAxis;
+            for (int k = 0; k < m; k++)
+            {
+                ProjectedStationHit h = validHits[k];
+                BrepFace face = h.Face!;
+                Surface surf = face.UnderlyingSurface();
+                Interval uDom = surf.Domain(0);
+                Interval vDom = surf.Domain(1);
+                double u = System.Math.Clamp(h.U, uDom.Min, uDom.Max);
+                double v = System.Math.Clamp(h.V, vDom.Min, vDom.Max);
+
+                if (!surf.Evaluate(u, v, 3, out Point3d evalPt, out Vector3d[] ders) || ders.Length < 5)
+                {
+                    error = "Failed to evaluate 3rd-order surface derivatives on the projected target surface.";
+                    return false;
+                }
+
+                Vector3d su = ders[0];
+                Vector3d sv = ders[1];
+                Vector3d normal = Vector3d.CrossProduct(su, sv);
+                if (!normal.Unitize()) normal = Vector3d.ZAxis;
+                if (face.OrientationIsReversed) normal.Reverse();
+
+                // Enforce station-to-station normal continuity across unjoined multi-surface targets
+                // before evaluating sign-dependent 2nd and 3rd fundamental form terms.
+                if (k > 0 && Vector3d.Multiply(normal, prevNormal) < 0.0)
+                    normal.Reverse();
+                prevNormal = normal;
+
+                Vector3d edgeRaw = k == 0
+                    ? projectedPoints[1] - projectedPoints[0]
+                    : (k == m - 1
+                        ? projectedPoints[m - 1] - projectedPoints[m - 2]
+                        : projectedPoints[k + 1] - projectedPoints[k - 1]);
+
+                edgeRaw -= normal * Vector3d.Multiply(edgeRaw, normal);
+                Vector3d edgeTan = edgeRaw;
+                if (!edgeTan.Unitize())
+                {
+                    edgeTan = prevEdgeTan - normal * Vector3d.Multiply(prevEdgeTan, normal);
+                    if (!edgeTan.Unitize())
+                    {
+                        edgeTan = su;
+                        if (!edgeTan.Unitize()) edgeTan = Vector3d.XAxis;
+                    }
+                }
+                prevEdgeTan = edgeTan;
+
+                Vector3d cross = Vector3d.CrossProduct(normal, edgeTan);
+                if (!cross.Unitize()) cross = Vector3d.YAxis;
+                if (Vector3d.Multiply(cross, inputOutwardApproach) < 0.0)
+                    cross.Reverse();
+
+                RhinoEdgeSampler.ComputeSecondFundamentalFormPublic(
+                    su, sv, ders[2], ders[3], ders[4], normal, edgeTan, cross,
+                    out double kappaEE, out double kappaEC, out double kappaCC);
+
+                double rate = ders.Length >= 9
+                    ? ComputeExactGeodesicCurvatureRate(ders, normal, cross)
+                    : 0.0;
+
+                rawSamples[k] = new EdgeSample(
+                    NormalizedU: (double)k / (m - 1),
+                    Position: RhinoEdgeSampler.ToVec3(evalPt),
+                    EdgeTangent: RhinoEdgeSampler.ToVec3(edgeTan),
+                    CrossTangent: RhinoEdgeSampler.ToVec3(cross),
+                    SurfaceNormal: RhinoEdgeSampler.ToVec3(normal),
+                    KappaEE: kappaEE,
+                    KappaEC: kappaEC,
+                    KappaCC: kappaCC,
+                    HasSurface: true,
+                    CrossCurvatureRate: double.IsFinite(rate) ? rate : 0.0,
+                    IsoCrossDirection: null);
+            }
+
+            var alignedSamples = AlignSampleNormalsToInput(rawSamples, inputMeanNormal, out bool autoFlipNormal);
+
+            // Build smooth projected curve for viewport Partial handles & COS preview.
+            var dedupPts = DeduplicateClosePoints(projectedPoints, System.Math.Max(tol * 0.1, 1e-6));
+            if (dedupPts.Count >= 4)
+                projectedCurve = Curve.CreateInterpolatedCurve(dedupPts, 3);
+            if (projectedCurve is null || !projectedCurve.IsValid)
+            {
+                projectedCurve?.Dispose();
+                projectedCurve = new PolylineCurve(dedupPts.Count >= 2 ? dedupPts : projectedPoints);
+            }
+
+            if (!projectedCurve.IsValid || projectedCurve.GetLength() <= 1e-7)
+            {
+                error = "Projected boundary curve collapsed to zero length on target surface(s).";
+                return false;
+            }
+
+            projectedCurve.Domain = new Interval(0.0, 1.0);
+
+            masterContext = new AlignMasterContext
+            {
+                MasterBoundary = new AlignMasterBoundary
+                {
+                    Samples = alignedSamples,
+                    UntrimmedStrip = null,
+                    HasSurface = true
+                },
+                FullMasterCurve = projectedCurve,
+                AutoFlippedDirection = false,
+                AutoFlippedNormal = autoFlipNormal,
+                SuggestedPartialStart = 0.0,
+                SuggestedPartialEnd = 1.0,
+                HasSurface = true,
+                UseArcLengthPartial = false
+            };
+            projectedCurve = null; // Ownership transferred.
+            return true;
+        }
+        finally
+        {
+            projectedCurve?.Dispose();
+            foreach (var entry in resolvedTargets)
+            {
+                if (entry.Owns)
+                    entry.Brep.Dispose();
+            }
+        }
+    }
+
+    private static ProjectedStationHit[] ProjectBatchPoints(
+        IReadOnlyList<Brep> breps,
+        Point3d[] queryPts,
+        bool useNormal,
+        Vector3d unitDir,
+        double tol)
+    {
+        int count = queryPts.Length;
+        var results = new ProjectedStationHit[count];
+
+        if (useNormal)
+        {
+            for (int k = 0; k < count; k++)
+                results[k] = ProjectPointClosestOnBreps(breps, queryPts[k]);
+            return results;
+        }
+
+        Point3d[]? allHits = Intersection.ProjectPointsToBrepsEx(breps, queryPts, unitDir, tol, out int[]? indices);
+        if (allHits is null || indices is null || allHits.Length == 0)
+            return results;
+
+        var bestPts = new Point3d[count];
+        var bestDistSq = new double[count];
+        var hasHit = new bool[count];
+        for (int k = 0; k < count; k++)
+            bestDistSq[k] = double.PositiveInfinity;
+
+        int hitLen = System.Math.Min(allHits.Length, indices.Length);
+        for (int h = 0; h < hitLen; h++)
+        {
+            int idx = indices[h];
+            if (idx < 0 || idx >= count)
+                continue;
+
+            Point3d pt = allHits[h];
+            if (!pt.IsValid)
+                continue;
+
+            double dSq = queryPts[idx].DistanceToSquared(pt);
+            if (dSq < bestDistSq[idx])
+            {
+                bestDistSq[idx] = dSq;
+                bestPts[idx] = pt;
+                hasHit[idx] = true;
+            }
+        }
+
+        for (int k = 0; k < count; k++)
+        {
+            if (hasHit[k])
+                results[k] = ResolveHitFaceAndUv(breps, bestPts[k]);
+        }
+
+        return results;
+    }
+
+    private static ProjectedStationHit ProjectPointClosestOnBreps(IReadOnlyList<Brep> breps, Point3d query)
+    {
+        double bestDistSq = double.PositiveInfinity;
+        Brep? bestBrep = null;
+        Point3d bestPt = Point3d.Unset;
+        ComponentIndex bestCi = ComponentIndex.Unset;
+        double bestS = 0.0, bestT = 0.0;
+
+        for (int b = 0; b < breps.Count; b++)
+        {
+            Brep brep = breps[b];
+            if (brep.ClosestPoint(query, out Point3d cp, out ComponentIndex ci, out double s, out double t, 0.0, out _))
+            {
+                double dSq = query.DistanceToSquared(cp);
+                if (dSq < bestDistSq)
+                {
+                    bestDistSq = dSq;
+                    bestBrep = brep;
+                    bestPt = cp;
+                    bestCi = ci;
+                    bestS = s;
+                    bestT = t;
+                }
+            }
+        }
+
+        if (bestBrep is null || !bestPt.IsValid)
+            return default;
+
+        return ResolveFaceUvOnBrep(bestBrep, bestPt, bestCi, bestS, bestT);
+    }
+
+    private static ProjectedStationHit ResolveHitFaceAndUv(IReadOnlyList<Brep> breps, Point3d hitPt)
+    {
+        double bestDistSq = double.PositiveInfinity;
+        Brep? bestBrep = null;
+        Point3d bestPt = hitPt;
+        ComponentIndex bestCi = ComponentIndex.Unset;
+        double bestS = 0.0, bestT = 0.0;
+
+        for (int b = 0; b < breps.Count; b++)
+        {
+            Brep brep = breps[b];
+            if (brep.ClosestPoint(hitPt, out Point3d cp, out ComponentIndex ci, out double s, out double t, 0.0, out _))
+            {
+                double dSq = hitPt.DistanceToSquared(cp);
+                if (dSq < bestDistSq)
+                {
+                    bestDistSq = dSq;
+                    bestBrep = brep;
+                    bestPt = cp;
+                    bestCi = ci;
+                    bestS = s;
+                    bestT = t;
+                }
+            }
+        }
+
+        if (bestBrep is null)
+            return default;
+
+        return ResolveFaceUvOnBrep(bestBrep, bestPt, bestCi, bestS, bestT);
+    }
+
+    private static ProjectedStationHit ResolveFaceUvOnBrep(
+        Brep brep,
+        Point3d pt,
+        ComponentIndex ci,
+        double s,
+        double t)
+    {
+        if (ci.ComponentIndexType == ComponentIndexType.BrepFace &&
+            ci.Index >= 0 && ci.Index < brep.Faces.Count)
+        {
+            return new ProjectedStationHit
+            {
+                IsHit = true,
+                Point = pt,
+                Face = brep.Faces[ci.Index],
+                U = s,
+                V = t
+            };
+        }
+
+        // Edge or vertex hit: pick the closest face via UnderlyingSurface.ClosestPoint.
+        BrepFace? bestFace = null;
+        double bestU = 0.0, bestV = 0.0;
+        double bestDistSq = double.PositiveInfinity;
+
+        for (int f = 0; f < brep.Faces.Count; f++)
+        {
+            BrepFace face = brep.Faces[f];
+            Surface surf = face.UnderlyingSurface();
+            if (surf.ClosestPoint(pt, out double u, out double v))
+            {
+                Point3d eval = surf.PointAt(u, v);
+                double dSq = pt.DistanceToSquared(eval);
+                if (dSq < bestDistSq)
+                {
+                    bestDistSq = dSq;
+                    bestFace = face;
+                    bestU = u;
+                    bestV = v;
+                }
+            }
+        }
+
+        if (bestFace is null)
+            return default;
+
+        return new ProjectedStationHit
+        {
+            IsHit = true,
+            Point = pt,
+            Face = bestFace,
+            U = bestU,
+            V = bestV
+        };
+    }
+
+    private static void FindLongestContiguousHitRun(
+        ProjectedStationHit[] hits,
+        out int bestStart,
+        out int bestEnd,
+        out int totalHits)
+    {
+        bestStart = -1;
+        bestEnd = -1;
+        totalHits = 0;
+        int bestLen = 0;
+        int curStart = -1;
+
+        for (int i = 0; i < hits.Length; i++)
+        {
+            if (hits[i].IsHit)
+            {
+                totalHits++;
+                if (curStart < 0)
+                    curStart = i;
+                int len = i - curStart + 1;
+                if (len > bestLen)
+                {
+                    bestLen = len;
+                    bestStart = curStart;
+                    bestEnd = i;
+                }
+            }
+            else
+            {
+                curStart = -1;
+            }
+        }
+    }
+
+    private static List<Point3d> DeduplicateClosePoints(Point3d[] points, double minDist)
+    {
+        var result = new List<Point3d>(points.Length);
+        double minDistSq = minDist * minDist;
+        for (int i = 0; i < points.Length; i++)
+        {
+            if (result.Count == 0 || result[^1].DistanceToSquared(points[i]) > minDistSq)
+                result.Add(points[i]);
+        }
+
+        if (points.Length >= 2 && result.Count > 0 && result[^1].DistanceToSquared(points[^1]) > 1e-16)
+        {
+            if (result.Count == 1)
+                result.Add(points[^1]);
+            else
+                result[^1] = points[^1];
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Applies endpoint-preserving (0.25, 0.50, 0.25) differential-field smoothing to non-iso
+    /// master samples (trimmed edges, COS, multi-segment chains/polycurves) to damp G1/C0 sub-segment
+    /// seam spikes before AlignSolver while keeping <see cref="EdgeSample.Position"/> and endpoints exact.
+    /// </summary>
+    private static EdgeSample[] SmoothNonIsoEdgeSamples(EdgeSample[] samples, int iterations = 2)
+    {
+        int n = samples.Length;
+        if (n < 3 || iterations <= 0)
+            return samples;
+
+        var curr = (EdgeSample[])samples.Clone();
+        var next = new EdgeSample[n];
+
+        for (int iter = 0; iter < iterations; iter++)
+        {
+            next[0] = curr[0];
+            next[n - 1] = curr[n - 1];
+
+            for (int i = 1; i < n - 1; i++)
+            {
+                EdgeSample prevS = curr[i - 1];
+                EdgeSample midS = curr[i];
+                EdgeSample nextS = curr[i + 1];
+
+                Vec3 etRaw = prevS.EdgeTangent * 0.25 + midS.EdgeTangent * 0.50 + nextS.EdgeTangent * 0.25;
+
+                if (midS.HasSurface && prevS.HasSurface && nextS.HasSurface)
+                {
+                    Vec3 nRaw = prevS.SurfaceNormal * 0.25 + midS.SurfaceNormal * 0.50 + nextS.SurfaceNormal * 0.25;
+                    Vec3 nUnit = NormalizeOrFallback(nRaw, midS.SurfaceNormal);
+
+                    Vec3 etProj = etRaw - nUnit * Vec3.Dot(etRaw, nUnit);
+                    Vec3 etUnit = NormalizeOrFallback(etProj, midS.EdgeTangent);
+
+                    Vec3 ctRaw = prevS.CrossTangent * 0.25 + midS.CrossTangent * 0.50 + nextS.CrossTangent * 0.25;
+                    Vec3 ctProj = ctRaw - nUnit * Vec3.Dot(ctRaw, nUnit);
+                    Vec3 ctOrtho = ctProj - etUnit * Vec3.Dot(ctProj, etUnit);
+                    Vec3 ctUnit = ctOrtho.Length > 1e-9
+                        ? ctOrtho / ctOrtho.Length
+                        : NormalizeOrFallback(ctProj, midS.CrossTangent);
+                    if (Vec3.Dot(ctUnit, midS.CrossTangent) < 0.0)
+                        ctUnit = -ctUnit;
+
+                    double kEE = 0.25 * prevS.KappaEE + 0.50 * midS.KappaEE + 0.25 * nextS.KappaEE;
+                    double kEC = 0.25 * prevS.KappaEC + 0.50 * midS.KappaEC + 0.25 * nextS.KappaEC;
+                    double kCC = 0.25 * prevS.KappaCC + 0.50 * midS.KappaCC + 0.25 * nextS.KappaCC;
+                    double kRate = 0.25 * prevS.CrossCurvatureRate + 0.50 * midS.CrossCurvatureRate + 0.25 * nextS.CrossCurvatureRate;
+
+                    next[i] = midS with
+                    {
+                        EdgeTangent = etUnit,
+                        CrossTangent = ctUnit,
+                        SurfaceNormal = nUnit,
+                        KappaEE = kEE,
+                        KappaEC = kEC,
+                        KappaCC = kCC,
+                        CrossCurvatureRate = kRate
+                    };
+                }
+                else
+                {
+                    Vec3 etUnit = NormalizeOrFallback(etRaw, midS.EdgeTangent);
+                    next[i] = midS with { EdgeTangent = etUnit };
+                }
+            }
+
+            (curr, next) = (next, curr);
+        }
+
+        return curr;
+    }
+
+    private static Vec3 NormalizeOrFallback(Vec3 v, Vec3 fallback)
+    {
+        double len = v.Length;
+        return len > 1e-9 && double.IsFinite(len) ? v / len : fallback;
     }
 }

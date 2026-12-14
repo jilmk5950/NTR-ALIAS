@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Eto.Drawing;
 using Eto.Forms;
 using FreeformBlend.Core.Align;
 using FreeformBlend.Core.Models;
 using FreeformBlend.Rhino.Persistence;
 using FreeformBlend.Rhino.Shared;
+using Rhino.Geometry;
 
 namespace FreeformBlend.Rhino.UI;
 
@@ -50,7 +52,27 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
     private readonly CheckBox _lockPositionRow = ControlWindowPrimitives.CreateCheckBox(
         "Lock Position Row",
         "Keep boundary CV row (Row 0) frozen while adjusting G1/G2/G3 interior rows");
-    private readonly DropDown _alignmentType = ControlWindowPrimitives.CreateCompactDropDown("Edge");
+    private readonly DropDown _alignmentType = ControlWindowPrimitives.CreateCompactDropDown("Edge", "Project");
+    private readonly CheckBox _vectorConstraintCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Vector",
+        "Constrain interior CV displacement strictly along the projection vector (Edge + Vector mode)");
+    private readonly Panel _vectorConstraintPanel = new();
+    private readonly CheckBox _shrinkToFitCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Shrink to Fit",
+        "Clamp projection range to the valid hit interval when the input edge overhangs the target surface");
+    private readonly CheckBox _extendCosCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Extend COS",
+        "Extend projected COS curve to target surface boundaries");
+    private readonly CheckBox _noCosCheck = ControlWindowPrimitives.CreateCheckBox(
+        "No COS",
+        "Skip creating a projected Curve-on-Surface curve on commit (uncheck to add the projected curve)");
+    private readonly Button _useCosBtn = ControlWindowPrimitives.CreateButton(
+        "Use COS",
+        62,
+        "Create COS curve and switch to Edge mode for full Edge/Skew/Position Influence controls");
+    private readonly Panel _projectOptionsPanel = new();
+    private readonly Panel _vectorHostPanel = new();
+    private readonly VectorOptionsPanel _vectorPanel;
     private readonly CheckBox _tangentBalance = ControlWindowPrimitives.CreateCheckBox(
         "Tangent Balance",
         "Match cross-boundary tangent arm proportions evenly along the master");
@@ -63,6 +85,7 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
     private readonly CheckBox _explicitControlCheck = ControlWindowPrimitives.CreateCheckBox(
         "Explicit Control",
         "Keep explicit U/V degree and span counts (OFF = auto-match master structure)");
+    private readonly Panel _posInfluencePanel = new();
     private readonly Slider _posInfluenceSlider = ControlWindowPrimitives.CreateSmoothSlider(0, 100, 20);
     private readonly NumericStepper _posInfluenceNum = ControlWindowPrimitives.CreateStepper(
         0.00, 1.00, 0.05, 2, 56,
@@ -196,6 +219,9 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
     public event Action<AlignDefinition>? ParametersChanged;
     public event Action<AlignDefinition>? SliderDragging;
     public event Action? SliderDragCompleted;
+    public event Action? RefreshViewVectorRequested;
+    public event Action? PickVectorRequested;
+    public event Action? UseCosRequested;
     public event Action? UndoRequested;
     public event Action? RedoRequested;
     public event Action? ResetRequested;
@@ -212,13 +238,14 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         _definition = initialDefinition.Clone();
         _masterHasSurface = _definition.HasMasterSurface;
         _sliderSettleGuard = ControlWindowPrimitives.AttachSliderSettleTimer(CompleteSliderDrag);
+        _vectorPanel = new VectorOptionsPanel(includeNormalOption: true, labelWidth: 64, extraActionButton: _useCosBtn);
 
-        _allDropDowns =
-        [
+        _allDropDowns = new[]
+        {
             _continuity, _alignmentType, _oppositeEdgeLock,
             _startOuterEdge, _endOuterEdge,
             _continuityCheck, _g2Metric, _dragUpdate, _modifyMode
-        ];
+        }.Concat(_vectorPanel.TrackedDropDowns).ToArray();
         _allSteppers =
         [
             _posInfluenceNum, _extraCvRows, _blendFactorNum,
@@ -227,20 +254,22 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
             _startTanNum, _endTanNum, _startCurvNum, _endCurvNum, _startG3Num, _endG3Num,
             _partialStartNum, _partialEndNum, _combScaleNum, _dragSensNum
         ];
-        _allSpaceControls =
-        [
-            _lockPositionRow, _tangentBalance, _blendingCheck, _partialCheck, _explicitControlCheck,
+        _allSpaceControls = new Control[]
+        {
+            _lockPositionRow, _vectorConstraintCheck, _shrinkToFitCheck, _extendCosCheck, _noCosCheck,
+            _tangentBalance, _blendingCheck, _partialCheck, _explicitControlCheck,
             _alignStartEndTogether, _autoScaleG2, _autoScaleG3, _flipMasterDir, _flipMasterNormal,
             _showDeviationComb, _proxyDisplayCheck, _showCvHullCheck, _createHistoryCheck, _makeNonRationalCheck
-        ];
-        _allButtons = [_undoBtn, _redoBtn, _resetBtn, _revertBtn, _applyBtn];
+        }.Concat(_vectorPanel.TrackedSpaceConsumingControls).ToArray();
+        _allButtons = new[]
+        {
+            _undoBtn, _redoBtn, _resetBtn, _revertBtn, _applyBtn
+        }.Concat(_vectorPanel.TrackedButtons).ToArray();
 
         Title = isEditMode ? "Freeform Align (Edit)" : "Freeform Align Control";
         _undoBtn.Enabled = false;
         _redoBtn.Enabled = false;
         _applyBtn.Text = isEditMode ? "Update" : "Apply";
-        _alignmentType.SelectedIndex = 0;
-        _alignmentType.Enabled = false; // P0 supports Edge alignment; P1 adds Project.
         _modifyMode.Enabled = !isEditMode;
 
         BuildLayout();
@@ -319,13 +348,47 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         };
 
         // 1. Align Options
+        _vectorConstraintPanel.Content = _vectorConstraintCheck;
+        _projectOptionsPanel.Content = new StackLayout
+        {
+            Orientation = Orientation.Vertical,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Spacing = 3,
+            Items =
+            {
+                ControlWindowPrimitives.MakeCheckPairRow(_shrinkToFitCheck, _extendCosCheck),
+                _noCosCheck
+            }
+        };
+        _vectorHostPanel.Content = new StackLayout
+        {
+            Orientation = Orientation.Vertical,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Spacing = 3,
+            Padding = new Padding(4, 1, 0, 2),
+            Items = { _vectorPanel }
+        };
+        _posInfluencePanel.Content = ControlWindowPrimitives.MakeSliderRow("Pos. Infl.", _posInfluenceSlider, _posInfluenceNum, 56);
+
         stack.Items.Add(ControlWindowPrimitives.MakeSectionHeader("Align Options"));
         stack.Items.Add(ControlWindowPrimitives.MakeLabeledRow("Continuity", _continuity, 68));
         stack.Items.Add(ControlWindowPrimitives.MakeCheckPairRow(_lockPositionRow, _tangentBalance));
-        stack.Items.Add(ControlWindowPrimitives.MakeLabeledRow("Align Type", _alignmentType, 68));
+        stack.Items.Add(new TableLayout
+        {
+            Spacing = new Size(6, 0),
+            Rows =
+            {
+                new TableRow(
+                    new TableCell(ControlWindowPrimitives.MakeLeftLabel("Align Type", 68), false),
+                    new TableCell(_alignmentType, true),
+                    new TableCell(_vectorConstraintPanel, false))
+            }
+        });
+        stack.Items.Add(_projectOptionsPanel);
+        stack.Items.Add(_vectorHostPanel);
         stack.Items.Add(ControlWindowPrimitives.MakeCheckPairRow(_blendingCheck, _partialCheck));
         stack.Items.Add(_explicitControlCheck);
-        stack.Items.Add(ControlWindowPrimitives.MakeSliderRow("Pos. Infl.", _posInfluenceSlider, _posInfluenceNum, 56));
+        stack.Items.Add(_posInfluencePanel);
 
         // 2. Blending Options
         _blendingPanel.Content = new StackLayout
@@ -569,6 +632,36 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
             UpdateConditionalVisibility();
             EmitChanged();
         };
+        _alignmentType.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            RefreshScaleRows(ratioMode: IsEffectiveTangentBalance());
+            UpdateConditionalVisibility();
+            _suppressEvents = false;
+            EmitChanged();
+        };
+        _vectorConstraintCheck.CheckedChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            RefreshScaleRows(ratioMode: IsEffectiveTangentBalance());
+            UpdateConditionalVisibility();
+            _suppressEvents = false;
+            EmitChanged();
+        };
+        _shrinkToFitCheck.CheckedChanged += (_, _) => EmitChanged();
+        _extendCosCheck.CheckedChanged += (_, _) => EmitChanged();
+        _noCosCheck.CheckedChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            UpdateConditionalVisibility();
+            EmitChanged();
+        };
+        _useCosBtn.Click += (_, _) => { _sliderSettleGuard.Stop(); UseCosRequested?.Invoke(); };
+        _vectorPanel.SpecChanged += _ => EmitChanged();
+        _vectorPanel.RefreshViewRequested += () => RefreshViewVectorRequested?.Invoke();
+        _vectorPanel.PickVectorRequested += () => PickVectorRequested?.Invoke();
         _lockPositionRow.CheckedChanged += (_, _) => EmitChanged();
         _tangentBalance.CheckedChanged += (_, _) =>
         {
@@ -911,7 +1004,10 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         SliderDragCompleted?.Invoke();
     }
 
-    public void SyncFromDefinition(AlignDefinition def, AlignBaseArmLengths? baseArmLengths = null)
+    public void SyncFromDefinition(
+        AlignDefinition def,
+        AlignBaseArmLengths? baseArmLengths = null,
+        Vector3d? resolvedVectorDir = null)
     {
         _isDraggingScaleSlider = false;
         _suppressEvents = true;
@@ -926,6 +1022,17 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
 
         _continuity.SelectedIndex = _masterHasSurface ? (int)p.Continuity : 0;
         _continuity.Enabled = _masterHasSurface;
+        bool isProjectedOnly = _definition.MasterSegments.Count > 0 &&
+            _definition.MasterSegments[0].Kind == AlignMasterKind.ProjectedSurface;
+        _alignmentType.SelectedIndex = isProjectedOnly
+            ? (int)SurfaceAlignmentType.Project
+            : (_masterHasSurface ? (int)p.AlignmentType : (int)SurfaceAlignmentType.Edge);
+        _alignmentType.Enabled = _masterHasSurface && !isProjectedOnly;
+        _vectorConstraintCheck.Checked = p.VectorConstraint;
+        _shrinkToFitCheck.Checked = p.ShrinkToFit;
+        _extendCosCheck.Checked = p.ExtendCos;
+        _noCosCheck.Checked = p.NoCos;
+        _vectorPanel.SetSpec(p.VectorSpec, resolvedVectorDir);
         _lockPositionRow.Checked = p.LockPositionRow;
         _tangentBalance.Checked = p.TangentBalance;
         _blendingCheck.Checked = p.Blending;
@@ -966,7 +1073,7 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         _startG3Row.StoredScale = System.Math.Clamp(p.StartG3Scale, -50.0, 50.0);
         _endG3Row.StoredScale = System.Math.Clamp(p.EffectiveEndG3Scale, -50.0, 50.0);
 
-        RefreshScaleRows(ratioMode: p.TangentBalance);
+        RefreshScaleRows(ratioMode: p.TangentBalance && p.AlignmentType == SurfaceAlignmentType.Edge && !p.VectorConstraint);
 
         SetSliderAndStepper(_partialStartSlider, _partialStartNum, p.PartialStart, 1000.0);
         SetSliderAndStepper(_partialEndSlider, _partialEndNum, p.PartialEnd, 1000.0);
@@ -990,6 +1097,11 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         _suppressEvents = false;
     }
 
+    public void UpdateVectorReadout(Vector3d? resolvedVectorDir)
+    {
+        _vectorPanel.UpdateResolvedReadout(resolvedVectorDir);
+    }
+
     private void UpdateConditionalVisibility()
     {
         var cont = _masterHasSurface
@@ -999,15 +1111,26 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         bool g1Plus = cont >= ContinuityOrder.G1;
         bool g2Plus = cont >= ContinuityOrder.G2;
         bool g3Plus = cont >= ContinuityOrder.G3;
+        bool isProject = _masterHasSurface && _alignmentType.SelectedIndex == (int)SurfaceAlignmentType.Project;
+        bool isEdgeVector = _masterHasSurface && !isProject && _vectorConstraintCheck.Checked == true && g1Plus;
         bool together = _alignStartEndTogether.Checked == true;
-        bool tanBal = _tangentBalance.Checked == true;
+        bool tanBal = _tangentBalance.Checked == true && !isProject && !isEdgeVector;
 
         _lockPositionRow.Enabled = g1Plus;
-        _tangentBalance.Enabled = g1Plus;
+        _tangentBalance.Visible = !isProject && !isEdgeVector;
+        _tangentBalance.Enabled = g1Plus && !isProject && !isEdgeVector;
+
+        _vectorConstraintPanel.Visible = !isProject;
+        _vectorConstraintCheck.Enabled = !isProject && g1Plus && _masterHasSurface;
+        _projectOptionsPanel.Visible = isProject;
+        _extendCosCheck.Enabled = isProject && _noCosCheck.Checked != true;
+        _useCosBtn.Visible = isProject;
+        _vectorHostPanel.Visible = _masterHasSurface && (isProject || isEdgeVector);
+        _posInfluencePanel.Visible = !isProject && !isEdgeVector;
 
         _blendingPanel.Visible = _blendingCheck.Checked == true;
         _explicitPanel.Visible = _explicitControlCheck.Checked == true;
-        _outerEdgePanel.Visible = g1Plus;
+        _outerEdgePanel.Visible = g1Plus && !isProject && !isEdgeVector;
         _scalePanel.Visible = g1Plus;
         _g2ScalePanel.Visible = g2Plus;
         _g3ScalePanel.Visible = g3Plus;
@@ -1062,7 +1185,7 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
             {
                 bool prevSuppress = _suppressEvents;
                 _suppressEvents = true;
-                RefreshScaleRows(ratioMode: _tangentBalance.Checked == true);
+                RefreshScaleRows(ratioMode: IsEffectiveTangentBalance());
                 _suppressEvents = prevSuppress;
             }
         }
@@ -1131,7 +1254,11 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
 
         bool explicitOn = _explicitControlCheck.Checked == true;
         bool together = _alignStartEndTogether.Checked == true;
-        bool tanBal = _tangentBalance.Checked == true;
+        var alignType = _masterHasSurface
+            ? (SurfaceAlignmentType)System.Math.Clamp(_alignmentType.SelectedIndex, 0, 1)
+            : SurfaceAlignmentType.Edge;
+        bool vectorConstraint = alignType == SurfaceAlignmentType.Edge && _vectorConstraintCheck.Checked == true;
+        bool tanBal = _tangentBalance.Checked == true && alignType == SurfaceAlignmentType.Edge && !vectorConstraint;
         bool scalesLinked = together || tanBal;
 
         double pStart = System.Math.Clamp(_partialStartNum.Value, 0.0, 0.99);
@@ -1152,6 +1279,12 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         _definition.Parameters = _definition.Parameters with
         {
             Continuity = cont,
+            AlignmentType = alignType,
+            VectorConstraint = vectorConstraint,
+            VectorSpec = _vectorPanel.Spec,
+            ShrinkToFit = _shrinkToFitCheck.Checked == true,
+            ExtendCos = _extendCosCheck.Checked == true,
+            NoCos = _noCosCheck.Checked == true,
             LockPositionRow = _lockPositionRow.Checked == true,
             PositionInfluence = System.Math.Clamp(_posInfluenceNum.Value, 0.0, 1.0),
             ExplicitControl = explicitOn,
@@ -1187,6 +1320,13 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
             ModifyMode = (AlignModifyMode)System.Math.Clamp(_modifyMode.SelectedIndex, 0, 1),
             ContinuityCheck = (AlignContinuityCheckType)System.Math.Clamp(_continuityCheck.SelectedIndex, 0, 4)
         };
+    }
+
+    private bool IsEffectiveTangentBalance()
+    {
+        bool isProject = _masterHasSurface && _alignmentType.SelectedIndex == (int)SurfaceAlignmentType.Project;
+        bool isEdgeVector = _masterHasSurface && !isProject && _vectorConstraintCheck.Checked == true;
+        return _tangentBalance.Checked == true && !isProject && !isEdgeVector;
     }
 
     private static void SetSliderAndStepper(Slider slider, NumericStepper stepper, double value, double scale)

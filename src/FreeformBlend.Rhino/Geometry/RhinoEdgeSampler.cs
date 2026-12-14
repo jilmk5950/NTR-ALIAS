@@ -593,6 +593,9 @@ public static class RhinoEdgeSampler
                 KeepInteriorPoint = keepInteriorPt
             };
 
+            // Gently filter G1/C0 seam spikes on interior COS curves while keeping Positions and endpoints exact.
+            samples = SmoothNonIsoEdgeSamples(samples, iterations: 2);
+
             return new SampledBoundaryContext
             {
                 BoundaryInput = new EdgeBoundaryInput
@@ -1177,6 +1180,11 @@ public static class RhinoEdgeSampler
                 if (adjStart.HasValue) adjStart = -adjStart.Value;
                 if (adjEnd.HasValue) adjEnd = -adjEnd.Value;
             }
+
+            // Gently filter G1/C0 seam spikes on non-exact (trimmed / shifted / polycurve) edges
+            // without touching true untrimmed natural edges (isoStrip != null), Positions, or endpoints.
+            if (isoStrip is null)
+                samples = SmoothNonIsoEdgeSamples(samples, iterations: 2);
 
             return new SampledBoundaryContext
             {
@@ -2505,6 +2513,8 @@ public static class RhinoEdgeSampler
                     HasSurface: false);
             }
 
+            samples = SmoothNonIsoEdgeSamples(samples, iterations: 2);
+
             return new EdgeBoundaryInput
             {
                 Samples = samples,
@@ -2995,6 +3005,85 @@ public static class RhinoEdgeSampler
             if (ownsBrep)
                 brep.Dispose();
         }
+    }
+
+    /// <summary>
+    /// Applies endpoint-preserving (0.25, 0.50, 0.25) differential-field smoothing to non-iso
+    /// boundary samples (COS, trimmed edges, polycurves) to damp G1/C0 seam spikes before solving
+    /// while keeping <see cref="EdgeSample.Position"/> and endpoints exact.
+    /// </summary>
+    internal static EdgeSample[] SmoothNonIsoEdgeSamples(EdgeSample[] samples, int iterations = 2)
+    {
+        int n = samples.Length;
+        if (n < 3 || iterations <= 0)
+            return samples;
+
+        var curr = (EdgeSample[])samples.Clone();
+        var next = new EdgeSample[n];
+
+        for (int iter = 0; iter < iterations; iter++)
+        {
+            next[0] = curr[0];
+            next[n - 1] = curr[n - 1];
+
+            for (int i = 1; i < n - 1; i++)
+            {
+                EdgeSample prevS = curr[i - 1];
+                EdgeSample midS = curr[i];
+                EdgeSample nextS = curr[i + 1];
+
+                Vec3 etRaw = prevS.EdgeTangent * 0.25 + midS.EdgeTangent * 0.50 + nextS.EdgeTangent * 0.25;
+
+                if (midS.HasSurface && prevS.HasSurface && nextS.HasSurface)
+                {
+                    Vec3 nRaw = prevS.SurfaceNormal * 0.25 + midS.SurfaceNormal * 0.50 + nextS.SurfaceNormal * 0.25;
+                    Vec3 nUnit = NormalizeOrFallback(nRaw, midS.SurfaceNormal);
+
+                    Vec3 etProj = etRaw - nUnit * Vec3.Dot(etRaw, nUnit);
+                    Vec3 etUnit = NormalizeOrFallback(etProj, midS.EdgeTangent);
+
+                    Vec3 ctRaw = prevS.CrossTangent * 0.25 + midS.CrossTangent * 0.50 + nextS.CrossTangent * 0.25;
+                    Vec3 ctProj = ctRaw - nUnit * Vec3.Dot(ctRaw, nUnit);
+                    Vec3 ctOrtho = ctProj - etUnit * Vec3.Dot(ctProj, etUnit);
+                    Vec3 ctUnit = ctOrtho.Length > 1e-9
+                        ? ctOrtho / ctOrtho.Length
+                        : NormalizeOrFallback(ctProj, midS.CrossTangent);
+                    if (Vec3.Dot(ctUnit, midS.CrossTangent) < 0.0)
+                        ctUnit = -ctUnit;
+
+                    double kEE = 0.25 * prevS.KappaEE + 0.50 * midS.KappaEE + 0.25 * nextS.KappaEE;
+                    double kEC = 0.25 * prevS.KappaEC + 0.50 * midS.KappaEC + 0.25 * nextS.KappaEC;
+                    double kCC = 0.25 * prevS.KappaCC + 0.50 * midS.KappaCC + 0.25 * nextS.KappaCC;
+                    double kRate = 0.25 * prevS.CrossCurvatureRate + 0.50 * midS.CrossCurvatureRate + 0.25 * nextS.CrossCurvatureRate;
+
+                    next[i] = midS with
+                    {
+                        EdgeTangent = etUnit,
+                        CrossTangent = ctUnit,
+                        SurfaceNormal = nUnit,
+                        KappaEE = kEE,
+                        KappaEC = kEC,
+                        KappaCC = kCC,
+                        CrossCurvatureRate = kRate
+                    };
+                }
+                else
+                {
+                    Vec3 etUnit = NormalizeOrFallback(etRaw, midS.EdgeTangent);
+                    next[i] = midS with { EdgeTangent = etUnit };
+                }
+            }
+
+            (curr, next) = (next, curr);
+        }
+
+        return curr;
+    }
+
+    private static Vec3 NormalizeOrFallback(Vec3 v, Vec3 fallback)
+    {
+        double len = v.Length;
+        return len > 1e-9 && double.IsFinite(len) ? v / len : fallback;
     }
 
     public static Vec3 ToVec3(Point3d p) => new(p.X, p.Y, p.Z);

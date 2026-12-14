@@ -50,6 +50,7 @@ public sealed class AlignDisplayConduit : DisplayConduit, IDisposable
     private static readonly Color G3ArrowColor = Color.FromArgb(195, 110, 245);
     private static readonly Color G3ShaftColor = Color.FromArgb(78, 35, 115);
     private static readonly Color HighlightShaftColor = Color.FromArgb(205, 165, 20);
+    private static readonly Color VectorGuideColor = Color.FromArgb(40, 215, 240);
     private static readonly Color SkewRedColor = Color.FromArgb(230, 50, 50);
     private static readonly Color FailBoundaryColor = Color.FromArgb(235, 65, 50);
     private static readonly Color EdgeAccentColor = Color.FromArgb(65, 195, 255);
@@ -144,6 +145,12 @@ public sealed class AlignDisplayConduit : DisplayConduit, IDisposable
 
         if (!Definition.HasMasterSurface || Definition.Parameters.Continuity < ContinuityOrder.G1)
             return false;
+
+        if (Definition.Parameters.AlignmentType == SurfaceAlignmentType.Project ||
+            Definition.Parameters.VectorConstraint)
+        {
+            return false;
+        }
 
         var p = Definition.Parameters;
         corner = isStart ? anchors.StartCornerSkew : anchors.EndCornerSkew;
@@ -489,8 +496,12 @@ public sealed class AlignDisplayConduit : DisplayConduit, IDisposable
             return false;
 
         var p = Definition.Parameters;
-        if (p.Continuity < ContinuityOrder.G1)
+        if (p.Continuity < ContinuityOrder.G1 ||
+            p.AlignmentType == SurfaceAlignmentType.Project ||
+            p.VectorConstraint)
+        {
             return false;
+        }
 
         var mode = isStart ? p.StartOuterEdge : p.EffectiveEndOuterEdge;
         if (mode != AlignOuterEdgeMode.Skew)
@@ -568,6 +579,8 @@ public sealed class AlignDisplayConduit : DisplayConduit, IDisposable
                     UnionScaleHandle(ref bbox, AlignHandleId.EndG3Scale);
                     UnionValidPoint(ref bbox, GetSkewGripWorldPoint(isStart: true));
                     UnionValidPoint(ref bbox, GetSkewGripWorldPoint(isStart: false));
+                    if (anchors.ShowVectorGuide && anchors.VectorGuideOrigin.IsValid)
+                        bbox.Union(anchors.VectorGuideOrigin);
                 }
             }
 
@@ -687,6 +700,9 @@ public sealed class AlignDisplayConduit : DisplayConduit, IDisposable
             }
         }
 
+        // 5b. Projection / Vector Constraint direction guide arrow (Project or Edge + Vector mode)
+        DrawVectorGuide(display, viewport);
+
         // 6. Fixed-screen-size bidirectional scale arrows (G1 Tangent, G2 Curvature, G3)
         if (hasSurface && effCont >= ContinuityOrder.G1)
         {
@@ -724,6 +740,28 @@ public sealed class AlignDisplayConduit : DisplayConduit, IDisposable
 
         // 10. Live Rhino Osnap reticle while dragging Partial handles
         CurveDragOsnapHelper.DrawOsnapIndicator(display, ActiveOsnapHit);
+    }
+
+    private void DrawVectorGuide(DisplayPipeline display, RhinoViewport viewport)
+    {
+        if (Output?.HandleAnchors is not { ShowVectorGuide: true } anchors)
+            return;
+
+        Point3d origin = anchors.VectorGuideOrigin;
+        Vector3d dir = anchors.VectorGuideDirection;
+        if (!origin.IsValid || !dir.IsValid || !dir.Unitize())
+            return;
+
+        double activeLen = System.Math.Max(anchors.ActiveEdgeLength, 1e-3);
+        double worldPerPx = ConduitPrimitives.EstimateWorldUnitsPerPixel(viewport, origin, activeLen);
+        double arrowLen = System.Math.Min(42.0 * worldPerPx, System.Math.Max(activeLen * 0.30, 1e-2));
+        if (arrowLen <= 1e-6)
+            return;
+
+        Point3d tip = origin + dir * arrowLen;
+        display.DrawDottedLine(origin, tip, VectorGuideColor);
+        if (ConduitPrimitives.IsPointInFrontOfNearPlane(viewport, tip))
+            display.DrawArrowHead(tip, dir, VectorGuideColor, 12.0, 0.0);
     }
 
     private void DrawDashedFailureBoundary(DisplayPipeline display)
