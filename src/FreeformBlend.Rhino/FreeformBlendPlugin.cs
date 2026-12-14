@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using FreeformBlend.Core.Align;
 using FreeformBlend.Core.Models;
 using FreeformBlend.Core.Solver;
 using FreeformBlend.Rhino.Interaction;
@@ -33,6 +34,7 @@ public sealed class FreeformBlendPlugin : PlugIn
     {
         BlendHistoryManager.RegisterHandler(new AlignHistoryHandler());
         BlendHistoryManager.RegisterHandler(new CurveAlignHistoryHandler());
+        BlendHistoryManager.RegisterHandler(new SymmetryAlignHistoryHandler());
         BlendHistoryManager.Start();
         return LoadReturnCode.Success;
     }
@@ -340,5 +342,71 @@ public sealed class FreeformBlendPlugin : PlugIn
         Settings.SetBool("UI.CurveHasDialogLocation", true);
         Settings.SetInteger("UI.CurveDialogLocationX", x);
         Settings.SetInteger("UI.CurveDialogLocationY", y);
+    }
+
+    /// <summary>
+    /// Applies persisted Symmetry Align tool options and Control Options preferences to a newly created definition.
+    /// </summary>
+    public void ApplySymmetryAlignUserPreferences(SymmetryAlignDefinition def)
+    {
+        def.ShowSymmetryPlane = Settings.GetBool("SymAlignPref.ShowSymmetryPlane", def.ShowSymmetryPlane);
+        def.MirrorPreview = Settings.GetBool("SymAlignPref.MirrorPreview", def.MirrorPreview);
+        def.ShowControlPolygon = Settings.GetBool("SymAlignPref.ShowControlPolygon", def.ShowControlPolygon);
+        def.EnableProxyDisplay = Settings.GetBool("SymAlignPref.EnableProxyDisplay", def.EnableProxyDisplay);
+        def.ShowDeviationComb = Settings.GetBool("SymAlignPref.ShowDeviationComb", def.ShowDeviationComb);
+        def.CombScale = System.Math.Clamp(Settings.GetDouble("SymAlignPref.CombScale", def.CombScale), 0.0, 10.0);
+        def.G2Metric = (G2MetricMode)System.Math.Clamp(Settings.GetInteger("SymAlignPref.G2Metric", (int)def.G2Metric), 0, 1);
+        def.DragUpdate = (DragUpdateMode)System.Math.Clamp(Settings.GetInteger("SymAlignPref.DragUpdate", (int)def.DragUpdate), 0, 2);
+        def.DragSensitivity = System.Math.Clamp(Settings.GetDouble("SymAlignPref.DragSensitivity", def.DragSensitivity), 0.0, 100.0);
+        def.CreateHistory = Settings.GetBool("SymAlignPref.CreateHistory", def.CreateHistory);
+
+        if (!Settings.GetBool("SymAlignPref.HasSavedOptions", false))
+            return;
+
+        var p = def.Parameters;
+        var savedSource = (SymmetryPlaneSource)System.Math.Clamp(
+            Settings.GetInteger("SymAlignPref.PlaneSource", (int)SymmetryPlaneSource.WorldXZ), 0, 3);
+        // Never restore PickedPlane across brand-new sessions because a picked plane is per-scene.
+        def.Parameters = p with
+        {
+            PlaneSource = savedSource,
+            Continuity = (ContinuityOrder)System.Math.Clamp(Settings.GetInteger("SymAlignPref.Continuity", (int)p.Continuity), 0, 3),
+            ProjectForPosition = Settings.GetBool("SymAlignPref.ProjectForPosition", p.ProjectForPosition),
+            ExplicitControl = Settings.GetBool("SymAlignPref.ExplicitControl", false),
+            ModifyMode = (AlignModifyMode)System.Math.Clamp(Settings.GetInteger("SymAlignPref.ModifyMode", (int)p.ModifyMode), 0, 1),
+            ContinuityCheck = (AlignContinuityCheckType)System.Math.Clamp(Settings.GetInteger("SymAlignPref.ContinuityCheck", (int)p.ContinuityCheck), 0, 4),
+            MakeNonRational = Settings.GetBool("SymAlignPref.MakeNonRational", p.MakeNonRational)
+        };
+    }
+
+    /// <summary>
+    /// Persists Symmetry Align Control Options and (when creating new features) tool options across sessions.
+    /// </summary>
+    public void SaveSymmetryAlignUserPreferences(SymmetryAlignDefinition def, bool isEditMode)
+    {
+        Settings.SetBool("SymAlignPref.ShowSymmetryPlane", def.ShowSymmetryPlane);
+        Settings.SetBool("SymAlignPref.MirrorPreview", def.MirrorPreview);
+        Settings.SetBool("SymAlignPref.ShowControlPolygon", def.ShowControlPolygon);
+        Settings.SetBool("SymAlignPref.EnableProxyDisplay", def.EnableProxyDisplay);
+        Settings.SetBool("SymAlignPref.ShowDeviationComb", def.ShowDeviationComb);
+        Settings.SetDouble("SymAlignPref.CombScale", def.CombScale);
+        Settings.SetInteger("SymAlignPref.G2Metric", (int)def.G2Metric);
+        Settings.SetInteger("SymAlignPref.DragUpdate", (int)def.DragUpdate);
+        Settings.SetDouble("SymAlignPref.DragSensitivity", def.DragSensitivity);
+        Settings.SetBool("SymAlignPref.CreateHistory", def.CreateHistory);
+
+        if (isEditMode)
+            return;
+
+        var p = def.Parameters;
+        Settings.SetBool("SymAlignPref.HasSavedOptions", true);
+        if (p.PlaneSource != SymmetryPlaneSource.PickedPlane)
+            Settings.SetInteger("SymAlignPref.PlaneSource", (int)p.PlaneSource);
+        Settings.SetInteger("SymAlignPref.Continuity", (int)p.Continuity);
+        Settings.SetBool("SymAlignPref.ProjectForPosition", p.ProjectForPosition);
+        Settings.SetBool("SymAlignPref.ExplicitControl", p.ExplicitControl);
+        Settings.SetInteger("SymAlignPref.ModifyMode", (int)p.ModifyMode);
+        Settings.SetInteger("SymAlignPref.ContinuityCheck", (int)p.ContinuityCheck);
+        Settings.SetBool("SymAlignPref.MakeNonRational", p.MakeNonRational);
     }
 }

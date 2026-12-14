@@ -46,6 +46,10 @@ public sealed class FreeformAlignEditCommand : Command
         if (rhObj is null)
             return Result.Failure;
 
+        // Symmetry Align Query Edit
+        if (SymmetryAlignDefinition.TryReadFromObject(rhObj, out var symDef) && symDef is not null)
+            return FreeformSymmetryAlignEditCommand.RunEdit(doc, rhObj, symDef);
+
         // Curve Align Query Edit
         if (CurveAlignDefinition.TryReadFromObject(rhObj, out var curveDef) && curveDef is not null)
             return RunCurveAlignEdit(doc, rhObj, curveDef);
@@ -220,6 +224,9 @@ public sealed class FreeformAlignEditCommand : Command
 
     private static bool CanEditAlignObject(RhinoObject rhObj)
     {
+        if (SymmetryAlignDefinition.TryReadFromObject(rhObj, out var symDef) && symDef is not null)
+            return SymmetryAlignHistoryHandler.CanEdit(rhObj, symDef);
+
         if (CurveAlignDefinition.TryReadFromObject(rhObj, out var curveDef) && curveDef is not null)
             return CurveAlignHistoryHandler.CanEdit(rhObj, curveDef);
 
