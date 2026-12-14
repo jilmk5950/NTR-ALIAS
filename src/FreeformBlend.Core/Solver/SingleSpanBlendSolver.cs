@@ -3100,115 +3100,17 @@ public static class SingleSpanBlendSolver
         int newVDegree,
         int newVSpans)
     {
-        if (oldOffsets.Count == 0 || oldUCount < 2 || oldVCount < 2 || newUCount < 2 || newVCount < 2)
-            return new List<CvOffsetEntry>();
-
-        // 1. Assemble old offset field as Vec3(dCross, dEdge, dNorm) on [oldUCount, oldVCount].
-        var oldGrid = new Vec3[oldUCount, oldVCount];
-        foreach (var e in oldOffsets)
-        {
-            if (e.UIndex >= 0 && e.UIndex < oldUCount && e.VIndex > 0 && e.VIndex < oldVCount - 1)
-                oldGrid[e.UIndex, e.VIndex] = new Vec3(e.DeltaCross, e.DeltaEdge, e.DeltaNormal);
-        }
-
-        // 2. Remap along U for every interior V-row j = 1 .. oldVCount - 2.
-        var midGrid = new Vec3[newUCount, oldVCount];
-        int oldUDeg = oldUCount - 1;
-        var oldUKnots = BSplineBasis.CreateClampedUniformKnots(oldUDeg, 1);
-
-        for (int j = 1; j < oldVCount - 1; j++)
-        {
-            var oldRow = new Vec3[oldUCount];
-            bool anyNonZero = false;
-            for (int i = 0; i < oldUCount; i++)
-            {
-                oldRow[i] = oldGrid[i, j];
-                if (oldRow[i].LengthSquared > 1e-14) anyNonZero = true;
-            }
-            if (!anyNonZero) continue;
-
-            Vec3[] remappedRow;
-            if (oldUCount == newUCount)
-            {
-                remappedRow = oldRow;
-            }
-            else if (newUSpans == 1 && newUCount > oldUCount)
-            {
-                remappedRow = BSplineBasis.ElevateBezierDegree(oldRow, newUCount - 1);
-            }
-            else
-            {
-                remappedRow = ResampleCurveToTarget(oldRow, oldUDeg, oldUKnots, newUDegree, newUSpans);
-            }
-
-            for (int i = 0; i < newUCount; i++)
-                midGrid[i, j] = remappedRow[i];
-        }
-
-        // 3. Remap along V for every new U-column i = 0 .. newUCount - 1.
-        var newGrid = new Vec3[newUCount, newVCount];
-        int oldVDeg = oldVCount - 1;
-        var oldVKnots = BSplineBasis.CreateClampedUniformKnots(oldVDeg, 1);
-
-        for (int i = 0; i < newUCount; i++)
-        {
-            var oldCol = new Vec3[oldVCount];
-            bool anyNonZero = false;
-            for (int j = 0; j < oldVCount; j++)
-            {
-                oldCol[j] = midGrid[i, j];
-                if (oldCol[j].LengthSquared > 1e-14) anyNonZero = true;
-            }
-            if (!anyNonZero) continue;
-
-            Vec3[] remappedCol;
-            if (oldVCount == newVCount)
-            {
-                remappedCol = oldCol;
-            }
-            else if (newVSpans == 1 && newVCount > oldVCount)
-            {
-                remappedCol = BSplineBasis.ElevateBezierDegree(oldCol, newVCount - 1);
-            }
-            else
-            {
-                remappedCol = ResampleCurveToTarget(oldCol, oldVDeg, oldVKnots, newVDegree, newVSpans);
-            }
-
-            // Strictly keep G0 boundary rows (j = 0 and j = newVCount - 1) at zero offset.
-            for (int j = 1; j < newVCount - 1; j++)
-                newGrid[i, j] = remappedCol[j];
-        }
-
-        // 4. Pack non-zero interior offsets into a fresh list.
-        var result = new List<CvOffsetEntry>();
-        for (int i = 0; i < newUCount; i++)
-        {
-            for (int j = 1; j < newVCount - 1; j++)
-            {
-                Vec3 o = newGrid[i, j];
-                if (o.LengthSquared > 1e-12)
-                    result.Add(new CvOffsetEntry(i, j, o.X, o.Y, o.Z));
-            }
-        }
-
-        return result;
-    }
-
-    private static Vec3[] ResampleCurveToTarget(
-        Vec3[] oldCps, int oldDeg, double[] oldKnots, int newDeg, int newSpans)
-    {
-        int sampleCount = System.Math.Max(25, System.Math.Max(oldCps.Length, newDeg + newSpans) * 4);
-        var uParams = new double[sampleCount];
-        var pts = new Vec3[sampleCount];
-        for (int s = 0; s < sampleCount; s++)
-        {
-            double u = (double)s / (sampleCount - 1);
-            uParams[s] = u;
-            pts[s] = EvalBezierPoint(oldCps, oldDeg, oldKnots, u);
-        }
-
-        return BSplineBasis.FitCurvePinnedEnds(uParams, pts, newDeg, newSpans, fairingWeight: 1e-4);
+        return CvOffsetRemapper.Remap(
+            oldOffsets,
+            oldUCount,
+            oldVCount,
+            newUCount,
+            newVCount,
+            newUDegree,
+            newUSpans,
+            newVDegree,
+            newVSpans,
+            lockedEndRows: 1);
     }
 
     /// <summary>

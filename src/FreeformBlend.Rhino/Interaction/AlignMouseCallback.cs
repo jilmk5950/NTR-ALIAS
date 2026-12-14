@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using FreeformBlend.Core.Align;
+using FreeformBlend.Core.Math;
 using FreeformBlend.Core.Models;
 using FreeformBlend.Rhino.Geometry;
 using FreeformBlend.Rhino.Persistence;
@@ -33,11 +34,13 @@ public sealed class AlignMouseCallback : MouseCallback
     private readonly RhinoDoc _doc;
     private readonly AlignDisplayConduit _conduit;
     private readonly Func<AlignDefinition> _getDefinition;
+    private readonly Func<AlignMasterBoundary?> _getMasterBoundary;
     private readonly Func<Curve?> _getFullMasterCurve;
     private readonly Func<bool> _getUseArcLengthPartial;
     private readonly Func<IReadOnlyCollection<Guid>> _getExcludedOsnapObjectIds;
     private readonly Action<AlignDefinition> _onDefinitionEdited;
     private readonly Action _onDragCompleted;
+    private readonly Action _onSelectionChanged;
     private readonly Action _onConfirmRequested;
     private readonly Action _onRedrawRequested;
     private readonly CurveDragOsnapHelper _osnap = new();
@@ -62,26 +65,47 @@ public sealed class AlignMouseCallback : MouseCallback
 
     private AlignCornerSkewAnchor _skewCorner;
 
+    private readonly record struct CvDragSnapshot(
+        int U,
+        int V,
+        Vec3 StartPos,
+        Vec3 BasePos,
+        Vec3 LocalAxis,
+        Vec3 CrossAxis,
+        Vec3 EdgeAxis,
+        Vec3 NormalAxis,
+        bool NormalLocked);
+
+    private readonly List<CvDragSnapshot> _cvDragItems = new();
+    private Point3d _cvDragOrigin;
+    private Vector3d _cvDragAxis;
+    private int _cvDragGridU;
+    private int _cvDragGridV;
+
     public AlignMouseCallback(
         RhinoDoc doc,
         AlignDisplayConduit conduit,
         Func<AlignDefinition> getDefinition,
+        Func<AlignMasterBoundary?> getMasterBoundary,
         Func<Curve?> getFullMasterCurve,
         Func<bool> getUseArcLengthPartial,
         Func<IReadOnlyCollection<Guid>> getExcludedOsnapObjectIds,
         Action<AlignDefinition> onDefinitionEdited,
         Action onDragCompleted,
+        Action onSelectionChanged,
         Action onConfirmRequested,
         Action onRedrawRequested)
     {
         _doc = doc;
         _conduit = conduit;
         _getDefinition = getDefinition;
+        _getMasterBoundary = getMasterBoundary;
         _getFullMasterCurve = getFullMasterCurve;
         _getUseArcLengthPartial = getUseArcLengthPartial;
         _getExcludedOsnapObjectIds = getExcludedOsnapObjectIds;
         _onDefinitionEdited = onDefinitionEdited;
         _onDragCompleted = onDragCompleted;
+        _onSelectionChanged = onSelectionChanged;
         _onConfirmRequested = onConfirmRequested;
         _onRedrawRequested = onRedrawRequested;
     }
@@ -117,9 +141,22 @@ public sealed class AlignMouseCallback : MouseCallback
         if (Command.InCommand() && _draggingHandle == AlignHandleId.None)
             return;
 
-        AlignHandleId hit = HitTestHandles(e.View.ActiveViewport, e.ViewportPoint.X, e.ViewportPoint.Y);
+        AlignHandleId hit = HitTestHandles(e.View.ActiveViewport, e.ViewportPoint.X, e.ViewportPoint.Y, out int hitCvU, out int hitCvV);
         if (hit == AlignHandleId.None)
             return;
+
+        // Custom CV selection (Click = single, Shift+Click = toggle multi, Ctrl+Shift+Click = line-connect along U/V)
+        if (hit == AlignHandleId.CustomCv)
+        {
+            HandleCustomCvSelection(hitCvU, hitCvV, e.ShiftKeyDown, e.CtrlKeyDown);
+            _conduit.HoveredHandle = AlignHandleId.CustomCv;
+            _conduit.HoveredCvU = hitCvU;
+            _conduit.HoveredCvV = hitCvV;
+            _onSelectionChanged();
+            e.Cancel = true;
+            _onRedrawRequested();
+            return;
+        }
 
         // Clickable 2D continuity pill: cycle G0 -> G1 -> G2 -> G3 -> G0
         if (hit == AlignHandleId.ContinuityPill)
@@ -193,15 +230,21 @@ public sealed class AlignMouseCallback : MouseCallback
             return;
         }
 
-        // Begin drag on Partial, Scale, or Skew handle
+        // Begin drag on Partial, Scale, Skew, or Custom CV gizmo axis handle
         _draggingHandle = hit;
         _didEditDuringDrag = false;
         _scalarDrag.Reset();
+        _cvDragItems.Clear();
         _wasPartialSnappedLastFrame = false;
         _osnap.Clear();
         _conduit.ActiveOsnapHit = null;
         _conduit.ActiveHandle = hit;
         _conduit.HoveredHandle = hit;
+        if (IsCustomCvAxisHandle(hit))
+        {
+            _conduit.ActiveCvU = hitCvU;
+            _conduit.ActiveCvV = hitCvV;
+        }
 
         if (e.View.ActiveViewport.GetFrustumLine(e.ViewportPoint.X, e.ViewportPoint.Y, out Line initRay))
             SeedDragOnMouseDown(e.View.ActiveViewport, e.ViewportPoint.X, e.ViewportPoint.Y, hit, initRay);
@@ -229,10 +272,14 @@ public sealed class AlignMouseCallback : MouseCallback
                     return;
                 _hoverThrottle.Restart();
 
-                AlignHandleId hover = HitTestHandles(e.View.ActiveViewport, e.ViewportPoint.X, e.ViewportPoint.Y);
-                if (hover != _conduit.HoveredHandle)
+                AlignHandleId hover = HitTestHandles(e.View.ActiveViewport, e.ViewportPoint.X, e.ViewportPoint.Y, out int hoverCvU, out int hoverCvV);
+                if (hover != _conduit.HoveredHandle || hoverCvU != _conduit.HoveredCvU || hoverCvV != _conduit.HoveredCvV)
                 {
                     _conduit.HoveredHandle = hover;
+                    _conduit.HoveredCvU = hoverCvU;
+                    _conduit.HoveredCvV = hoverCvV;
+                    if (_conduit.Definition?.Parameters.CustomCvEnabled == true)
+                        _onSelectionChanged();
                     _onRedrawRequested();
                 }
                 return;
@@ -267,14 +314,21 @@ public sealed class AlignMouseCallback : MouseCallback
             if (e.MouseButton == MouseButton.Left && _draggingHandle != AlignHandleId.None)
             {
                 bool edited = _didEditDuringDrag;
+                bool wasCvDrag = IsCustomCvAxisHandle(_draggingHandle);
                 _draggingHandle = AlignHandleId.None;
                 _didEditDuringDrag = false;
                 _scalarDrag.Reset();
+                _cvDragItems.Clear();
                 _wasPartialSnappedLastFrame = false;
                 _osnap.Clear();
                 _conduit.ActiveOsnapHit = null;
                 _conduit.ActiveHandle = AlignHandleId.None;
+                _conduit.ActiveCvU = -1;
+                _conduit.ActiveCvV = -1;
                 e.Cancel = true;
+
+                if (wasCvDrag)
+                    _onSelectionChanged();
 
                 if (edited)
                     _onDragCompleted();
@@ -292,6 +346,12 @@ public sealed class AlignMouseCallback : MouseCallback
     {
         var def = _getDefinition();
         var p = def.Parameters;
+
+        if (IsCustomCvAxisHandle(hit))
+        {
+            SeedCustomCvAxisDrag(viewport, screenX, screenY, hit, initRay, def);
+            return;
+        }
 
         if (hit is AlignHandleId.PartialStart or AlignHandleId.PartialEnd)
         {
@@ -392,6 +452,14 @@ public sealed class AlignMouseCallback : MouseCallback
 
         switch (_draggingHandle)
         {
+            case AlignHandleId.CustomCvAxisV:
+            case AlignHandleId.CustomCvAxisU:
+            case AlignHandleId.CustomCvAxisN:
+            {
+                UpdateCustomCvAxisDrag(viewport, screenX, screenY, mouseRay, def, sens);
+                break;
+            }
+
             case AlignHandleId.PartialStart:
             case AlignHandleId.PartialEnd:
             {
@@ -695,8 +763,11 @@ public sealed class AlignMouseCallback : MouseCallback
         _ => (p.StartG3Scale, p.EffectiveEndG3Scale)
     };
 
-    private AlignHandleId HitTestHandles(RhinoViewport viewport, double screenX, double screenY)
+    private AlignHandleId HitTestHandles(RhinoViewport viewport, double screenX, double screenY, out int hitCvU, out int hitCvV)
     {
+        hitCvU = -1;
+        hitCvV = -1;
+
         if (_conduit.Output is not { Success: true } || _conduit.Definition is null)
             return AlignHandleId.None;
 
@@ -715,6 +786,50 @@ public sealed class AlignMouseCallback : MouseCallback
             eTag.Contains((float)screenX, (float)screenY))
         {
             return AlignHandleId.EndOuterEdgeTag;
+        }
+
+        // Priority 2: Active/selected Custom CV gizmo arms (outer 35%-100% of +/- axis arms)
+        if (_conduit.Definition.Parameters.CustomCvEnabled &&
+            _conduit.TryGetActiveCvGizmoAxes(
+                viewport,
+                out int gizmoU, out int gizmoV,
+                out Point3d gizmoOrigin,
+                out Vector3d vAxis, out Vector3d uAxis, out Vector3d nAxis,
+                out bool normalLocked, out double arrowLen))
+        {
+            AlignHandleId bestArm = AlignHandleId.None;
+            double bestArmDist = 12.0;
+
+            void TestArm(AlignHandleId armId, Vector3d axis)
+            {
+                Point3d posStart = gizmoOrigin + axis * (arrowLen * 0.35);
+                Point3d posEnd = gizmoOrigin + axis * arrowLen;
+                if (MouseDragPrimitives.TryHitTestSegment(viewport, screenX, screenY, posStart, posEnd, bestArmDist, out double dPos))
+                {
+                    bestArmDist = dPos;
+                    bestArm = armId;
+                }
+
+                Point3d negStart = gizmoOrigin - axis * (arrowLen * 0.35);
+                Point3d negEnd = gizmoOrigin - axis * arrowLen;
+                if (MouseDragPrimitives.TryHitTestSegment(viewport, screenX, screenY, negStart, negEnd, bestArmDist, out double dNeg))
+                {
+                    bestArmDist = dNeg;
+                    bestArm = armId;
+                }
+            }
+
+            TestArm(AlignHandleId.CustomCvAxisV, vAxis);
+            TestArm(AlignHandleId.CustomCvAxisU, uAxis);
+            if (!normalLocked)
+                TestArm(AlignHandleId.CustomCvAxisN, nAxis);
+
+            if (bestArm != AlignHandleId.None)
+            {
+                hitCvU = gizmoU;
+                hitCvV = gizmoV;
+                return bestArm;
+            }
         }
 
         AlignHandleId best = AlignHandleId.None;
@@ -760,15 +875,49 @@ public sealed class AlignMouseCallback : MouseCallback
             }
         }
 
-        // Priority 2: Partial blue arrows
+        // Priority 3: Partial blue arrows & Skew protractor rim grips
         TestPartial(AlignHandleId.PartialStart, isStart: true);
         TestPartial(AlignHandleId.PartialEnd, isStart: false);
-
-        // Priority 3: Skew protractor rim grips
         TestPoint(AlignHandleId.StartSkewGrip, _conduit.GetSkewGripWorldPoint(isStart: true));
         TestPoint(AlignHandleId.EndSkewGrip, _conduit.GetSkewGripWorldPoint(isStart: false));
 
-        // Priority 4: Bidirectional scale arrow segments (Tangent, G2, G3)
+        if (best != AlignHandleId.None)
+            return best;
+
+        // Priority 4: Editable canonical CVs when Custom CV mode is active
+        if (_conduit.Definition.Parameters.CustomCvEnabled &&
+            _conduit.Output.CoreResult.CanonicalSolvedControlPoints is { } canonicalCps)
+        {
+            var p = _conduit.Definition.Parameters;
+            bool hasSurface = _conduit.Definition.HasMasterSurface;
+            int nU = canonicalCps.GetLength(0);
+            int nV = canonicalCps.GetLength(1);
+            double cvBestDist = 14.0;
+
+            for (int u = 0; u < nU; u++)
+            {
+                for (int v = 0; v < nV; v++)
+                {
+                    if (!AlignSolver.GetCvEditability(u, v, nU, nV, p, hasSurface, out _))
+                        continue;
+
+                    Vec3 cp = canonicalCps[u, v];
+                    var pt = new Point3d(cp.X, cp.Y, cp.Z);
+                    if (MouseDragPrimitives.TryHitTestPoint(viewport, screenX, screenY, pt, cvBestDist, out double d))
+                    {
+                        cvBestDist = d;
+                        hitCvU = u;
+                        hitCvV = v;
+                        best = AlignHandleId.CustomCv;
+                    }
+                }
+            }
+
+            if (best == AlignHandleId.CustomCv)
+                return best;
+        }
+
+        // Priority 5: Bidirectional scale arrow segments (automatically skipped when CustomCvEnabled == true)
         TestScale(AlignHandleId.StartTangentScale);
         TestScale(AlignHandleId.CenterTangentScale);
         TestScale(AlignHandleId.EndTangentScale);
@@ -782,6 +931,236 @@ public sealed class AlignMouseCallback : MouseCallback
         TestScale(AlignHandleId.EndG3Scale);
 
         return best;
+    }
+
+    private static bool IsCustomCvAxisHandle(AlignHandleId handle) => handle is
+        AlignHandleId.CustomCvAxisV or AlignHandleId.CustomCvAxisU or AlignHandleId.CustomCvAxisN;
+
+    private void HandleCustomCvSelection(int hitU, int hitV, bool shiftHeld, bool ctrlHeld)
+    {
+        if (ctrlHeld && shiftHeld)
+        {
+            AddLineConnectedCvs(hitU, hitV);
+            _conduit.SelectedCvU = hitU;
+            _conduit.SelectedCvV = hitV;
+            return;
+        }
+
+        if (shiftHeld)
+        {
+            if (!_conduit.SelectedCvs.Remove((hitU, hitV)))
+            {
+                _conduit.SelectedCvs.Add((hitU, hitV));
+                _conduit.SelectedCvU = hitU;
+                _conduit.SelectedCvV = hitV;
+            }
+            else if (_conduit.SelectedCvU == hitU && _conduit.SelectedCvV == hitV)
+            {
+                _conduit.SelectedCvU = -1;
+                _conduit.SelectedCvV = -1;
+                foreach (var remaining in _conduit.SelectedCvs)
+                {
+                    _conduit.SelectedCvU = remaining.U;
+                    _conduit.SelectedCvV = remaining.V;
+                    break;
+                }
+            }
+            return;
+        }
+
+        _conduit.SelectedCvs.Clear();
+        _conduit.SelectedCvs.Add((hitU, hitV));
+        _conduit.SelectedCvU = hitU;
+        _conduit.SelectedCvV = hitV;
+    }
+
+    private void AddLineConnectedCvs(int targetU, int targetV)
+    {
+        _conduit.SelectedCvs.Add((targetU, targetV));
+
+        int prevU = _conduit.SelectedCvU;
+        int prevV = _conduit.SelectedCvV;
+        if (prevU < 0 || prevV < 0 || (prevU != targetU && prevV != targetV))
+            return;
+
+        if (_conduit.Definition is not { } def ||
+            _conduit.Output?.CoreResult.CanonicalSolvedControlPoints is not { } canonicalCps)
+        {
+            return;
+        }
+
+        int nU = canonicalCps.GetLength(0);
+        int nV = canonicalCps.GetLength(1);
+        if (prevU == targetU)
+        {
+            int vMin = System.Math.Min(prevV, targetV);
+            int vMax = System.Math.Max(prevV, targetV);
+            for (int v = vMin; v <= vMax; v++)
+            {
+                if (AlignSolver.GetCvEditability(targetU, v, nU, nV, def.Parameters, def.HasMasterSurface, out _))
+                    _conduit.SelectedCvs.Add((targetU, v));
+            }
+        }
+        else if (prevV == targetV)
+        {
+            int uMin = System.Math.Min(prevU, targetU);
+            int uMax = System.Math.Max(prevU, targetU);
+            for (int u = uMin; u <= uMax; u++)
+            {
+                if (AlignSolver.GetCvEditability(u, targetV, nU, nV, def.Parameters, def.HasMasterSurface, out _))
+                    _conduit.SelectedCvs.Add((u, targetV));
+            }
+        }
+    }
+
+    private void SeedCustomCvAxisDrag(
+        RhinoViewport viewport,
+        double screenX,
+        double screenY,
+        AlignHandleId hit,
+        Line initRay,
+        AlignDefinition def)
+    {
+        if (_conduit.Output?.CoreResult is not { CanonicalBaseControlPoints: { } baseCps, CanonicalSolvedControlPoints: { } solvedCps } coreRes ||
+            _getMasterBoundary() is not { } master)
+        {
+            return;
+        }
+
+        int nU = solvedCps.GetLength(0);
+        int nV = solvedCps.GetLength(1);
+        if (baseCps.GetLength(0) != nU || baseCps.GetLength(1) != nV)
+            return;
+
+        _cvDragGridU = nU;
+        _cvDragGridV = nV;
+
+        var targets = new List<(int U, int V)>();
+        if (_conduit.SelectedCvs.Count > 0)
+        {
+            foreach (var cv in _conduit.SelectedCvs)
+                targets.Add(cv);
+        }
+        else if (_conduit.ActiveCvU >= 0 && _conduit.ActiveCvV >= 0)
+        {
+            targets.Add((_conduit.ActiveCvU, _conduit.ActiveCvV));
+        }
+
+        int primaryU = _conduit.ActiveCvU >= 0 ? _conduit.ActiveCvU : _conduit.SelectedCvU;
+        int primaryV = _conduit.ActiveCvV >= 0 ? _conduit.ActiveCvV : _conduit.SelectedCvV;
+        bool hasPrimaryAxis = false;
+
+        foreach (var (u, v) in targets)
+        {
+            if (u < 0 || u >= nU || v < 0 || v >= nV)
+                continue;
+
+            if (!AlignSolver.GetCvEditability(u, v, nU, nV, def.Parameters, def.HasMasterSurface, out bool normalLocked))
+                continue;
+
+            if (hit == AlignHandleId.CustomCvAxisN && normalLocked)
+                continue;
+
+            AlignSolver.GetCvLocalFrame(
+                u, v, nU, nV, master, def.Parameters, coreRes.CanonicalColumnMasterT,
+                out Vec3 lCross, out Vec3 lEdge, out Vec3 lNorm);
+
+            AlignSolver.GetCvHullAxes(
+                solvedCps, u, v, lCross, lEdge, lNorm,
+                out Vec3 vHull, out Vec3 uHull, out Vec3 nHull);
+
+            Vec3 localAxis = hit switch
+            {
+                AlignHandleId.CustomCvAxisV => vHull,
+                AlignHandleId.CustomCvAxisU => uHull,
+                _ => nHull
+            };
+
+            double axisLen = localAxis.Length;
+            if (axisLen <= 1e-9)
+                continue;
+            localAxis /= axisLen;
+
+            _cvDragItems.Add(new CvDragSnapshot(
+                u, v,
+                solvedCps[u, v],
+                baseCps[u, v],
+                localAxis,
+                lCross,
+                lEdge,
+                lNorm,
+                normalLocked));
+
+            if (!hasPrimaryAxis || (u == primaryU && v == primaryV))
+            {
+                Vec3 origin = solvedCps[u, v];
+                _cvDragOrigin = new Point3d(origin.X, origin.Y, origin.Z);
+                _cvDragAxis = new Vector3d(localAxis.X, localAxis.Y, localAxis.Z);
+                hasPrimaryAxis = _cvDragAxis.Unitize();
+            }
+        }
+
+        if (hasPrimaryAxis &&
+            MouseDragPrimitives.TryComputeAxisDragDistance(
+                viewport, screenX, screenY, initRay, _cvDragOrigin, _cvDragAxis, out double initDist))
+        {
+            _scalarDrag.Seed(initDist, 0.0);
+        }
+    }
+
+    private void UpdateCustomCvAxisDrag(
+        RhinoViewport viewport,
+        double screenX,
+        double screenY,
+        Line mouseRay,
+        AlignDefinition def,
+        double sens)
+    {
+        if (_cvDragItems.Count == 0)
+            return;
+
+        if (!MouseDragPrimitives.TryComputeAxisDragDistance(
+                viewport, screenX, screenY, mouseRay, _cvDragOrigin, _cvDragAxis, out double rawDist))
+        {
+            return;
+        }
+
+        double deltaAlongAxis = _scalarDrag.Advance(rawDist, 0.0, sens, -10000.0, 10000.0);
+        var p = def.Parameters;
+        var map = new Dictionary<(int U, int V), CvOffsetEntry>();
+        if (p.CustomCvOffsets is { Count: > 0 } existing)
+        {
+            for (int i = 0; i < existing.Count; i++)
+            {
+                var entry = existing[i];
+                map[(entry.UIndex, entry.VIndex)] = entry;
+            }
+        }
+
+        for (int i = 0; i < _cvDragItems.Count; i++)
+        {
+            var item = _cvDragItems[i];
+            Vec3 targetPos = item.StartPos + item.LocalAxis * deltaAlongAxis;
+            Vec3 rel = targetPos - item.BasePos;
+
+            double dc = Vec3.Dot(rel, item.CrossAxis);
+            double de = Vec3.Dot(rel, item.EdgeAxis);
+            double dn = item.NormalLocked ? 0.0 : Vec3.Dot(rel, item.NormalAxis);
+
+            if (System.Math.Abs(dc) < 1e-9 && System.Math.Abs(de) < 1e-9 && System.Math.Abs(dn) < 1e-9)
+                map.Remove((item.U, item.V));
+            else
+                map[(item.U, item.V)] = new CvOffsetEntry(item.U, item.V, dc, de, dn);
+        }
+
+        var nextOffsets = map.Count > 0 ? new List<CvOffsetEntry>(map.Values) : null;
+        def.Parameters = p with
+        {
+            CustomCvOffsets = nextOffsets,
+            CustomCvGridUCount = _cvDragGridU,
+            CustomCvGridVCount = _cvDragGridV
+        };
+        NotifyDragEdit(def);
     }
 
     private void NotifyDragEdit(AlignDefinition def)

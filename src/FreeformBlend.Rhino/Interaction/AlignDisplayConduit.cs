@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using FreeformBlend.Core.Align;
+using FreeformBlend.Core.Math;
 using FreeformBlend.Core.Models;
 using FreeformBlend.Rhino.Geometry;
 using FreeformBlend.Rhino.Persistence;
@@ -31,7 +33,11 @@ public enum AlignHandleId
     StartOuterEdgeTag = 13,
     EndOuterEdgeTag = 14,
     StartSkewGrip = 15,
-    EndSkewGrip = 16
+    EndSkewGrip = 16,
+    CustomCv = 17,
+    CustomCvAxisV = 18,
+    CustomCvAxisU = 19,
+    CustomCvAxisN = 20
 }
 
 /// <summary>
@@ -62,6 +68,7 @@ public sealed class AlignDisplayConduit : DisplayConduit, IDisposable
 
     public AlignDefinition? Definition { get; set; }
     public AlignSolveOutput? Output { get; set; }
+    public AlignMasterBoundary? MasterBoundary { get; set; }
     public BSplineSurfaceData? OriginalCoreSurface { get; set; }
     public Curve? FallbackBoundaryCurve { get; set; }
     public bool HasLiveDocumentObject { get; set; }
@@ -71,6 +78,26 @@ public sealed class AlignDisplayConduit : DisplayConduit, IDisposable
     public AlignHandleId HoveredHandle { get; set; } = AlignHandleId.None;
     public AlignHandleId ActiveHandle { get; set; } = AlignHandleId.None;
     public CurveOsnapHit? ActiveOsnapHit { get; set; }
+
+    // Custom CV interactive selection state (canonical U=along-edge, V=cross-edge indices)
+    public HashSet<(int U, int V)> SelectedCvs { get; } = new();
+    public int SelectedCvU { get; set; } = -1;
+    public int SelectedCvV { get; set; } = -1;
+    public int HoveredCvU { get; set; } = -1;
+    public int HoveredCvV { get; set; } = -1;
+    public int ActiveCvU { get; set; } = -1;
+    public int ActiveCvV { get; set; } = -1;
+
+    public void ClearSelectedCvs()
+    {
+        SelectedCvs.Clear();
+        SelectedCvU = -1;
+        SelectedCvV = -1;
+        HoveredCvU = -1;
+        HoveredCvV = -1;
+        ActiveCvU = -1;
+        ActiveCvV = -1;
+    }
 
     public AlignDisplayConduit()
     {
@@ -408,8 +435,13 @@ public sealed class AlignDisplayConduit : DisplayConduit, IDisposable
     {
         anchor = default;
 
-        if (Definition is null || Output?.HandleAnchors is not { } a || !Definition.HasMasterSurface)
+        if (Definition is null ||
+            Output?.HandleAnchors is not { } a ||
+            !Definition.HasMasterSurface ||
+            Definition.Parameters.CustomCvEnabled)
+        {
             return false;
+        }
 
         var cont = Definition.Parameters.Continuity;
         switch (id)
@@ -523,6 +555,134 @@ public sealed class AlignDisplayConduit : DisplayConduit, IDisposable
             return Point3d.Unset;
 
         return corner.Origin + dir * corner.DialRadius;
+    }
+
+    public bool TryGetActiveCvGizmoAxes(
+        RhinoViewport viewport,
+        out int uIdx,
+        out int vIdx,
+        out Point3d origin,
+        out Vector3d vAxis,
+        out Vector3d uAxis,
+        out Vector3d nAxis,
+        out bool normalLocked,
+        out double arrowLen)
+    {
+        uIdx = -1;
+        vIdx = -1;
+        origin = Point3d.Unset;
+        vAxis = Vector3d.Unset;
+        uAxis = Vector3d.Unset;
+        nAxis = Vector3d.Unset;
+        normalLocked = true;
+        arrowLen = 0.0;
+
+        if (Definition is not { Parameters.CustomCvEnabled: true } def ||
+            Output?.CoreResult is not { CanonicalSolvedControlPoints: { } canonicalCps } coreRes ||
+            MasterBoundary is not { } master)
+        {
+            return false;
+        }
+
+        if (ActiveCvU >= 0 && ActiveCvV >= 0)
+        {
+            uIdx = ActiveCvU;
+            vIdx = ActiveCvV;
+        }
+        else if (SelectedCvU >= 0 && SelectedCvV >= 0)
+        {
+            uIdx = SelectedCvU;
+            vIdx = SelectedCvV;
+        }
+        else if (SelectedCvs.Count > 0)
+        {
+            foreach (var cv in SelectedCvs)
+            {
+                uIdx = cv.U;
+                vIdx = cv.V;
+                break;
+            }
+        }
+        else
+        {
+            return false;
+        }
+
+        int nU = canonicalCps.GetLength(0);
+        int nV = canonicalCps.GetLength(1);
+        if (uIdx < 0 || uIdx >= nU || vIdx < 0 || vIdx >= nV)
+            return false;
+
+        if (!AlignSolver.GetCvEditability(uIdx, vIdx, nU, nV, def.Parameters, def.HasMasterSurface, out normalLocked))
+            return false;
+
+        AlignSolver.GetCvLocalFrame(
+            uIdx, vIdx, nU, nV, master, def.Parameters, coreRes.CanonicalColumnMasterT,
+            out Vec3 localCross, out Vec3 localEdge, out Vec3 localNormal);
+
+        AlignSolver.GetCvHullAxes(
+            canonicalCps, uIdx, vIdx, localCross, localEdge, localNormal,
+            out Vec3 vHull, out Vec3 uHull, out Vec3 nHull);
+
+        Vec3 pt = canonicalCps[uIdx, vIdx];
+        origin = new Point3d(pt.X, pt.Y, pt.Z);
+        vAxis = new Vector3d(vHull.X, vHull.Y, vHull.Z);
+        uAxis = new Vector3d(uHull.X, uHull.Y, uHull.Z);
+        nAxis = new Vector3d(nHull.X, nHull.Y, nHull.Z);
+
+        if (!origin.IsValid || !vAxis.Unitize() || !uAxis.Unitize() || !nAxis.Unitize())
+            return false;
+
+        double activeLen = System.Math.Max(Output.HandleAnchors?.ActiveEdgeLength ?? 10.0, 1e-3);
+        double worldPerPx = ConduitPrimitives.EstimateWorldUnitsPerPixel(viewport, origin, activeLen);
+        arrowLen = System.Math.Clamp(worldPerPx * 48.0, activeLen * 0.03, activeLen * 0.45);
+        if (arrowLen <= 1e-6 || !double.IsFinite(arrowLen))
+            arrowLen = System.Math.Max(activeLen * 0.08, 1e-3);
+
+        return true;
+    }
+
+    public string GetActiveCvStatusText()
+    {
+        if (Definition is not { Parameters.CustomCvEnabled: true } def ||
+            Output?.CoreResult.CanonicalSolvedControlPoints is not { } canonicalCps)
+        {
+            return string.Empty;
+        }
+
+        int nU = canonicalCps.GetLength(0);
+        int nV = canonicalCps.GetLength(1);
+
+        if (SelectedCvs.Count > 1)
+        {
+            int pu = ActiveCvU >= 0 ? ActiveCvU : SelectedCvU;
+            int pv = ActiveCvV >= 0 ? ActiveCvV : SelectedCvV;
+            return pu >= 0 && pv >= 0
+                ? $"{SelectedCvs.Count} CVs selected · Primary ({pu},{pv})"
+                : $"{SelectedCvs.Count} CVs selected";
+        }
+
+        int u = ActiveCvU >= 0 ? ActiveCvU : (SelectedCvU >= 0 ? SelectedCvU : (HoveredHandle == AlignHandleId.CustomCv ? HoveredCvU : -1));
+        int v = ActiveCvV >= 0 ? ActiveCvV : (SelectedCvV >= 0 ? SelectedCvV : (HoveredHandle == AlignHandleId.CustomCv ? HoveredCvV : -1));
+        if (u < 0 || u >= nU || v < 0 || v >= nV)
+            return string.Empty;
+
+        bool editable = AlignSolver.GetCvEditability(u, v, nU, nV, def.Parameters, def.HasMasterSurface, out bool normalLocked);
+        string modeTag = !editable ? "Locked" : (normalLocked ? "V/U (Normal Locked)" : "Free 3D");
+
+        if (def.Parameters.CustomCvOffsets is { Count: > 0 } offsets)
+        {
+            for (int i = 0; i < offsets.Count; i++)
+            {
+                var entry = offsets[i];
+                if (entry.UIndex == u && entry.VIndex == v)
+                {
+                    return $"CV ({u},{v}) · {modeTag} · Δ({entry.DeltaCross:+0.00;-0.00;0.00}, {entry.DeltaEdge:+0.00;-0.00;0.00}, {entry.DeltaNormal:+0.00;-0.00;0.00})";
+                }
+            }
+        }
+
+        return $"CV ({u},{v}) · {modeTag}";
     }
 
     // --- DisplayConduit overrides ---
@@ -668,17 +828,36 @@ public sealed class AlignDisplayConduit : DisplayConduit, IDisposable
             return;
         }
 
-        // 3. New aligned orange CV control hull + yellow CVs
+        // 3. New aligned orange CV control hull + yellow CVs (or layered Custom CV editing view)
         if (Definition.ShowControlPolygon && Output.CoreResult.Surface is not null)
         {
-            ConduitPrimitives.DrawControlHull(
-                display,
-                Output.CoreResult.Surface,
-                ConduitPrimitives.DefaultHullColor,
-                ConduitPrimitives.DefaultCvColor,
-                lineThickness: 1,
-                cvPixelSize: 4,
-                drawCvs: true);
+            if (p.CustomCvEnabled && Output.CoreResult.CanonicalSolvedControlPoints is { } canonicalCps)
+            {
+                ConduitPrimitives.DrawControlHull(
+                    display,
+                    Output.CoreResult.Surface,
+                    ConduitPrimitives.DefaultHullColor,
+                    ConduitPrimitives.DefaultCvColor,
+                    lineThickness: 1,
+                    cvPixelSize: 4,
+                    drawCvs: false);
+                DrawCustomCvPointsAndGizmo(display, viewport, canonicalCps, p);
+            }
+            else
+            {
+                ConduitPrimitives.DrawControlHull(
+                    display,
+                    Output.CoreResult.Surface,
+                    ConduitPrimitives.DefaultHullColor,
+                    ConduitPrimitives.DefaultCvColor,
+                    lineThickness: 1,
+                    cvPixelSize: 4,
+                    drawCvs: true);
+            }
+        }
+        else if (p.CustomCvEnabled && Output.CoreResult.CanonicalSolvedControlPoints is { } canonicalCpsNoHull)
+        {
+            DrawCustomCvPointsAndGizmo(display, viewport, canonicalCpsNoHull, p);
         }
 
         // 4. Dashed warning overlay on aligned boundary if solver reported warnings
@@ -740,6 +919,117 @@ public sealed class AlignDisplayConduit : DisplayConduit, IDisposable
 
         // 10. Live Rhino Osnap reticle while dragging Partial handles
         CurveDragOsnapHelper.DrawOsnapIndicator(display, ActiveOsnapHit);
+    }
+
+    private void DrawCustomCvPointsAndGizmo(
+        DisplayPipeline display,
+        RhinoViewport viewport,
+        Vec3[,] canonicalCps,
+        AlignParameters p)
+    {
+        if (Definition is null)
+            return;
+
+        int nU = canonicalCps.GetLength(0);
+        int nV = canonicalCps.GetLength(1);
+
+        HashSet<(int U, int V)>? modified = null;
+        if (p.CustomCvOffsets is { Count: > 0 } offsets)
+        {
+            modified = new HashSet<(int U, int V)>(offsets.Count);
+            for (int i = 0; i < offsets.Count; i++)
+            {
+                var entry = offsets[i];
+                if (System.Math.Abs(entry.DeltaCross) > 1e-9 ||
+                    System.Math.Abs(entry.DeltaEdge) > 1e-9 ||
+                    System.Math.Abs(entry.DeltaNormal) > 1e-9)
+                {
+                    modified.Add((entry.UIndex, entry.VIndex));
+                }
+            }
+        }
+
+        int primaryU = ActiveCvU >= 0 ? ActiveCvU : SelectedCvU;
+        int primaryV = ActiveCvV >= 0 ? ActiveCvV : SelectedCvV;
+
+        for (int u = 0; u < nU; u++)
+        {
+            for (int v = 0; v < nV; v++)
+            {
+                Vec3 cp = canonicalCps[u, v];
+                var pt = new Point3d(cp.X, cp.Y, cp.Z);
+                if (!pt.IsValid || !ConduitPrimitives.IsPointInFrontOfNearPlane(viewport, pt))
+                    continue;
+
+                bool editable = AlignSolver.GetCvEditability(u, v, nU, nV, p, Definition.HasMasterSurface, out _);
+                bool isPrimary = u == primaryU && v == primaryV;
+                bool isSelected = SelectedCvs.Contains((u, v));
+                bool isHovered = HoveredHandle == AlignHandleId.CustomCv && u == HoveredCvU && v == HoveredCvV;
+                bool isModified = modified is not null && modified.Contains((u, v));
+
+                Color color;
+                float size;
+                if (isPrimary)
+                {
+                    color = Color.White;
+                    size = 8f;
+                }
+                else if (isSelected)
+                {
+                    color = Color.FromArgb(255, 240, 110);
+                    size = 7f;
+                }
+                else if (isHovered)
+                {
+                    color = Color.Yellow;
+                    size = 7f;
+                }
+                else if (isModified)
+                {
+                    color = Color.FromArgb(80, 235, 255);
+                    size = 6f;
+                }
+                else if (editable)
+                {
+                    color = Color.Yellow;
+                    size = 5f;
+                }
+                else
+                {
+                    color = Color.FromArgb(145, 145, 145);
+                    size = 4f;
+                }
+
+                display.DrawPoint(pt, PointStyle.ControlPoint, size, color);
+            }
+        }
+
+        if (TryGetActiveCvGizmoAxes(
+                viewport,
+                out _, out _,
+                out Point3d gizmoOrigin,
+                out Vector3d vAxis,
+                out Vector3d uAxis,
+                out Vector3d nAxis,
+                out bool normalLocked,
+                out double arrowLen))
+        {
+            bool vHi = ActiveHandle == AlignHandleId.CustomCvAxisV || HoveredHandle == AlignHandleId.CustomCvAxisV;
+            bool uHi = ActiveHandle == AlignHandleId.CustomCvAxisU || HoveredHandle == AlignHandleId.CustomCvAxisU;
+            bool nHi = ActiveHandle == AlignHandleId.CustomCvAxisN || HoveredHandle == AlignHandleId.CustomCvAxisN;
+
+            ConduitPrimitives.DrawCvAxisGizmo(
+                display,
+                gizmoOrigin,
+                vAxis,
+                uAxis,
+                nAxis,
+                normalLocked,
+                arrowLen,
+                vHi,
+                uHi,
+                nHi);
+        }
     }
 
     private void DrawVectorGuide(DisplayPipeline display, RhinoViewport viewport)

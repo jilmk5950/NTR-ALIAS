@@ -157,6 +157,30 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
     private ScaleRowBinding _startG3Row = null!;
     private ScaleRowBinding _endG3Row = null!;
 
+    // 5b. Custom CV Manual Editing
+    private readonly CheckBox _customCvCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Custom CV",
+        "Enable direct manual CV editing with local 3-axis gizmo (hides G1/G2/G3 scale arrows while active)");
+    private readonly Panel _customCvPanel = new();
+    private readonly CheckBox _customFree3DCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Free 3D CV",
+        "Unlock normal-direction (Blue) CV dragging on interior rows (may affect G2/G3 continuity)");
+    private readonly Label _customEditedCountLabel = new()
+    {
+        Font = ControlWindowPrimitives.DiagFont,
+        TextColor = ControlWindowPrimitives.MutedTextColor,
+        TextAlignment = TextAlignment.Right,
+        VerticalAlignment = VerticalAlignment.Center
+    };
+    private readonly Button _customSmoothBtn = ControlWindowPrimitives.CreateButton(
+        "Smooth CVs",
+        74,
+        "Apply gentle Laplacian smoothing to edited custom CVs");
+    private readonly Button _customResetBtn = ControlWindowPrimitives.CreateButton(
+        "Reset CVs",
+        68,
+        "Clear all custom manual CV offsets");
+
     // 6. Partials & Orientation
     private readonly Panel _partialsPanel = new();
     private readonly Slider _partialStartSlider = ControlWindowPrimitives.CreateSmoothSlider(0, 990, 100);
@@ -204,6 +228,14 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
 
     // --- Pinned Footer ---
     private readonly Label _statusLabel = new() { Font = ControlWindowPrimitives.BoldFont };
+    private readonly Label _cvStatusLabel = new()
+    {
+        Font = ControlWindowPrimitives.DiagFont,
+        TextColor = Color.FromArgb(40, 145, 225),
+        TextAlignment = TextAlignment.Left,
+        Wrap = WrapMode.Word,
+        Visible = false
+    };
     private readonly Label _diagnosticsLabel = new() { Font = ControlWindowPrimitives.DiagFont, Wrap = WrapMode.Word };
     private readonly Button _undoBtn = ControlWindowPrimitives.CreateButton("↶", 26, "Undo Align parameter change (Ctrl+Z)");
     private readonly Button _redoBtn = ControlWindowPrimitives.CreateButton("↷", 26, "Redo Align parameter change (Ctrl+Y)");
@@ -222,6 +254,8 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
     public event Action? RefreshViewVectorRequested;
     public event Action? PickVectorRequested;
     public event Action? UseCosRequested;
+    public event Action? SmoothCvsRequested;
+    public event Action? ResetCvsRequested;
     public event Action? UndoRequested;
     public event Action? RedoRequested;
     public event Action? ResetRequested;
@@ -258,12 +292,13 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         {
             _lockPositionRow, _vectorConstraintCheck, _shrinkToFitCheck, _extendCosCheck, _noCosCheck,
             _tangentBalance, _blendingCheck, _partialCheck, _explicitControlCheck,
-            _alignStartEndTogether, _autoScaleG2, _autoScaleG3, _flipMasterDir, _flipMasterNormal,
+            _alignStartEndTogether, _autoScaleG2, _autoScaleG3, _customCvCheck, _customFree3DCheck,
+            _flipMasterDir, _flipMasterNormal,
             _showDeviationComb, _proxyDisplayCheck, _showCvHullCheck, _createHistoryCheck, _makeNonRationalCheck
         }.Concat(_vectorPanel.TrackedSpaceConsumingControls).ToArray();
         _allButtons = new[]
         {
-            _undoBtn, _redoBtn, _resetBtn, _revertBtn, _applyBtn
+            _customSmoothBtn, _customResetBtn, _undoBtn, _redoBtn, _resetBtn, _revertBtn, _applyBtn
         }.Concat(_vectorPanel.TrackedButtons).ToArray();
 
         Title = isEditMode ? "Freeform Align (Edit)" : "Freeform Align Control";
@@ -321,6 +356,7 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
             {
                 ControlWindowPrimitives.CreateDivider(),
                 _statusLabel,
+                _cvStatusLabel,
                 _diagnosticsLabel,
                 buttonBar
             }
@@ -558,6 +594,41 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         };
         stack.Items.Add(_scalePanel);
 
+        // 5b. Custom CV Manual Editing (available at G0-G3)
+        _customCvPanel.Content = new StackLayout
+        {
+            Orientation = Orientation.Vertical,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Spacing = 3,
+            Padding = new Padding(14, 1, 0, 2),
+            Items =
+            {
+                new TableLayout
+                {
+                    Spacing = new Size(4, 0),
+                    Rows =
+                    {
+                        new TableRow(
+                            new TableCell(_customFree3DCheck, false),
+                            new TableCell(_customEditedCountLabel, true))
+                    }
+                },
+                new TableLayout
+                {
+                    Spacing = new Size(4, 0),
+                    Rows =
+                    {
+                        new TableRow(
+                            new TableCell(_customSmoothBtn, false),
+                            new TableCell(_customResetBtn, false),
+                            new TableCell(null, true))
+                    }
+                }
+            }
+        };
+        stack.Items.Add(_customCvCheck);
+        stack.Items.Add(_customCvPanel);
+
         // 6. Partials
         _partialsPanel.Content = new StackLayout
         {
@@ -784,6 +855,22 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         };
         BindScaleRow(_startG3Row, _endG3Row, ScalesLinked);
         BindScaleRow(_endG3Row, _startG3Row, ScalesLinked);
+
+        _customCvCheck.CheckedChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            if (_customCvCheck.Checked == true && _showCvHullCheck.Checked != true)
+            {
+                _suppressEvents = true;
+                _showCvHullCheck.Checked = true;
+                _suppressEvents = false;
+            }
+            UpdateConditionalVisibility();
+            EmitChanged();
+        };
+        _customFree3DCheck.CheckedChanged += (_, _) => EmitChanged();
+        _customSmoothBtn.Click += (_, _) => { _sliderSettleGuard.Stop(); SmoothCvsRequested?.Invoke(); };
+        _customResetBtn.Click += (_, _) => { _sliderSettleGuard.Stop(); ResetCvsRequested?.Invoke(); };
 
         BindSliderAndStepper(_partialStartSlider, _partialStartNum, 1000.0, () =>
         {
@@ -1075,6 +1162,13 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
 
         RefreshScaleRows(ratioMode: p.TangentBalance && p.AlignmentType == SurfaceAlignmentType.Edge && !p.VectorConstraint);
 
+        _customCvCheck.Checked = p.CustomCvEnabled;
+        _customFree3DCheck.Checked = p.CustomFree3DCvDrag;
+        int editedCvCount = p.CustomCvOffsets?.Count ?? 0;
+        _customEditedCountLabel.Text = editedCvCount > 0 ? $"{editedCvCount} edited" : string.Empty;
+        _customSmoothBtn.Enabled = editedCvCount > 0;
+        _customResetBtn.Enabled = editedCvCount > 0;
+
         SetSliderAndStepper(_partialStartSlider, _partialStartNum, p.PartialStart, 1000.0);
         SetSliderAndStepper(_partialEndSlider, _partialEndNum, p.PartialEnd, 1000.0);
         _flipMasterDir.Checked = p.FlipMasterDirection;
@@ -1100,6 +1194,13 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
     public void UpdateVectorReadout(Vector3d? resolvedVectorDir)
     {
         _vectorPanel.UpdateResolvedReadout(resolvedVectorDir);
+    }
+
+    public void UpdateCvStatus(string text)
+    {
+        string value = text ?? string.Empty;
+        _cvStatusLabel.Text = value;
+        _cvStatusLabel.Visible = !string.IsNullOrEmpty(value);
     }
 
     private void UpdateConditionalVisibility()
@@ -1134,6 +1235,7 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         _scalePanel.Visible = g1Plus;
         _g2ScalePanel.Visible = g2Plus;
         _g3ScalePanel.Visible = g3Plus;
+        _customCvPanel.Visible = _customCvCheck.Checked == true;
         _partialsPanel.Visible = _partialCheck.Checked == true;
 
         _endOuterEdge.Enabled = !together;
@@ -1311,6 +1413,8 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
             EndG3Scale = System.Math.Clamp(scalesLinked ? _startG3Row.StoredScale : _endG3Row.StoredScale, -50.0, 50.0),
             AutoScaleG2 = autoG2,
             AutoScaleG3 = autoG3,
+            CustomCvEnabled = _customCvCheck.Checked == true,
+            CustomFree3DCvDrag = _customFree3DCheck.Checked == true,
             Partial = _partialCheck.Checked == true,
             PartialStart = pStart,
             PartialEnd = pEnd,

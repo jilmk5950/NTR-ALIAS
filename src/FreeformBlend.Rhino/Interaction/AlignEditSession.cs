@@ -35,14 +35,26 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
     private readonly AlignDisplayConduit _conduit;
     private readonly AlignMouseCallback _mouseCallback;
     private readonly FreeformAlignDialog _dialog;
+    private sealed class AlignParametersValueComparer : IEqualityComparer<AlignParameters>
+    {
+        public static readonly AlignParametersValueComparer Instance = new();
+        public bool Equals(AlignParameters? x, AlignParameters? y) => AlignParameters.AreEqualByValue(x, y);
+        public int GetHashCode(AlignParameters obj) => HashCode.Combine(obj.Continuity, obj.CustomCvEnabled, obj.CustomCvOffsets?.Count ?? 0);
+    }
+
+    private static AlignParameters CloneParameters(AlignParameters p) =>
+        p with { CustomCvOffsets = p.CustomCvOffsets is { Count: > 0 } list ? new List<CvOffsetEntry>(list) : null };
+
     private readonly LivePreviewObjectHelper _previewHelper = new();
     private readonly ViewportInputGuard _inputGuard = new();
-    private readonly SessionUndoStack<AlignParameters> _undoStack = new(64);
+    private readonly SessionUndoStack<AlignParameters> _undoStack = new(64, AlignParametersValueComparer.Instance, CloneParameters);
     private readonly DeferredObjectDeleteWatcher _deleteWatcher;
     private readonly Stopwatch _dragThrottle = Stopwatch.StartNew();
 
     private AlignDefinition _definition;
     private AlignSolveOutput? _currentOutput;
+    private int _lastCanonicalU;
+    private int _lastCanonicalV;
     private Guid _sessionTempCosId = Guid.Empty;
     private Curve? _sessionTempCosCurve;
     private bool _isMutatingTempCos;
@@ -69,6 +81,7 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
         _conduit = new AlignDisplayConduit
         {
             Definition = _definition,
+            MasterBoundary = _solveService.MasterContext?.MasterBoundary,
             OriginalCoreSurface = _solveService.InputInfo?.CoreSurface ?? _definition.BaseSurfaceSnapshot,
             FallbackBoundaryCurve = _solveService.InputInfo?.InputEdgeCurve,
             ModelAbsoluteTolerance = doc.ModelAbsoluteTolerance
@@ -78,11 +91,13 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
             _doc,
             _conduit,
             () => _definition.Clone(),
+            () => _solveService.MasterContext?.MasterBoundary,
             () => _solveService.MasterContext?.FullMasterCurve,
             ShouldUseArcLengthPartial,
             GetExcludedOsnapObjectIds,
             OnViewportHandleEdited,
             OnDragCompleted,
+            SyncCvStatusToDialog,
             CommitAndClose,
             () => _doc.Views.Redraw());
 
@@ -93,6 +108,8 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
         _dialog.RefreshViewVectorRequested += OnRefreshViewVectorRequested;
         _dialog.PickVectorRequested += OnPickVectorRequested;
         _dialog.UseCosRequested += OnUseCosRequested;
+        _dialog.SmoothCvsRequested += OnSmoothCvsRequested;
+        _dialog.ResetCvsRequested += OnResetCvsRequested;
         _dialog.UndoRequested += OnSessionUndoRequested;
         _dialog.RedoRequested += OnSessionRedoRequested;
         _dialog.ResetRequested += OnResetRequested;
@@ -452,7 +469,8 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
         bool vectorSettingChanged = _definition.Parameters.VectorSpec != updated.Parameters.VectorSpec
             || _definition.Parameters.AlignmentType != updated.Parameters.AlignmentType
             || _definition.Parameters.VectorConstraint != updated.Parameters.VectorConstraint;
-        bool geometryChanged = _definition.Parameters != updated.Parameters;
+        bool customCvDisabled = _definition.Parameters.CustomCvEnabled && !updated.Parameters.CustomCvEnabled;
+        bool geometryChanged = !AlignParameters.AreEqualByValue(_definition.Parameters, updated.Parameters);
         bool visualOverlayChanged = _definition.ShowControlPolygon != updated.ShowControlPolygon
             || _definition.EnableProxyDisplay != updated.EnableProxyDisplay
             || _definition.ShowDeviationComb != updated.ShowDeviationComb
@@ -461,6 +479,11 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
 
         _definition = updated;
         _conduit.Definition = _definition;
+        if (customCvDisabled)
+        {
+            _conduit.ClearSelectedCvs();
+            SyncCvStatusToDialog();
+        }
         UpdateHiddenOriginalObjectId();
 
         if (capturedViewDir || vectorSettingChanged || skewSeeded)
@@ -483,7 +506,7 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
 
     private void OnDialogSliderDragging(AlignDefinition updated)
     {
-        bool geometryChanged = _definition.Parameters != updated.Parameters;
+        bool geometryChanged = !AlignParameters.AreEqualByValue(_definition.Parameters, updated.Parameters);
         _definition = updated;
         _conduit.Definition = _definition;
 
@@ -653,6 +676,7 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
             out endSkewDeg);
 
         _definition.MasterSegments = [masterRef];
+        _conduit.ClearSelectedCvs();
         _definition.Parameters = _definition.Parameters with
         {
             AlignmentType = SurfaceAlignmentType.Edge,
@@ -665,7 +689,10 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
             FlipMasterNormal = nextFlipMasterNormal,
             Partial = usePartial,
             PartialStart = effectiveStart,
-            PartialEnd = effectiveEnd
+            PartialEnd = effectiveEnd,
+            CustomCvOffsets = null,
+            CustomCvGridUCount = 0,
+            CustomCvGridVCount = 0
         };
 
         _conduit.Definition = _definition;
@@ -785,8 +812,67 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
         }
         else
         {
+            SyncCvStatusToDialog();
             _doc.Views.Redraw();
         }
+    }
+
+    private void OnSmoothCvsRequested()
+    {
+        if (_closed || _isCommitting || !_definition.Parameters.CustomCvEnabled)
+            return;
+
+        if (_currentOutput?.CoreResult is not { CanonicalBaseControlPoints: { } baseCps, CanonicalSolvedControlPoints: { } currCps } coreRes ||
+            _solveService.MasterContext?.MasterBoundary is not { } master)
+        {
+            return;
+        }
+
+        var smoothed = AlignSolver.SmoothCustomCvNet(
+            baseCps,
+            currCps,
+            master,
+            _definition.Parameters,
+            coreRes.CanonicalColumnMasterT);
+
+        _definition.Parameters = _definition.Parameters with
+        {
+            CustomCvOffsets = smoothed.Count > 0 ? new List<CvOffsetEntry>(smoothed) : null,
+            CustomCvGridUCount = baseCps.GetLength(0),
+            CustomCvGridVCount = baseCps.GetLength(1)
+        };
+        _conduit.Definition = _definition;
+        _dialog.SyncFromDefinition(_definition, _currentOutput.BaseArmLengths, ResolveProjectionVectorForDisplay());
+        _undoStack.Push(_definition.Parameters);
+        UpdateUndoRedoButtons();
+        Recompute(syncLiveDocument: true);
+    }
+
+    private void OnResetCvsRequested()
+    {
+        if (_closed || _isCommitting)
+            return;
+
+        _conduit.ClearSelectedCvs();
+        _definition.Parameters = _definition.Parameters with
+        {
+            CustomCvOffsets = null,
+            CustomCvGridUCount = 0,
+            CustomCvGridVCount = 0
+        };
+        _conduit.Definition = _definition;
+        _dialog.SyncFromDefinition(_definition, _currentOutput?.BaseArmLengths, ResolveProjectionVectorForDisplay());
+        _undoStack.Push(_definition.Parameters);
+        UpdateUndoRedoButtons();
+        Recompute(syncLiveDocument: true);
+    }
+
+    private void SyncCvStatusToDialog()
+    {
+        if (_closed)
+            return;
+
+        _dialog.UpdateCvStatus(_conduit.GetActiveCvStatusText());
     }
 
     private void OnSessionUndoRequested()
@@ -809,7 +895,9 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
     {
         _pendingReleaseRecompute = false;
         _conduit.IsDraggingWireframe = false;
-        _definition.Parameters = target with { };
+        _definition.Parameters = CloneParameters(target);
+        if (!_definition.Parameters.CustomCvEnabled)
+            _conduit.ClearSelectedCvs();
         _conduit.Definition = _definition;
         UpdateHiddenOriginalObjectId();
         _dialog.SyncFromDefinition(_definition, _currentOutput?.BaseArmLengths, ResolveProjectionVectorForDisplay());
@@ -848,6 +936,7 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
             ModifyMode = _initialDefinition.Parameters.ModifyMode
         };
 
+        _conduit.ClearSelectedCvs();
         _definition.Parameters = resetParams;
         _definition.ShowControlPolygon = true;
         _definition.EnableProxyDisplay = false;
@@ -866,7 +955,7 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
         _dialog.UpdateUndoRedoState(_undoStack.CanUndo, _undoStack.CanRedo);
     }
 
-    private void Recompute(bool syncLiveDocument)
+    private void Recompute(bool syncLiveDocument, bool allowGridRemap = true)
     {
         _currentOutput?.Dispose();
         _currentOutput = null;
@@ -875,6 +964,56 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
         bool solved = _solveService.TrySolve(_definition.Parameters, resolvedVec, out var output) && output is not null;
         if (solved && output is not null)
         {
+            if (output.Success && output.CoreResult.CanonicalSolvedControlPoints is { } solvedCps)
+            {
+                int newU = solvedCps.GetLength(0);
+                int newV = solvedCps.GetLength(1);
+                if (newU != _lastCanonicalU || newV != _lastCanonicalV)
+                {
+                    _lastCanonicalU = newU;
+                    _lastCanonicalV = newV;
+                    _conduit.ClearSelectedCvs();
+                }
+
+                var p = _definition.Parameters;
+                if (allowGridRemap &&
+                    p.CustomCvOffsets is { Count: > 0 } oldOffsets &&
+                    p.CustomCvGridUCount > 0 && p.CustomCvGridVCount > 0 &&
+                    (p.CustomCvGridUCount != newU || p.CustomCvGridVCount != newV) &&
+                    output.CoreResult.Surface is { } srf)
+                {
+                    bool alongIsU = _definition.InputSide is SurfaceBoundarySide.SouthVMin or SurfaceBoundarySide.NorthVMax;
+                    int alongDeg = alongIsU ? srf.UDegree : srf.VDegree;
+                    int alongSpans = alongIsU ? srf.USpans : srf.VSpans;
+                    int crossDeg = alongIsU ? srf.VDegree : srf.UDegree;
+                    int crossSpans = alongIsU ? srf.VSpans : srf.USpans;
+
+                    var remapped = AlignSolver.RemapCustomCvOffsets(
+                        oldOffsets,
+                        p.CustomCvGridUCount,
+                        p.CustomCvGridVCount,
+                        newU,
+                        newV,
+                        alongDeg,
+                        alongSpans,
+                        crossDeg,
+                        crossSpans,
+                        p.OppositeEdgeLock);
+
+                    _definition.Parameters = p with
+                    {
+                        CustomCvOffsets = remapped is { Count: > 0 } ? new List<CvOffsetEntry>(remapped) : null,
+                        CustomCvGridUCount = newU,
+                        CustomCvGridVCount = newV
+                    };
+                    _conduit.Definition = _definition;
+                    _dialog.SyncFromDefinition(_definition, output.BaseArmLengths, ResolveProjectionVectorForDisplay());
+                    output.Dispose();
+                    Recompute(syncLiveDocument, allowGridRemap: false);
+                    return;
+                }
+            }
+
             _currentOutput = output;
             if (syncLiveDocument && output.Success && output.PreviewBrep is not null)
             {
@@ -888,6 +1027,7 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
             }
 
             _conduit.Definition = _definition;
+            _conduit.MasterBoundary = _solveService.MasterContext?.MasterBoundary;
             _conduit.Output = output;
             _dialog.UpdateVectorReadout(ResolveProjectionVectorForDisplay());
             _dialog.UpdateDiagnostics(output.CoreResult, output.ErrorMessage, _doc.ModelAbsoluteTolerance, _definition.HasMasterSurface);
@@ -896,6 +1036,7 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
         {
             string? solveErr = output?.ErrorMessage;
             output?.Dispose();
+            _conduit.MasterBoundary = null;
             _conduit.Output = null;
             if (syncLiveDocument)
             {
@@ -906,6 +1047,7 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
             _dialog.UpdateDiagnostics(null, solveErr ?? "Align solver failed to evaluate.", _doc.ModelAbsoluteTolerance, _definition.HasMasterSurface);
         }
 
+        SyncCvStatusToDialog();
         _doc.Views.Redraw();
     }
 
@@ -1142,6 +1284,8 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
         _mouseCallback.Enabled = false;
         _conduit.Enabled = false;
         _conduit.Output = null;
+        _conduit.MasterBoundary = null;
+        _conduit.ClearSelectedCvs();
         _conduit.OriginalCoreSurface = null;
         _conduit.FallbackBoundaryCurve = null;
         _conduit.ActiveOsnapHit = null;

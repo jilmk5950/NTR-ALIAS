@@ -175,7 +175,12 @@ public sealed class AlignDefinition
         InputFaceIndex = InputFaceIndex,
         InputSide = InputSide,
         MasterSegments = new List<AlignMasterRef>(MasterSegments),
-        Parameters = Parameters with { },
+        Parameters = Parameters with
+        {
+            CustomCvOffsets = Parameters.CustomCvOffsets is { Count: > 0 }
+                ? new List<CvOffsetEntry>(Parameters.CustomCvOffsets)
+                : null
+        },
         BaseSurfaceSnapshot = CloneSurfaceData(BaseSurfaceSnapshot),
         LastCommittedGeometryHash = LastCommittedGeometryHash,
         ShowControlPolygon = ShowControlPolygon,
@@ -257,6 +262,11 @@ public sealed class AlignDefinition
         d.Set("ModifyMode", (int)p.ModifyMode);
         d.Set("ContinuityCheck", (int)p.ContinuityCheck);
         d.Set("FairingWeight", p.FairingWeight);
+        d.Set("CustomCvEnabled", p.CustomCvEnabled);
+        d.Set("CustomFree3DCvDrag", p.CustomFree3DCvDrag);
+        d.Set("CustomCvGridU", p.CustomCvGridUCount);
+        d.Set("CustomCvGridV", p.CustomCvGridVCount);
+        WriteCvOffsets(d, p.CustomCvOffsets);
 
         d.Set("ShowControlPolygon", ShowControlPolygon);
         d.Set("EnableProxyDisplay", EnableProxyDisplay);
@@ -374,7 +384,12 @@ public sealed class AlignDefinition
                 MakeNonRational = d.GetBool("MakeNonRational", false),
                 ModifyMode = (AlignModifyMode)System.Math.Clamp(d.GetInteger("ModifyMode", 0), 0, 1),
                 ContinuityCheck = (AlignContinuityCheckType)System.Math.Clamp(d.GetInteger("ContinuityCheck", 0), 0, 4),
-                FairingWeight = ClampFinite(d.GetDouble("FairingWeight", 0.0), 0.0, 0.05, 0.0)
+                FairingWeight = ClampFinite(d.GetDouble("FairingWeight", 0.0), 0.0, 0.05, 0.0),
+                CustomCvEnabled = d.GetBool("CustomCvEnabled", false),
+                CustomFree3DCvDrag = d.GetBool("CustomFree3DCvDrag", false),
+                CustomCvGridUCount = System.Math.Max(0, d.GetInteger("CustomCvGridU", 0)),
+                CustomCvGridVCount = System.Math.Max(0, d.GetInteger("CustomCvGridV", 0)),
+                CustomCvOffsets = ReadCvOffsets(d)
             }
         };
 
@@ -613,6 +628,52 @@ public sealed class AlignDefinition
             ControlPoints = cps,
             Weights = weights
         };
+    }
+
+    private static void WriteCvOffsets(ArchivableDictionary d, IReadOnlyList<CvOffsetEntry>? offsets)
+    {
+        if (offsets is null || offsets.Count == 0)
+        {
+            d.Set("CustomCvCount", 0);
+            return;
+        }
+
+        d.Set("CustomCvCount", offsets.Count);
+        for (int k = 0; k < offsets.Count; k++)
+        {
+            var e = offsets[k];
+            d.Set($"CustomCv_{k}_U", e.UIndex);
+            d.Set($"CustomCv_{k}_V", e.VIndex);
+            d.Set($"CustomCv_{k}_DC", e.DeltaCross);
+            d.Set($"CustomCv_{k}_DE", e.DeltaEdge);
+            d.Set($"CustomCv_{k}_DN", e.DeltaNormal);
+        }
+    }
+
+    private static List<CvOffsetEntry>? ReadCvOffsets(ArchivableDictionary d)
+    {
+        int count = d.GetInteger("CustomCvCount", 0);
+        if (count <= 0)
+            return null;
+
+        var list = new List<CvOffsetEntry>(count);
+        for (int k = 0; k < count; k++)
+        {
+            int u = d.GetInteger($"CustomCv_{k}_U", -1);
+            int v = d.GetInteger($"CustomCv_{k}_V", -1);
+            if (u < 0 || v < 0)
+                continue;
+
+            double dc = d.GetDouble($"CustomCv_{k}_DC", 0.0);
+            double de = d.GetDouble($"CustomCv_{k}_DE", 0.0);
+            double dn = d.GetDouble($"CustomCv_{k}_DN", 0.0);
+            if (!double.IsFinite(dc) || !double.IsFinite(de) || !double.IsFinite(dn))
+                continue;
+
+            list.Add(new CvOffsetEntry(u, v, dc, de, dn));
+        }
+
+        return list.Count > 0 ? list : null;
     }
 
     private static double ClampFinite(double value, double min, double max, double fallback)

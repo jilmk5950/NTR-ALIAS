@@ -518,4 +518,65 @@ public static class ConduitPrimitives
         mesh.Normals.ComputeNormals();
         return mesh;
     }
+
+    /// <summary>
+    /// Draws a VSR / ICEM Surf style bidirectional 1D axis arrow with end dots centered at <paramref name="origin"/>.
+    /// Shared across Blend and Align Custom CV axis gizmos.
+    /// </summary>
+    public static void DrawBidirectionalAxisArrow(
+        DisplayPipeline display,
+        Point3d origin,
+        Vector3d unitAxis,
+        double halfLen,
+        Color color,
+        bool highlighted)
+    {
+        if (!origin.IsValid || !unitAxis.Unitize() || halfLen <= 1e-6)
+            return;
+
+        Point3d pPos = origin + unitAxis * halfLen;
+        Point3d pNeg = origin - unitAxis * halfLen;
+        int thickness = highlighted ? 3 : 2;
+        double headSize = highlighted ? 10.5 : 8.5;
+
+        display.DrawLine(pNeg, pPos, color, thickness);
+        if (IsPointInFrontOfNearPlane(display.Viewport, pPos))
+        {
+            display.DrawArrowHead(pPos, unitAxis, color, headSize, 0.0);
+            display.DrawPoint(pPos, PointStyle.RoundControlPoint, highlighted ? 5 : 4, color);
+        }
+        if (IsPointInFrontOfNearPlane(display.Viewport, pNeg))
+        {
+            display.DrawArrowHead(pNeg, -unitAxis, color, headSize, 0.0);
+            display.DrawPoint(pNeg, PointStyle.RoundControlPoint, highlighted ? 5 : 4, color);
+        }
+    }
+
+    /// <summary>
+    /// Draws a VSR / ICEM Surf style 1D CV axis gizmo: Red (V-hull), Green (U-hull), and optional Blue (Normal)
+    /// when <paramref name="normalLocked"/> is false.
+    /// </summary>
+    public static void DrawCvAxisGizmo(
+        DisplayPipeline display,
+        Point3d origin,
+        Vector3d vAxis,
+        Vector3d uAxis,
+        Vector3d nAxis,
+        bool normalLocked,
+        double halfLen,
+        bool vHighlighted,
+        bool uHighlighted,
+        bool nHighlighted)
+    {
+        if (!origin.IsValid || halfLen <= 1e-6)
+            return;
+
+        DrawBidirectionalAxisArrow(display, origin, vAxis, halfLen, vHighlighted ? Color.Yellow : Color.FromArgb(235, 50, 45), vHighlighted);
+        DrawBidirectionalAxisArrow(display, origin, uAxis, halfLen, uHighlighted ? Color.Yellow : Color.FromArgb(40, 205, 85), uHighlighted);
+        if (!normalLocked)
+            DrawBidirectionalAxisArrow(display, origin, nAxis, halfLen * 0.9, nHighlighted ? Color.Yellow : Color.FromArgb(45, 130, 255), nHighlighted);
+
+        if (IsPointInFrontOfNearPlane(display.Viewport, origin))
+            display.DrawPoint(origin, PointStyle.RoundControlPoint, 6, Color.White);
+    }
 }

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using FreeformBlend.Core.Math;
 using FreeformBlend.Core.Models;
+using FreeformBlend.Core.Solver;
 
 namespace FreeformBlend.Core.Align;
 
@@ -193,6 +194,9 @@ public static class AlignSolver
         BSplineSurfaceData solvedCanonical;
         AlignBaseArmLengths baseArmLengths;
         double[]? diagMasterParams = null;
+        double[]? stationsU = null;
+        double[]? stationMasterT = null;
+        double[] canonicalColumnMasterT;
 
         if (canUseRegimeA && TrySolveRegimeA(
                 canonical, master, parameters, t0, t1, requestedK, oppLockRows, edgeChordSpan,
@@ -201,6 +205,12 @@ public static class AlignSolver
         {
             solvedCanonical = regimeASurf;
             usedRegimeA = true;
+
+            var grevilleU = BSplineBasis.ComputeGrevilleAbscissae(
+                solvedCanonical.UCount, solvedCanonical.UDegree, solvedCanonical.UKnots);
+            canonicalColumnMasterT = new double[solvedCanonical.UCount];
+            for (int i = 0; i < solvedCanonical.UCount; i++)
+                canonicalColumnMasterT[i] = t0 + System.Math.Clamp(grevilleU[i], 0.0, 1.0) * (t1 - t0);
         }
         else
         {
@@ -219,7 +229,55 @@ public static class AlignSolver
 
             solvedCanonical = SolveRegimeB(
                 canonical, master, parameters, t0, t1, requestedK, oppLockRows, edgeChordSpan,
-                resolvedConstraintVector, warnings, cache, out diagMasterParams);
+                resolvedConstraintVector, warnings, cache,
+                out diagMasterParams, out stationsU, out stationMasterT, out canonicalColumnMasterT);
+        }
+
+        // Snapshot canonical base control net (after alignment + blending, before manual Custom CV offsets).
+        var canonicalBaseCps = (Vec3[,])solvedCanonical.ControlPoints.Clone();
+
+        // Apply manual Custom (VSR-style) CV offsets and cascading Live Global Boundary Re-Match when present.
+        if (parameters.CustomCvOffsets != null && parameters.CustomCvOffsets.Count > 0)
+        {
+            IReadOnlyList<CvOffsetEntry>? activeOffsets = parameters.CustomCvOffsets;
+            if (parameters.CustomCvGridUCount >= 2 && parameters.CustomCvGridVCount >= 2 &&
+                (parameters.CustomCvGridUCount != solvedCanonical.UCount ||
+                 parameters.CustomCvGridVCount != solvedCanonical.VCount))
+            {
+                activeOffsets = RemapCustomCvOffsets(
+                    activeOffsets,
+                    parameters.CustomCvGridUCount,
+                    parameters.CustomCvGridVCount,
+                    solvedCanonical.UCount,
+                    solvedCanonical.VCount,
+                    solvedCanonical.UDegree,
+                    solvedCanonical.USpans,
+                    solvedCanonical.VDegree,
+                    solvedCanonical.VSpans,
+                    parameters.OppositeEdgeLock);
+            }
+
+            if (activeOffsets != null && activeOffsets.Count > 0)
+            {
+                if (stationsU == null || stationMasterT == null)
+                {
+                    stationsU = BuildCollocationStations(
+                        solvedCanonical.UCount, solvedCanonical.UDegree, solvedCanonical.UKnots);
+                    stationMasterT = new double[stationsU.Length];
+                    for (int s = 0; s < stationsU.Length; s++)
+                        stationMasterT[s] = t0 + stationsU[s] * (t1 - t0);
+                }
+
+                ApplyCustomCvOffsets(
+                    solvedCanonical,
+                    master,
+                    parameters,
+                    activeOffsets,
+                    stationsU,
+                    stationMasterT,
+                    canonicalColumnMasterT,
+                    requestedK);
+            }
         }
 
         if (!AreAllControlPointsFinite(solvedCanonical))
@@ -227,7 +285,7 @@ public static class AlignSolver
 
         bool allowReversedTangent = s1StartCheck < 0.0 || s1EndCheck < 0.0;
 
-        // Evaluate real-time diagnostics along the aligned canonical edge.
+        // Evaluate real-time diagnostics along the aligned canonical edge (on post-offset final surface).
         var diagnostics = AlignDiagnostics.EvaluateCanonicalBoundary(
             solvedCanonical,
             master,
@@ -253,7 +311,10 @@ public static class AlignSolver
             EffectiveAlongSpans = solvedCanonical.USpans,
             EffectiveCrossDegree = solvedCanonical.VDegree,
             EffectiveCrossSpans = solvedCanonical.VSpans,
-            Warnings = warnings
+            Warnings = warnings,
+            CanonicalBaseControlPoints = canonicalBaseCps,
+            CanonicalSolvedControlPoints = (Vec3[,])solvedCanonical.ControlPoints.Clone(),
+            CanonicalColumnMasterT = canonicalColumnMasterT
         };
     }
 
@@ -530,7 +591,10 @@ public static class AlignSolver
         Vec3? resolvedConstraintVector,
         List<string> warnings,
         AlignSolverCache? cache,
-        out double[] diagMasterParams)
+        out double[] diagMasterParams,
+        out double[] stationsUOut,
+        out double[] stationMasterTOut,
+        out double[] canonicalColumnMasterTOut)
     {
         int nU = canonical.UCount;
         int nV = canonical.VCount;
@@ -619,12 +683,16 @@ public static class AlignSolver
         // Compute Master unit normals at Greville abscissae for decoupled 1D normal-offset solving.
         var grevilleU = BSplineBasis.ComputeGrevilleAbscissae(nU, uDeg, canonical.UKnots);
         var grevilleNormals = new Vec3[nU];
+        canonicalColumnMasterTOut = new double[nU];
         for (int i = 0; i < nU; i++)
         {
             double tG = InterpolateMonotoneTable(stationsU, stationMasterT, System.Math.Clamp(grevilleU[i], 0.0, 1.0));
+            canonicalColumnMasterTOut[i] = tG;
             grevilleNormals[i] = master.EvaluateAt(tG, parameters.FlipMasterDirection, parameters.FlipMasterNormal)
                 .SurfaceNormal.UnitizeOrDefault(Vec3.ZAxis);
         }
+        stationsUOut = stationsU;
+        stationMasterTOut = stationMasterT;
 
         // Resolve Edge + Vector constraint mode (fixed direction d or local Greville normals).
         bool isProjectMode = parameters.AlignmentType == SurfaceAlignmentType.Project;
@@ -2712,6 +2780,819 @@ public static class AlignSolver
 
         work = BSplineBasis.RefineKnotsU(work, stripKnots, commonUDeg, q0.Length, 1e-5);
         return work;
+    }
+
+    // -------------------------------------------------------------------------
+    // Custom (VSR-Style) Manual CV Editing, Local Frames, Remapping & Smoothing
+    // -------------------------------------------------------------------------
+
+    /// <summary>
+    /// Determines whether canonical control point [<paramref name="uIdx"/>, <paramref name="vIdx"/>]
+    /// can be manually edited in Custom CV mode, and whether its normal component is locked to preserve G1..G3.
+    /// Row 0 is always locked; when <see cref="AlignParameters.OppositeEdgeLock"/> &gt;= 0, the trailing
+    /// (OppositeEdgeLock + 1) rows are locked; rows 1..effectiveK are normal-locked unless Free 3D CV mode is active.
+    /// </summary>
+    public static bool GetCvEditability(
+        int uIdx,
+        int vIdx,
+        int nU,
+        int nV,
+        AlignParameters parameters,
+        bool masterHasSurface,
+        out bool isNormalLocked)
+    {
+        isNormalLocked = false;
+        if (uIdx < 0 || uIdx >= nU || vIdx <= 0 || vIdx >= nV)
+            return false;
+
+        if (parameters.OppositeEdgeLock >= 0)
+        {
+            int oppLockRows = parameters.OppositeEdgeLock + 1;
+            if (vIdx >= nV - oppLockRows)
+                return false;
+        }
+
+        int effectiveK = masterHasSurface
+            ? System.Math.Min((int)parameters.Continuity, System.Math.Max(0, nV - 1))
+            : 0;
+        isNormalLocked = masterHasSurface && !parameters.CustomFree3DCvDrag && vIdx >= 1 && vIdx <= effectiveK;
+        return true;
+    }
+
+    /// <summary>
+    /// Computes the orthonormal local frame (crossAxis, edgeAxis, normalAxis) on the master boundary
+    /// for canonical control point [<paramref name="uIdx"/>, <paramref name="vIdx"/>], honoring
+    /// Partial [t0, t1], PositionInfluence, FlipMasterDirection, and FlipMasterNormal.
+    /// </summary>
+    public static void GetCvLocalFrame(
+        int uIdx,
+        int vIdx,
+        int nU,
+        int nV,
+        AlignMasterBoundary master,
+        AlignParameters parameters,
+        double[]? canonicalColumnMasterT,
+        out Vec3 crossAxis,
+        out Vec3 edgeAxis,
+        out Vec3 normalAxis)
+    {
+        double tG;
+        if (canonicalColumnMasterT != null && canonicalColumnMasterT.Length > 0)
+        {
+            int ci = System.Math.Clamp(uIdx, 0, canonicalColumnMasterT.Length - 1);
+            tG = System.Math.Clamp(canonicalColumnMasterT[ci], 0.0, 1.0);
+        }
+        else
+        {
+            double t0 = parameters.Partial ? System.Math.Clamp(parameters.PartialStart, 0.0, 1.0) : 0.0;
+            double t1 = parameters.Partial ? System.Math.Clamp(parameters.PartialEnd, 0.0, 1.0) : 1.0;
+            if (t1 < t0) (t0, t1) = (t1, t0);
+            double frac = nU > 1 ? (double)System.Math.Clamp(uIdx, 0, nU - 1) / (nU - 1) : 0.0;
+            tG = t0 + frac * (t1 - t0);
+        }
+
+        EdgeSample ms = master.EvaluateAt(tG, parameters.FlipMasterDirection, parameters.FlipMasterNormal);
+
+        if (ms.HasSurface)
+        {
+            normalAxis = ms.SurfaceNormal.UnitizeOrDefault(Vec3.ZAxis);
+            edgeAxis = ms.EdgeTangent.ProjectOntoPlane(normalAxis)
+                .UnitizeOrDefault(ms.EdgeTangent.UnitizeOrDefault(Vec3.XAxis));
+            Vec3 rawCross = ms.CrossTangent.ProjectOntoPlane(normalAxis);
+            rawCross -= edgeAxis * Vec3.Dot(rawCross, edgeAxis);
+            crossAxis = rawCross.UnitizeOrDefault(Vec3.Cross(normalAxis, edgeAxis).UnitizeOrDefault(Vec3.YAxis));
+            if (Vec3.Dot(crossAxis, ms.CrossTangent) < 0.0)
+                crossAxis = -crossAxis;
+        }
+        else
+        {
+            edgeAxis = ms.EdgeTangent.UnitizeOrDefault(Vec3.XAxis);
+            Vec3 fallbackPerp = System.Math.Abs(Vec3.Dot(edgeAxis, Vec3.ZAxis)) < 0.9
+                ? Vec3.Cross(edgeAxis, Vec3.ZAxis).UnitizeOrDefault(Vec3.YAxis)
+                : Vec3.Cross(edgeAxis, Vec3.YAxis).UnitizeOrDefault(Vec3.ZAxis);
+
+            normalAxis = ms.SurfaceNormal.ProjectOntoPlane(edgeAxis).UnitizeOrDefault(fallbackPerp);
+            Vec3 rawCross = ms.CrossTangent.ProjectOntoPlane(edgeAxis);
+            rawCross -= normalAxis * Vec3.Dot(rawCross, normalAxis);
+            crossAxis = rawCross.UnitizeOrDefault(Vec3.Cross(normalAxis, edgeAxis).UnitizeOrDefault(Vec3.YAxis));
+            if (ms.CrossTangent.LengthSquared > 1e-12 && Vec3.Dot(crossAxis, ms.CrossTangent) < 0.0)
+                crossAxis = -crossAxis;
+
+            normalAxis = Vec3.Cross(crossAxis, edgeAxis).UnitizeOrDefault(normalAxis);
+            if (ms.SurfaceNormal.LengthSquared > 1e-12 && Vec3.Dot(normalAxis, ms.SurfaceNormal) < 0.0)
+                normalAxis = -normalAxis;
+        }
+    }
+
+    /// <summary>
+    /// Computes VSR / ICEM Surf style 1D CV gizmo axes along the canonical control polygon for [uIdx, vIdx]:
+    /// - vHullAxis (Red): along the V-direction control polygon leg
+    /// - uHullAxis (Green): along the U-direction control polygon leg
+    /// - normalAxis (Blue): local hull normal oriented consistently with <paramref name="localNormal"/>.
+    /// </summary>
+    public static void GetCvHullAxes(
+        Vec3[,] canonicalCps,
+        int uIdx,
+        int vIdx,
+        Vec3 localCross,
+        Vec3 localEdge,
+        Vec3 localNormal,
+        out Vec3 vHullAxis,
+        out Vec3 uHullAxis,
+        out Vec3 normalAxis)
+    {
+        int nU = canonicalCps.GetLength(0);
+        int nV = canonicalCps.GetLength(1);
+        int lastU = nU - 1;
+        int lastV = nV - 1;
+        int i = System.Math.Clamp(uIdx, 0, lastU);
+        int j = System.Math.Clamp(vIdx, 0, lastV);
+
+        Vec3 rawV;
+        if (nV <= 1)
+            rawV = localCross;
+        else if (j <= 1)
+            rawV = canonicalCps[i, 1] - canonicalCps[i, 0];
+        else if (j == lastV)
+            rawV = canonicalCps[i, lastV] - canonicalCps[i, lastV - 1];
+        else
+            rawV = canonicalCps[i, j + 1] - canonicalCps[i, j - 1];
+
+        Vec3 rawU;
+        if (nU <= 1)
+            rawU = localEdge;
+        else if (i == 0)
+            rawU = canonicalCps[1, j] - canonicalCps[0, j];
+        else if (i == lastU)
+            rawU = canonicalCps[lastU, j] - canonicalCps[lastU - 1, j];
+        else
+            rawU = canonicalCps[i + 1, j] - canonicalCps[i - 1, j];
+
+        vHullAxis = rawV.UnitizeOrDefault(localCross.UnitizeOrDefault(Vec3.YAxis));
+        uHullAxis = rawU.UnitizeOrDefault(localEdge.UnitizeOrDefault(Vec3.XAxis));
+
+        Vec3 baseN = localNormal.UnitizeOrDefault(Vec3.ZAxis);
+        Vec3 localN = Vec3.Cross(uHullAxis, vHullAxis);
+        if (localN.TryUnitize(out var uLocalN))
+        {
+            if (Vec3.Dot(uLocalN, baseN) < 0.0)
+                uLocalN = -uLocalN;
+            normalAxis = uLocalN;
+        }
+        else
+        {
+            normalAxis = baseN;
+        }
+    }
+
+    /// <summary>
+    /// Smoothly remaps manual Custom CV offsets from an old canonical (oldUCount x oldVCount) grid
+    /// to a new (newUCount x newVCount) grid when degree or span structure changes.
+    /// Row 0 is always pinned to zero; opposite-edge rows are pinned only when <paramref name="oppositeEdgeLock"/> &gt;= 0.
+    /// </summary>
+    public static IReadOnlyList<CvOffsetEntry>? RemapCustomCvOffsets(
+        IReadOnlyList<CvOffsetEntry>? oldOffsets,
+        int oldUCount,
+        int oldVCount,
+        int newUCount,
+        int newVCount,
+        int newAlongDeg,
+        int newAlongSpans,
+        int newCrossDeg,
+        int newCrossSpans,
+        int oppositeEdgeLock)
+    {
+        if (oldOffsets == null)
+            return null;
+        if (oldOffsets.Count == 0)
+            return Array.Empty<CvOffsetEntry>();
+
+        int lockedEndRows = oppositeEdgeLock >= 0 ? oppositeEdgeLock + 1 : 0;
+        return CvOffsetRemapper.Remap(
+            oldOffsets,
+            oldUCount,
+            oldVCount,
+            newUCount,
+            newVCount,
+            newAlongDeg,
+            newAlongSpans,
+            newCrossDeg,
+            newCrossSpans,
+            lockedEndRows);
+    }
+
+    /// <summary>
+    /// Performs one Class-A-safe Laplacian relaxation pass over the manual CV displacement field
+    /// (canonicalCurrentCps - canonicalBaseCps) so underlying master curvature, scale, skew, and blending
+    /// remain completely intact. Re-projects relaxed displacements into each CV's local frame so the next
+    /// <see cref="Solve"/> call automatically runs cascading Live Global Boundary Re-Match.
+    /// </summary>
+    public static IReadOnlyList<CvOffsetEntry> SmoothCustomCvNet(
+        Vec3[,] canonicalBaseCps,
+        Vec3[,] canonicalCurrentCps,
+        AlignMasterBoundary master,
+        AlignParameters parameters,
+        double[]? canonicalColumnMasterT,
+        double relaxFactor = 0.45)
+    {
+        if (canonicalBaseCps == null || canonicalCurrentCps == null)
+            return Array.Empty<CvOffsetEntry>();
+
+        int nU = canonicalBaseCps.GetLength(0);
+        int nV = canonicalBaseCps.GetLength(1);
+        if (nU < 2 || nV < 2 ||
+            canonicalCurrentCps.GetLength(0) != nU ||
+            canonicalCurrentCps.GetLength(1) != nV)
+        {
+            return Array.Empty<CvOffsetEntry>();
+        }
+
+        int lastU = nU - 1;
+        int lastV = nV - 1;
+        bool hasSurface = master.HasSurface;
+
+        var deltaField = new Vec3[nU, nV];
+        for (int i = 0; i < nU; i++)
+        {
+            for (int j = 0; j < nV; j++)
+            {
+                if (GetCvEditability(i, j, nU, nV, parameters, hasSurface, out _))
+                    deltaField[i, j] = canonicalCurrentCps[i, j] - canonicalBaseCps[i, j];
+                else
+                    deltaField[i, j] = Vec3.Zero;
+            }
+        }
+
+        double alpha = System.Math.Clamp(relaxFactor, 0.05, 0.90);
+        var smoothedField = new Vec3[nU, nV];
+
+        for (int i = 0; i < nU; i++)
+        {
+            for (int j = 1; j < nV; j++)
+            {
+                if (!GetCvEditability(i, j, nU, nV, parameters, hasSurface, out _))
+                    continue;
+
+                Vec3 targetDelta;
+                if (j < lastV)
+                {
+                    Vec3 vAvg = (deltaField[i, j - 1] + deltaField[i, j + 1]) * 0.5;
+                    if (i > 0 && i < lastU)
+                    {
+                        Vec3 uAvg = (deltaField[i - 1, j] + deltaField[i + 1, j]) * 0.5;
+                        targetDelta = (uAvg + vAvg) * 0.5;
+                    }
+                    else
+                    {
+                        // Outer side edges relax strictly along their V-hull chain.
+                        targetDelta = vAvg;
+                    }
+                }
+                else
+                {
+                    // Free opposite edge (j == lastV when OppositeEdgeLock < 0): relax along U, pin opposite corners.
+                    if (i > 0 && i < lastU)
+                        targetDelta = (deltaField[i - 1, j] + deltaField[i + 1, j]) * 0.5;
+                    else
+                        targetDelta = deltaField[i, j];
+                }
+
+                smoothedField[i, j] = deltaField[i, j] + (targetDelta - deltaField[i, j]) * alpha;
+            }
+        }
+
+        var offsets = new List<CvOffsetEntry>();
+        for (int i = 0; i < nU; i++)
+        {
+            GetCvLocalFrame(i, 1, nU, nV, master, parameters, canonicalColumnMasterT,
+                out Vec3 crossDir, out Vec3 edgeDir, out Vec3 normalDir);
+
+            for (int j = 1; j < nV; j++)
+            {
+                if (!GetCvEditability(i, j, nU, nV, parameters, hasSurface, out bool isNormalLocked))
+                    continue;
+
+                Vec3 delta = smoothedField[i, j];
+                double dCross = Vec3.Dot(delta, crossDir);
+                double dEdge = Vec3.Dot(delta, edgeDir);
+                double dNorm = isNormalLocked ? 0.0 : Vec3.Dot(delta, normalDir);
+
+                if (dCross * dCross + dEdge * dEdge + dNorm * dNorm > 1e-12)
+                    offsets.Add(new CvOffsetEntry(i, j, dCross, dEdge, dNorm));
+            }
+        }
+
+        return offsets;
+    }
+
+    private static void ApplyCustomCvOffsets(
+        BSplineSurfaceData canonical,
+        AlignMasterBoundary master,
+        AlignParameters parameters,
+        IReadOnlyList<CvOffsetEntry> offsets,
+        double[] stationsU,
+        double[] stationMasterT,
+        double[] canonicalColumnMasterT,
+        int requestedK)
+    {
+        var cps = canonical.ControlPoints;
+        int nU = canonical.UCount;
+        int nV = canonical.VCount;
+        int uDeg = canonical.UDegree;
+        int vDeg = canonical.VDegree;
+        bool isRational = canonical.IsRational;
+        var weights = canonical.Weights;
+        bool hasSurface = master.HasSurface;
+        bool free3D = parameters.CustomFree3DCvDrag;
+        int effectiveK = hasSurface ? System.Math.Min(requestedK, System.Math.Max(0, nV - 1)) : 0;
+
+        BSplineBasis.EvaluateStartDerivativeCoefficients(
+            nV, vDeg, canonical.VKnots,
+            out double c11, out double c21, out double c22,
+            out double c31, out double c32, out double c33);
+
+        // Precompute orthonormal column frames and master samples at Greville columns.
+        var colCross = new Vec3[nU];
+        var colEdge = new Vec3[nU];
+        var colNorm = new Vec3[nU];
+        var colSamples = new EdgeSample[nU];
+        for (int i = 0; i < nU; i++)
+        {
+            GetCvLocalFrame(i, 1, nU, nV, master, parameters, canonicalColumnMasterT,
+                out colCross[i], out colEdge[i], out colNorm[i]);
+            colSamples[i] = master.EvaluateAt(
+                canonicalColumnMasterT[i], parameters.FlipMasterDirection, parameters.FlipMasterNormal);
+        }
+
+        bool touchedRow1 = false;
+        bool touchedRow2 = false;
+        bool touchedRow3 = false;
+
+        // Pass 1: Apply Row 1 offsets first and warm-start downstream Row 2/3 normal heights when constrained.
+        foreach (var entry in offsets)
+        {
+            if (entry.VIndex != 1)
+                continue;
+
+            int i = entry.UIndex;
+            if (!GetCvEditability(i, 1, nU, nV, parameters, hasSurface, out bool isNormalLocked))
+                continue;
+
+            Vec3 oldLeg1 = cps[i, 1] - cps[i, 0];
+            double dNorm = isNormalLocked ? 0.0 : entry.DeltaNormal;
+            cps[i, 1] += colCross[i] * entry.DeltaCross + colEdge[i] * entry.DeltaEdge + colNorm[i] * dNorm;
+
+            if (isNormalLocked && effectiveK >= 1)
+            {
+                touchedRow1 = true;
+
+                // Warm-start Row 2/3 normal heights locally on non-rational surfaces so high-degree D2(lambda)
+                // fairing in Pass 3 operates strictly on small residual corrections rather than full curvature heights.
+                if (!isRational && effectiveK >= 2 && c22 > 1e-12 &&
+                    GetCvEditability(i, 2, nU, nV, parameters, hasSurface, out _))
+                {
+                    EdgeSample ms = colSamples[i];
+                    Vec3 newLeg1 = cps[i, 1] - cps[i, 0];
+                    double oldLen1 = oldLeg1.Length;
+                    double newLen1 = newLeg1.Length;
+                    if (oldLen1 > 1e-9 && newLen1 > 1e-9)
+                    {
+                        Vec3 oldDir1 = oldLeg1.ProjectOntoPlane(ms.SurfaceNormal).UnitizeOrDefault(ms.CrossTangent);
+                        Vec3 newDir1 = newLeg1.ProjectOntoPlane(ms.SurfaceNormal).UnitizeOrDefault(ms.CrossTangent);
+                        double oldKappa = ms.NormalCurvatureAlong(oldDir1);
+                        double newKappa = ms.NormalCurvatureAlong(newDir1);
+                        double oldSv = c11 * oldLen1;
+                        double newSv = c11 * newLen1;
+
+                        double oldHn2 = (oldKappa * oldSv * oldSv) / c22;
+                        double newHn2 = (newKappa * newSv * newSv) / c22;
+                        cps[i, 2] += ms.SurfaceNormal * (newHn2 - oldHn2);
+
+                        if (effectiveK >= 3 && c33 > 1e-12 &&
+                            GetCvEditability(i, 3, nU, nV, parameters, hasSurface, out _))
+                        {
+                            double oldDirSign = Vec3.Dot(oldLeg1, ms.CrossTangent) >= 0.0 ? 1.0 : -1.0;
+                            double newDirSign = Vec3.Dot(newLeg1, ms.CrossTangent) >= 0.0 ? 1.0 : -1.0;
+                            double oldTan2 = Vec3.Dot(cps[i, 2] - cps[i, 0], oldDir1);
+                            double newTan2 = Vec3.Dot(cps[i, 2] - cps[i, 0], newDir1);
+                            double oldHn3 = ((ms.CrossCurvatureRate * oldDirSign * oldSv * oldSv * oldSv
+                                + 3.0 * oldKappa * oldSv * (c21 * oldLen1 + c22 * oldTan2)) - c32 * oldHn2) / c33;
+                            double newHn3 = ((ms.CrossCurvatureRate * newDirSign * newSv * newSv * newSv
+                                + 3.0 * newKappa * newSv * (c21 * newLen1 + c22 * newTan2)) - c32 * newHn2) / c33;
+                            cps[i, 3] += ms.SurfaceNormal * (newHn3 - oldHn3);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Apply remaining editable row offsets (Rows 2, 3, free interior rows, and free opposite edge).
+        foreach (var entry in offsets)
+        {
+            if (entry.VIndex == 1)
+                continue;
+
+            int i = entry.UIndex;
+            int j = entry.VIndex;
+            if (!GetCvEditability(i, j, nU, nV, parameters, hasSurface, out bool isNormalLocked))
+                continue;
+
+            double dNorm = isNormalLocked ? 0.0 : entry.DeltaNormal;
+            cps[i, j] += colCross[i] * entry.DeltaCross + colEdge[i] * entry.DeltaEdge + colNorm[i] * dNorm;
+
+            if (isNormalLocked)
+            {
+                if (j == 2) touchedRow2 = true;
+                else if (j == 3) touchedRow3 = true;
+            }
+        }
+
+        // Pass 3: Cascading Live Global Boundary Re-Match (Row 1 -> Row 2 -> Row 3) when constrained.
+        if (free3D || !hasSurface || effectiveK < 1 || (!touchedRow1 && !touchedRow2 && !touchedRow3))
+            return;
+
+        int kCount = stationsU.Length;
+        var basisU = EvaluateBasisTable(stationsU, nU, uDeg, canonical.UKnots);
+        var masterSamples = new EdgeSample[kCount];
+        for (int s = 0; s < kCount; s++)
+            masterSamples[s] = master.EvaluateAt(stationMasterT[s], parameters.FlipMasterDirection, parameters.FlipMasterNormal);
+
+        int maxRow = System.Math.Min(3, nV - 1);
+        var wRow = new double[maxRow + 1, kCount];
+        for (int s = 0; s < kCount; s++)
+        {
+            for (int r = 0; r <= maxRow; r++)
+            {
+                if (!isRational || weights == null)
+                {
+                    wRow[r, s] = 1.0;
+                }
+                else
+                {
+                    double sum = 0.0;
+                    for (int i = 0; i < nU; i++)
+                        sum += basisU[s, i] * weights[i, r];
+                    wRow[r, s] = System.Math.Abs(sum) > 1e-14 ? sum : 1.0;
+                }
+            }
+        }
+
+        double[,] GetRowBasis(int row)
+        {
+            if (!isRational || weights == null)
+                return basisU;
+            var rb = new double[kCount, nU];
+            for (int s = 0; s < kCount; s++)
+            {
+                double invW0 = 1.0 / wRow[0, s];
+                for (int i = 0; i < nU; i++)
+                    rb[s, i] = basisU[s, i] * (weights[i, row] * invW0);
+            }
+            return rb;
+        }
+
+        var w1v = new double[kCount];
+        var w2vv = new double[kCount];
+        var w3vvv = new double[kCount];
+        if (isRational)
+        {
+            for (int s = 0; s < kCount; s++)
+            {
+                double dw1 = maxRow >= 1 ? wRow[1, s] - wRow[0, s] : 0.0;
+                double dw2 = maxRow >= 2 ? wRow[2, s] - wRow[0, s] : 0.0;
+                double dw3 = maxRow >= 3 ? wRow[3, s] - wRow[0, s] : 0.0;
+                w1v[s] = c11 * dw1;
+                w2vv[s] = c21 * dw1 + c22 * dw2;
+                w3vvv[s] = c31 * dw1 + c32 * dw2 + c33 * dw3;
+            }
+        }
+
+        // Only use the degree-adaptive anti-Runge floor in Re-Match (never user FairingWeight).
+        double normalFairing = ComputeAutoFairing(uDeg, nU, 0.0);
+
+        var rb0 = GetRowBasis(0);
+        var evalS0 = EvaluateRowCurve(rb0, cps, 0, kCount, nU);
+
+        // 1. Re-Match Row 1 (G1 tangent plane)
+        var rb1 = GetRowBasis(1);
+        if (touchedRow1 && effectiveK >= 1 && c11 > 1e-12 &&
+            GetCvEditability(0, 1, nU, nV, parameters, hasSurface, out _))
+        {
+            var g1Normal = new double[kCount];
+            for (int s = 0; s < kCount; s++)
+            {
+                Vec3 b1 = evalS0[s] * (-(c11 + w1v[s] / wRow[0, s]));
+                g1Normal[s] = -Vec3.Dot(b1, masterSamples[s].SurfaceNormal) / c11;
+            }
+
+            var currentRow1 = ExtractRow(cps, 1, nU);
+            var solvedRow1 = SolveConstrainedDirectionRow(
+                rb1, masterSamples, colNorm, currentRow1, g1Normal, nU,
+                fairingWeight: normalFairing,
+                extraDamping: 0.0,
+                endpointWeight: Row12EndpointWeight,
+                cachedFactor: null,
+                factorOut: out _);
+
+            if (uDeg <= 5 && nU >= 3 && ExceedsG1ReMatchTolerance(rb1, solvedRow1, evalS0, wRow, w1v, c11, masterSamples))
+            {
+                solvedRow1 = SolveConstrainedRow3DFallback(rb1, masterSamples, currentRow1, g1Normal, nU);
+            }
+
+            for (int i = 0; i < nU; i++)
+                cps[i, 1] = solvedRow1[i];
+        }
+
+        bool needRow2 = (touchedRow1 || touchedRow2) && effectiveK >= 2 && c22 > 1e-12 &&
+            GetCvEditability(0, 2, nU, nV, parameters, hasSurface, out _);
+        bool needRow3 = (touchedRow1 || touchedRow2 || touchedRow3) && effectiveK >= 3 && c33 > 1e-12 &&
+            GetCvEditability(0, 3, nU, nV, parameters, hasSurface, out _);
+
+        if (!needRow2 && !needRow3)
+            return;
+
+        // Evaluate actual S_v(u_s, 0) from solved Row 1.
+        var evalP1 = EvaluateRowCurve(rb1, cps, 1, kCount, nU);
+        var evalSv = new Vec3[kCount];
+        for (int s = 0; s < kCount; s++)
+        {
+            Vec3 b1 = evalS0[s] * (-(c11 + w1v[s] / wRow[0, s]));
+            evalSv[s] = evalP1[s] * c11 + b1;
+        }
+
+        // 2. Re-Match Row 2 (G2 normal curvature)
+        var rb2 = GetRowBasis(2);
+        if (needRow2)
+        {
+            var g2Normal = new double[kCount];
+            for (int s = 0; s < kCount; s++)
+            {
+                EdgeSample ms = masterSamples[s];
+                Vec3 n = ms.SurfaceNormal;
+                Vec3 sv = evalSv[s];
+                double svLenSq = sv.LengthSquared;
+                Vec3 curvDir = svLenSq > 1e-10
+                    ? sv.ProjectOntoPlane(n).UnitizeOrDefault(ms.CrossTangent)
+                    : ms.CrossTangent;
+                double kappaN = ms.NormalCurvatureAlong(curvDir);
+                double h2 = kappaN * svLenSq;
+
+                Vec3 b2 = evalP1[s] * c21
+                    - evalS0[s] * (c21 + c22 + w2vv[s] / wRow[0, s])
+                    - sv * (2.0 * w1v[s] / wRow[0, s]);
+                g2Normal[s] = (h2 - Vec3.Dot(b2, n)) / c22;
+            }
+
+            var currentRow2 = ExtractRow(cps, 2, nU);
+            var solvedRow2 = SolveConstrainedDirectionRow(
+                rb2, masterSamples, colNorm, currentRow2, g2Normal, nU,
+                fairingWeight: normalFairing,
+                extraDamping: 0.0,
+                endpointWeight: Row12EndpointWeight,
+                cachedFactor: null,
+                factorOut: out _);
+
+            if (uDeg <= 5 && nU >= 3 && ExceedsScalarResidualTolerance(rb2, solvedRow2, masterSamples, g2Normal, c22, evalSv, power: 2))
+            {
+                solvedRow2 = SolveConstrainedRow3DFallback(rb2, masterSamples, currentRow2, g2Normal, nU);
+            }
+
+            for (int i = 0; i < nU; i++)
+                cps[i, 2] = solvedRow2[i];
+        }
+
+        if (!needRow3)
+            return;
+
+        // Evaluate actual S_vv(u_s, 0) from solved Row 2.
+        var evalP2 = EvaluateRowCurve(rb2, cps, 2, kCount, nU);
+        var evalSvv = new Vec3[kCount];
+        for (int s = 0; s < kCount; s++)
+        {
+            Vec3 b2 = evalP1[s] * c21
+                - evalS0[s] * (c21 + c22 + w2vv[s] / wRow[0, s])
+                - evalSv[s] * (2.0 * w1v[s] / wRow[0, s]);
+            evalSvv[s] = evalP2[s] * c22 + b2;
+        }
+
+        // 3. Re-Match Row 3 (G3 curvature rate with geodesic torsion & rational weights)
+        var rb3 = GetRowBasis(3);
+        var g3Normal = new double[kCount];
+        for (int s = 0; s < kCount; s++)
+        {
+            EdgeSample ms = masterSamples[s];
+            Vec3 n = ms.SurfaceNormal;
+            Vec3 sv = evalSv[s];
+            Vec3 svv = evalSvv[s];
+            double svLenSq = sv.LengthSquared;
+            double svLen = System.Math.Sqrt(svLenSq);
+            double svLenCube = svLenSq * svLen;
+
+            Vec3 curvDir = svLenSq > 1e-10
+                ? sv.ProjectOntoPlane(n).UnitizeOrDefault(ms.CrossTangent)
+                : ms.CrossTangent;
+            double kappaN = ms.NormalCurvatureAlong(curvDir);
+            double tauG = AlignMasterBoundary.EvaluateGeodesicTorsion(ms, curvDir);
+            double dirSign = Vec3.Dot(sv, ms.CrossTangent) >= 0.0 ? 1.0 : -1.0;
+
+            double geodesicTorsionTerm = 3.0 * tauG * Vec3.Dot(svv, Vec3.Cross(n, sv));
+            double h3 = (ms.CrossCurvatureRate * dirSign) * svLenCube
+                + 3.0 * kappaN * Vec3.Dot(sv, svv)
+                + geodesicTorsionTerm;
+
+            Vec3 b3 = evalP2[s] * c32
+                + evalP1[s] * c31
+                - evalS0[s] * (c31 + c32 + c33 + w3vvv[s] / wRow[0, s])
+                - sv * (3.0 * w2vv[s] / wRow[0, s])
+                - svv * (3.0 * w1v[s] / wRow[0, s]);
+            g3Normal[s] = (h3 - Vec3.Dot(b3, n)) / c33;
+        }
+
+        var currentRow3 = ExtractRow(cps, 3, nU);
+        double row3Fairing = uDeg >= 6 && nU >= 3 ? System.Math.Max(normalFairing, 1e-4) : normalFairing;
+        var solvedRow3 = SolveConstrainedDirectionRow(
+            rb3, masterSamples, colNorm, currentRow3, g3Normal, nU,
+            fairingWeight: row3Fairing,
+            extraDamping: 0.0,
+            endpointWeight: Row3EndpointWeight,
+            cachedFactor: null,
+            factorOut: out _);
+
+        if (uDeg <= 5 && nU >= 3 && ExceedsScalarResidualTolerance(rb3, solvedRow3, masterSamples, g3Normal, c33, evalSv, power: 3))
+        {
+            solvedRow3 = SolveConstrainedRow3DFallback(rb3, masterSamples, currentRow3, g3Normal, nU);
+        }
+
+        for (int i = 0; i < nU; i++)
+            cps[i, 3] = solvedRow3[i];
+    }
+
+    private static bool ExceedsG1ReMatchTolerance(
+        double[,] rb1,
+        Vec3[] row1,
+        Vec3[] evalS0,
+        double[,] wRow,
+        double[] w1v,
+        double c11,
+        EdgeSample[] masterSamples)
+    {
+        const double maxSinTol = 0.00035; // ~0.02 deg
+        int kCount = masterSamples.Length;
+        int nU = row1.Length;
+        for (int s = 0; s < kCount; s++)
+        {
+            Vec3 p1 = Vec3.Zero;
+            for (int i = 0; i < nU; i++)
+            {
+                double b = rb1[s, i];
+                if (b != 0.0) p1 += row1[i] * b;
+            }
+            Vec3 sv = p1 * c11 + evalS0[s] * (-(c11 + w1v[s] / wRow[0, s]));
+            double len = sv.Length;
+            if (len < 1e-9) continue;
+            double sinErr = System.Math.Abs(Vec3.Dot(sv, masterSamples[s].SurfaceNormal)) / len;
+            if (sinErr > maxSinTol)
+                return true;
+        }
+        return false;
+    }
+
+    private static bool ExceedsScalarResidualTolerance(
+        double[,] rb,
+        Vec3[] row,
+        EdgeSample[] masterSamples,
+        double[] targetNormalScalar,
+        double derivCoeff,
+        Vec3[] evalSv,
+        int power)
+    {
+        int kCount = masterSamples.Length;
+        int nU = row.Length;
+        for (int s = 0; s < kCount; s++)
+        {
+            Vec3 p = Vec3.Zero;
+            for (int i = 0; i < nU; i++)
+            {
+                double b = rb[s, i];
+                if (b != 0.0) p += row[i] * b;
+            }
+            double res = System.Math.Abs(Vec3.Dot(p, masterSamples[s].SurfaceNormal) - targetNormalScalar[s]);
+            double svLen = evalSv[s].Length;
+            double denom = power == 2 ? System.Math.Max(svLen * svLen, 1e-6) : System.Math.Max(svLen * svLen * svLen, 1e-6);
+            if (res * derivCoeff / denom > 1e-4)
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Low-degree (uDeg &lt;= 5) minimum-displacement 3D normal-constraint fallback used exclusively when
+    /// pure 1D Greville-normal projection cannot satisfy tight G1/G2/G3 on strongly arched parents after
+    /// asymmetric single-CV drags. Pins endpoints strictly and works seamlessly with rational basis weights.
+    /// </summary>
+    private static Vec3[] SolveConstrainedRow3DFallback(
+        double[,] basis,
+        EdgeSample[] masterSamples,
+        Vec3[] baseCtrl,
+        double[] targetNormalScalar,
+        int nU)
+    {
+        var res = (Vec3[])baseCtrl.Clone();
+        int kCount = masterSamples.Length;
+        if (nU < 2 || kCount < 2)
+            return res;
+
+        // Pin Start (i = 0) and End (i = nU - 1) strictly to their exact normal height.
+        double bStart = basis[0, 0];
+        if (System.Math.Abs(bStart) > 1e-12)
+        {
+            Vec3 n0 = masterSamples[0].SurfaceNormal;
+            double d0 = (targetNormalScalar[0] - bStart * Vec3.Dot(baseCtrl[0], n0)) / bStart;
+            res[0] = baseCtrl[0] + n0 * d0;
+        }
+
+        double bEnd = basis[kCount - 1, nU - 1];
+        if (System.Math.Abs(bEnd) > 1e-12)
+        {
+            Vec3 n1 = masterSamples[kCount - 1].SurfaceNormal;
+            double d1 = (targetNormalScalar[kCount - 1] - bEnd * Vec3.Dot(baseCtrl[nU - 1], n1)) / bEnd;
+            res[nU - 1] = baseCtrl[nU - 1] + n1 * d1;
+        }
+
+        int m = nU - 2;
+        if (m <= 0)
+            return res;
+
+        int dim = 3 * m;
+        var aMat = new double[dim, dim];
+        var bVec = new double[dim];
+
+        for (int k = 0; k < m; k++)
+        {
+            Vec3 p0 = baseCtrl[k + 1];
+            int idx = 3 * k;
+            aMat[idx + 0, idx + 0] = 1.0;
+            aMat[idx + 1, idx + 1] = 1.0;
+            aMat[idx + 2, idx + 2] = 1.0;
+            bVec[idx + 0] = p0.X;
+            bVec[idx + 1] = p0.Y;
+            bVec[idx + 2] = p0.Z;
+        }
+
+        const double normalWeight = 1e6;
+        double sampleScale = normalWeight / System.Math.Max(kCount, 1);
+        var rowCoeffs = new double[dim];
+
+        for (int s = 0; s < kCount; s++)
+        {
+            Vec3 norm = masterSamples[s].SurfaceNormal;
+            Array.Clear(rowCoeffs, 0, dim);
+
+            double fixedContrib =
+                basis[s, 0] * Vec3.Dot(res[0], norm) +
+                basis[s, nU - 1] * Vec3.Dot(res[nU - 1], norm);
+
+            for (int k = 0; k < m; k++)
+            {
+                double bVal = basis[s, k + 1];
+                if (bVal == 0.0) continue;
+                int idx = 3 * k;
+                rowCoeffs[idx + 0] = bVal * norm.X;
+                rowCoeffs[idx + 1] = bVal * norm.Y;
+                rowCoeffs[idx + 2] = bVal * norm.Z;
+            }
+
+            double rhs = targetNormalScalar[s] - fixedContrib;
+            for (int p = 0; p < dim; p++)
+            {
+                double cp = rowCoeffs[p];
+                if (cp == 0.0) continue;
+                double wcp = sampleScale * cp;
+                bVec[p] += wcp * rhs;
+                for (int q = p; q < dim; q++)
+                {
+                    double cq = rowCoeffs[q];
+                    if (cq != 0.0)
+                        aMat[p, q] += wcp * cq;
+                }
+            }
+        }
+
+        for (int r = 0; r < dim; r++)
+            for (int c = r + 1; c < dim; c++)
+                aMat[c, r] = aMat[r, c];
+
+        double[] sol = DenseLinearSolver.TryFactorizeCholesky(aMat, out var lower)
+            ? DenseLinearSolver.SolveCholesky(lower, bVec)
+            : DenseLinearSolver.Solve(aMat, bVec);
+
+        for (int k = 0; k < m; k++)
+        {
+            int idx = 3 * k;
+            res[k + 1] = new Vec3(sol[idx], sol[idx + 1], sol[idx + 2]);
+        }
+
+        return res;
     }
 
     private static AlignSolveResult Fail(string message) => new()

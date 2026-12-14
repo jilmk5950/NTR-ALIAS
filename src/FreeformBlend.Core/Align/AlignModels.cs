@@ -147,6 +147,13 @@ public sealed record AlignParameters
     public AlignContinuityCheckType ContinuityCheck { get; init; } = AlignContinuityCheckType.ToolDefined;
     public double FairingWeight { get; init; } = 0.0;
 
+    // Custom (VSR-style) manual CV editing offsets stored in canonical (alongIdx, crossIdx) grid space
+    public bool CustomCvEnabled { get; init; } = false;
+    public bool CustomFree3DCvDrag { get; init; } = false;
+    public int CustomCvGridUCount { get; init; } = 0;
+    public int CustomCvGridVCount { get; init; } = 0;
+    public IReadOnlyList<CvOffsetEntry>? CustomCvOffsets { get; init; } = null;
+
     public AlignOuterEdgeMode EffectiveEndOuterEdge => AlignStartEndTogether ? StartOuterEdge : EndOuterEdge;
     public double EffectiveEndSkewAngleDeg => AlignStartEndTogether ? StartSkewAngleDeg : EndSkewAngleDeg;
     public double EffectiveEndTangentScale => (AlignStartEndTogether || TangentBalance) ? StartTangentScale : EndTangentScale;
@@ -155,6 +162,35 @@ public sealed record AlignParameters
 
     public bool EffectiveAutoScaleG3 => AutoScaleG3;
     public bool EffectiveAutoScaleG2 => AutoScaleG2 && !AutoScaleG3;
+
+    /// <summary>
+    /// Compares two <see cref="AlignParameters"/> instances by value across all scalar fields
+    /// and element-by-element across <see cref="CustomCvOffsets"/> (treating null and empty as equal).
+    /// </summary>
+    public static bool AreEqualByValue(AlignParameters? a, AlignParameters? b)
+    {
+        if (ReferenceEquals(a, b))
+            return true;
+        if (a is null || b is null)
+            return false;
+
+        if ((a with { CustomCvOffsets = null }) != (b with { CustomCvOffsets = null }))
+            return false;
+
+        var listA = a.CustomCvOffsets;
+        var listB = b.CustomCvOffsets;
+        int countA = listA?.Count ?? 0;
+        int countB = listB?.Count ?? 0;
+        if (countA != countB)
+            return false;
+
+        for (int i = 0; i < countA; i++)
+        {
+            if (listA![i] != listB![i])
+                return false;
+        }
+        return true;
+    }
 }
 
 /// <summary>
@@ -460,4 +496,13 @@ public sealed class AlignSolveResult
     public int EffectiveCrossDegree { get; init; }
     public int EffectiveCrossSpans { get; init; }
     public IReadOnlyList<string> Warnings { get; init; } = Array.Empty<string>();
+
+    /// <summary>Canonical control net (nAlong x nCross) after base alignment and blending, before applying CustomCvOffsets.</summary>
+    public Vec3[,]? CanonicalBaseControlPoints { get; init; }
+
+    /// <summary>Canonical control net (nAlong x nCross) after applying CustomCvOffsets and continuity Re-Match.</summary>
+    public Vec3[,]? CanonicalSolvedControlPoints { get; init; }
+
+    /// <summary>Master boundary parameter tG_i in [0, 1] sampled at each canonical column's Greville abscissa.</summary>
+    public double[]? CanonicalColumnMasterT { get; init; }
 }
