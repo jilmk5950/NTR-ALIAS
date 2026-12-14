@@ -28,6 +28,35 @@ public sealed class CurveAlignHistoryHandler : IFeatureHistoryHandler
     public bool UsesNativeHistory(RhinoObject obj) =>
         CurveAlignDefinition.TryReadFromObject(obj, out var def) && def is { UsesNativeHistory: true };
 
+    public bool HasBrokenNonNativeHistory(RhinoObject obj)
+    {
+        if (!CurveAlignDefinition.TryReadFromObject(obj, out var def) || def is null || !def.CreateHistory || def.UsesNativeHistory)
+            return false;
+
+        if (def.OwnerObjectId != Guid.Empty && obj.Id != def.OwnerObjectId)
+            return false;
+
+        return HasDirectGeometryEdit(obj, def);
+    }
+
+    /// <summary>
+    /// Returns true if <paramref name="obj"/> still has intact Curve Align construction history
+    /// eligible for <c>FreeformAlignEdit</c> (neither broken by external edits nor purged).
+    /// </summary>
+    public static bool CanEdit(RhinoObject obj, CurveAlignDefinition def)
+    {
+        if (obj is null || def is null)
+            return false;
+
+        if (def.OwnerObjectId != Guid.Empty && obj.Id != def.OwnerObjectId)
+            return false;
+
+        if (def.UsesNativeHistory)
+            return obj.HasHistoryRecord();
+
+        return !HasDirectGeometryEdit(obj, def);
+    }
+
     public bool IsAutoUpdateEnabled(RhinoObject obj)
     {
         if (!CurveAlignDefinition.TryReadFromObject(obj, out var def) || def is null || !def.CreateHistory)
@@ -60,11 +89,7 @@ public sealed class CurveAlignHistoryHandler : IFeatureHistoryHandler
             return false;
 
         if (HasDirectGeometryEdit(childObj, def))
-        {
-            PurgeMetadata(doc, childObj);
-            RhinoApp.WriteLine("FreeformAlign: Direct edit detected on aligned curve; Align history cleared.");
             return false;
-        }
 
         if (!TrySolveForHistory(doc, def, childObj, out NurbsCurve? updatedCurve, out long newHash) || updatedCurve is null)
             return false;
@@ -77,20 +102,20 @@ public sealed class CurveAlignHistoryHandler : IFeatureHistoryHandler
             def.LastCommittedGeometryHash = newHash;
             def.WriteToAttributes(attrs);
 
+            bool preparedCopy = BlendHistoryManager.PrepareObjectForManagedReplace(childObj, keepNativeHistory: def.UsesNativeHistory);
             using var objRef = new ObjRef(doc, childId);
             if (!doc.Objects.Replace(objRef, updatedCurve))
+            {
+                BlendHistoryManager.RevertPreparedReplace(childObj, preparedCopy);
                 return false;
+            }
 
             var replaced = doc.Objects.FindId(childId);
             if (replaced is not null)
             {
                 doc.Objects.ModifyAttributes(replaced, attrs, quiet: true);
-                if (def.UsesNativeHistory && !replaced.CopyHistoryOnReplace())
-                {
-                    using var h = BuildNativeHistoryRecord(doc, def);
-                    if (h is not null)
-                        replaced.SetHistory(h);
-                }
+                using var h = def.UsesNativeHistory ? BuildNativeHistoryRecord(doc, def) : null;
+                BlendHistoryManager.FinalizeManagedReplaceHistory(replaced, h);
 
                 if (preservedModes is { Length: > 0 })
                     LivePreviewObjectHelper.ApplyAnalysisModes(doc, childId, preservedModes);
@@ -107,7 +132,7 @@ public sealed class CurveAlignHistoryHandler : IFeatureHistoryHandler
     /// </summary>
     public static bool HasDirectGeometryEdit(RhinoObject rhObj, CurveAlignDefinition def)
     {
-        if (def.Parameters.ModifyMode != AlignModifyMode.InPlace || def.LastCommittedGeometryHash == 0)
+        if (def.UsesNativeHistory || def.LastCommittedGeometryHash == 0)
             return false;
 
         return TryComputeRhinoObjectCurveHash(rhObj, out long currentHash)

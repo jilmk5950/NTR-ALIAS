@@ -27,7 +27,7 @@ public sealed class FreeformCurveBlendEditCommand : Command
         go.SetCommandPrompt("Select a Freeform Curve Blend curve to edit");
         go.GeometryFilter = ObjectType.Curve;
         go.SubObjectSelect = false;
-        go.SetCustomGeometryFilter((rhObj, _, _) => CurveBlendDefinition.TryReadFromObject(rhObj, out _));
+        go.SetCustomGeometryFilter((rhObj, _, _) => CanEditCurveBlendObject(rhObj));
 
         GetResult res = go.Get();
         if (res != GetResult.Object)
@@ -41,6 +41,12 @@ public sealed class FreeformCurveBlendEditCommand : Command
             return Result.Failure;
         }
 
+        if (definition.UsesNativeHistory && !rhObj.HasHistoryRecord())
+        {
+            RhinoApp.WriteLine("FreeformCurveBlendEdit: Construction history on this curve has been broken or purged.");
+            return Result.Failure;
+        }
+
         if (!CurveBlendSolveService.CanSolve(doc, definition, out string? missingReason))
         {
             RhinoApp.WriteLine($"FreeformCurveBlendEdit: {missingReason ?? "Referenced parent geometry no longer exists."}");
@@ -50,4 +56,9 @@ public sealed class FreeformCurveBlendEditCommand : Command
         CurveBlendSession.Start(doc, definition, existingCurveId: rhObj.Id);
         return Result.Success;
     }
+
+    private static bool CanEditCurveBlendObject(RhinoObject rhObj) =>
+        CurveBlendDefinition.TryReadFromObject(rhObj, out var def)
+        && def is not null
+        && (!def.UsesNativeHistory || rhObj.HasHistoryRecord());
 }

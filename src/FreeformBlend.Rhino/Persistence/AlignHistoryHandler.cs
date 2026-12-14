@@ -28,6 +28,35 @@ public sealed class AlignHistoryHandler : IFeatureHistoryHandler
     public bool UsesNativeHistory(RhinoObject obj) =>
         AlignDefinition.TryReadFromObject(obj, out var def) && def is { UsesNativeHistory: true };
 
+    public bool HasBrokenNonNativeHistory(RhinoObject obj)
+    {
+        if (!AlignDefinition.TryReadFromObject(obj, out var def) || def is null || !def.CreateHistory || def.UsesNativeHistory)
+            return false;
+
+        if (def.OwnerObjectId != Guid.Empty && obj.Id != def.OwnerObjectId)
+            return false;
+
+        return HasDirectGeometryEdit(obj, def);
+    }
+
+    /// <summary>
+    /// Returns true if <paramref name="obj"/> still has intact Align construction history
+    /// eligible for <c>FreeformAlignEdit</c> (neither broken by external edits nor purged).
+    /// </summary>
+    public static bool CanEdit(RhinoObject obj, AlignDefinition def)
+    {
+        if (obj is null || def is null)
+            return false;
+
+        if (def.OwnerObjectId != Guid.Empty && obj.Id != def.OwnerObjectId)
+            return false;
+
+        if (def.UsesNativeHistory)
+            return obj.HasHistoryRecord();
+
+        return !HasDirectGeometryEdit(obj, def);
+    }
+
     public bool IsAutoUpdateEnabled(RhinoObject obj)
     {
         if (!AlignDefinition.TryReadFromObject(obj, out var def) || def is null || !def.CreateHistory)
@@ -60,14 +89,9 @@ public sealed class AlignHistoryHandler : IFeatureHistoryHandler
         if (def.OwnerObjectId != Guid.Empty && childObj.Id != def.OwnerObjectId)
             return false;
 
-        // For In-Place aligned surfaces, detect if the user directly edited the aligned surface itself.
-        // If so, break Align history by purging AlignDefinition metadata instead of overwriting their manual edit!
+        // For non-native aligned surfaces (e.g. In-Place), do not overwrite manual direct edits.
         if (HasDirectGeometryEdit(childObj, def))
-        {
-            PurgeMetadata(doc, childObj);
-            RhinoApp.WriteLine("FreeformAlign: Direct edit detected on aligned surface; Align history cleared.");
             return false;
-        }
 
         if (!TrySolveForHistory(doc, def, childObj, out Brep? updatedBrep, out long newHash) || updatedBrep is null)
             return false;
@@ -80,20 +104,20 @@ public sealed class AlignHistoryHandler : IFeatureHistoryHandler
             def.LastCommittedGeometryHash = newHash;
             def.WriteToAttributes(attrs);
 
+            bool preparedCopy = BlendHistoryManager.PrepareObjectForManagedReplace(childObj, keepNativeHistory: def.UsesNativeHistory);
             using var objRef = new ObjRef(doc, childId);
             if (!doc.Objects.Replace(objRef, updatedBrep))
+            {
+                BlendHistoryManager.RevertPreparedReplace(childObj, preparedCopy);
                 return false;
+            }
 
             var replaced = doc.Objects.FindId(childId);
             if (replaced is not null)
             {
                 doc.Objects.ModifyAttributes(replaced, attrs, quiet: true);
-                if (def.UsesNativeHistory && !replaced.CopyHistoryOnReplace())
-                {
-                    using var h = BuildNativeHistoryRecord(doc, def);
-                    if (h is not null)
-                        replaced.SetHistory(h);
-                }
+                using var h = def.UsesNativeHistory ? BuildNativeHistoryRecord(doc, def) : null;
+                BlendHistoryManager.FinalizeManagedReplaceHistory(replaced, h);
 
                 if (preservedModes is { Length: > 0 })
                     LivePreviewObjectHelper.ApplyAnalysisModes(doc, childId, preservedModes);
@@ -110,7 +134,7 @@ public sealed class AlignHistoryHandler : IFeatureHistoryHandler
     /// </summary>
     public static bool HasDirectGeometryEdit(RhinoObject rhObj, AlignDefinition def)
     {
-        if (def.Parameters.ModifyMode != AlignModifyMode.InPlace || def.LastCommittedGeometryHash == 0)
+        if (def.UsesNativeHistory || def.LastCommittedGeometryHash == 0)
             return false;
 
         return TryComputeRhinoObjectSurfaceHash(rhObj, def.InputFaceIndex, out long currentHash)

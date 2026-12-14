@@ -35,9 +35,7 @@ public sealed class FreeformAlignEditCommand : Command
         go.SetCommandPrompt("Select a Freeform Align surface or curve to edit");
         go.GeometryFilter = ObjectType.Brep | ObjectType.Surface | ObjectType.Curve;
         go.SubObjectSelect = false;
-        go.SetCustomGeometryFilter((rhObj, _, _) =>
-            AlignDefinition.TryReadFromObject(rhObj, out _)
-            || CurveAlignDefinition.TryReadFromObject(rhObj, out _));
+        go.SetCustomGeometryFilter((rhObj, _, _) => CanEditAlignObject(rhObj));
 
         GetResult res = go.Get();
         if (res != GetResult.Object || go.ObjectCount == 0)
@@ -59,11 +57,10 @@ public sealed class FreeformAlignEditCommand : Command
             return Result.Failure;
         }
 
-        if (AlignHistoryHandler.HasDirectGeometryEdit(rhObj, definition))
+        if (!AlignHistoryHandler.CanEdit(rhObj, definition))
         {
-            RhinoApp.WriteLine(
-                "FreeformAlignEdit Warning: Surface appears to have been manually edited since last Align. " +
-                "Re-applying will re-solve from the pre-align base snapshot (press Esc or Cancel to keep your manual edits).");
+            RhinoApp.WriteLine("FreeformAlignEdit: Construction history on this surface has been broken or purged.");
+            return Result.Failure;
         }
 
         foreach (var seg in definition.MasterSegments)
@@ -145,11 +142,10 @@ public sealed class FreeformAlignEditCommand : Command
 
     private static Result RunCurveAlignEdit(RhinoDoc doc, RhinoObject rhObj, CurveAlignDefinition definition)
     {
-        if (CurveAlignHistoryHandler.HasDirectGeometryEdit(rhObj, definition))
+        if (!CurveAlignHistoryHandler.CanEdit(rhObj, definition))
         {
-            RhinoApp.WriteLine(
-                "FreeformAlignEdit Warning: Curve appears to have been manually edited since last Align. " +
-                "Re-applying will re-solve from the pre-align base snapshot (press Esc or Cancel to keep your manual edits).");
+            RhinoApp.WriteLine("FreeformAlignEdit: Construction history on this curve has been broken or purged.");
+            return Result.Failure;
         }
 
         if (definition.MasterObjectId == Guid.Empty || doc.Objects.FindId(definition.MasterObjectId) is null)
@@ -220,5 +216,16 @@ public sealed class FreeformAlignEditCommand : Command
             solveService.Dispose();
             return Result.Failure;
         }
+    }
+
+    private static bool CanEditAlignObject(RhinoObject rhObj)
+    {
+        if (CurveAlignDefinition.TryReadFromObject(rhObj, out var curveDef) && curveDef is not null)
+            return CurveAlignHistoryHandler.CanEdit(rhObj, curveDef);
+
+        if (AlignDefinition.TryReadFromObject(rhObj, out var srfDef) && srfDef is not null)
+            return AlignHistoryHandler.CanEdit(rhObj, srfDef);
+
+        return false;
     }
 }

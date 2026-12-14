@@ -26,7 +26,7 @@ public sealed class FreeformBlendEditCommand : Command
         go.SetCommandPrompt("Select a Freeform Blend surface to edit");
         go.GeometryFilter = ObjectType.Brep | ObjectType.Surface;
         go.SubObjectSelect = false;
-        go.SetCustomGeometryFilter((rhObj, _, _) => BlendDefinition.TryReadFromObject(rhObj, out _));
+        go.SetCustomGeometryFilter((rhObj, _, _) => CanEditBlendObject(rhObj));
 
         var res = go.Get();
         if (res != GetResult.Object)
@@ -37,6 +37,12 @@ public sealed class FreeformBlendEditCommand : Command
         if (rhObj is null || !BlendDefinition.TryReadFromObject(rhObj, out var definition) || definition is null)
         {
             RhinoApp.WriteLine("FreeformBlendEdit: Selected object does not contain Freeform Blend history metadata.");
+            return Result.Failure;
+        }
+
+        if (definition.UsesNativeHistory && !rhObj.HasHistoryRecord())
+        {
+            RhinoApp.WriteLine("FreeformBlendEdit: Construction history on this surface has been broken or purged.");
             return Result.Failure;
         }
 
@@ -61,4 +67,9 @@ public sealed class FreeformBlendEditCommand : Command
         BlendEditSession.Start(doc, definition, existingBlendId: rhObj.Id);
         return Result.Success;
     }
+
+    private static bool CanEditBlendObject(RhinoObject rhObj) =>
+        BlendDefinition.TryReadFromObject(rhObj, out var def)
+        && def is not null
+        && (!def.UsesNativeHistory || rhObj.HasHistoryRecord());
 }

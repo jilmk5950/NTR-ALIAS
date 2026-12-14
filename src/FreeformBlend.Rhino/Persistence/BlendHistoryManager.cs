@@ -178,7 +178,7 @@ public static class BlendHistoryManager
 
         var history = new HistoryRecord(command, historyVersion)
         {
-            CopyOnReplaceObject = true
+            CopyOnReplaceObject = false
         };
 
         int slot = 0;
@@ -196,6 +196,55 @@ public static class BlendHistoryManager
         }
 
         return history;
+    }
+
+    /// <summary>
+    /// Prepares an existing <see cref="RhinoObject"/> before the plugin itself calls
+    /// <c>doc.Objects.Replace</c> so Rhino's native Broken History warning is never triggered
+    /// by legitimate plugin Edit commits or history cascade updates.
+    /// </summary>
+    public static bool PrepareObjectForManagedReplace(RhinoObject targetObj, bool keepNativeHistory)
+    {
+        if (targetObj is null || !targetObj.HasHistoryRecord())
+            return false;
+
+        if (keepNativeHistory)
+        {
+            targetObj.SetCopyHistoryOnReplace(true);
+            return true;
+        }
+
+        targetObj.DeleteHistoryRecord();
+        return false;
+    }
+
+    /// <summary>
+    /// Restores or updates the native <see cref="HistoryRecord"/> on a replaced object after
+    /// a managed plugin replace, ensuring <c>CopyOnReplaceObject</c> returns to <c>false</c>.
+    /// </summary>
+    public static void FinalizeManagedReplaceHistory(RhinoObject replacedObj, HistoryRecord? nativeHistory)
+    {
+        if (replacedObj is null)
+            return;
+
+        if (nativeHistory is not null)
+        {
+            replacedObj.SetHistory(nativeHistory);
+        }
+        else if (replacedObj.HasHistoryRecord())
+        {
+            replacedObj.DeleteHistoryRecord();
+        }
+    }
+
+    /// <summary>
+    /// Restores <c>CopyOnReplaceObject = false</c> if a managed replace failed after
+    /// <see cref="PrepareObjectForManagedReplace"/> temporarily enabled it.
+    /// </summary>
+    public static void RevertPreparedReplace(RhinoObject targetObj, bool enabledCopyOnReplace)
+    {
+        if (enabledCopyOnReplace && targetObj is not null && targetObj.HasHistoryRecord())
+            targetObj.SetCopyHistoryOnReplace(false);
     }
 
     /// <summary>
@@ -412,7 +461,7 @@ public static class BlendHistoryManager
                     continue;
 
                 bool usesNative = h.UsesNativeHistory(rhObj);
-                bool nativePurged = usesNative && !rhObj.CopyHistoryOnReplace();
+                bool nativePurged = usesNative && !rhObj.HasHistoryRecord();
                 bool legacyPreSelected = !usesNative && preSelectedLegacy is not null && preSelectedLegacy.Contains(rhObj.Id);
                 if (nativePurged || legacyPreSelected)
                     toPurge.Add((rhObj, h));
@@ -460,7 +509,33 @@ public static class BlendHistoryManager
         if (_isUpdating || IsAnyLiveSessionMutating() || e.Document is null || e.ObjectId == Guid.Empty)
             return;
 
+        if (_undoRedoDepth == 0 && e.OldRhinoObject is not null && e.NewRhinoObject is not null)
+            NotifyIfNonNativeHistoryJustBroke(e.OldRhinoObject, e.NewRhinoObject);
+
         MarkParentDirty(e.Document.RuntimeSerialNumber, e.ObjectId, _undoRedoDepth > 0);
+    }
+
+    private static void NotifyIfNonNativeHistoryJustBroke(RhinoObject oldObj, RhinoObject newObj)
+    {
+        try
+        {
+            var handlers = SnapshotHandlers();
+            foreach (var h in handlers)
+            {
+                if (!h.HandlesObject(oldObj) || h.UsesNativeHistory(oldObj))
+                    continue;
+
+                if (!h.HasBrokenNonNativeHistory(oldObj) && h.HasBrokenNonNativeHistory(newObj))
+                {
+                    RhinoApp.WriteLine("FreeformAlign: Direct edit broke Align history on 1 object. (Undo to restore history.)");
+                    break;
+                }
+            }
+        }
+        catch
+        {
+            // Never throw out of RhinoDoc.ReplaceRhinoObject.
+        }
     }
 
     private static void OnUndeleteRhinoObject(object? sender, RhinoObjectEventArgs e)
@@ -598,7 +673,10 @@ public static class BlendHistoryManager
                 if (!h.IsAutoUpdateEnabled(rhObj))
                     continue;
 
-                if (h.UsesNativeHistory(rhObj) && !rhObj.CopyHistoryOnReplace())
+                if (h.UsesNativeHistory(rhObj) && !rhObj.HasHistoryRecord())
+                    continue;
+
+                if (!h.UsesNativeHistory(rhObj) && h.HasBrokenNonNativeHistory(rhObj))
                     continue;
 
                 if (h.TryGetParentIds(rhObj, out var parentIds) && parentIds.Count > 0)
@@ -752,20 +830,20 @@ public static class BlendHistoryManager
                     var attrs = childObj.Attributes.Duplicate();
                     def.WriteToAttributes(attrs);
 
+                    bool preparedCopy = PrepareObjectForManagedReplace(childObj, keepNativeHistory: def.UsesNativeHistory);
                     using var objRef = new ObjRef(doc, blendId);
                     if (!doc.Objects.Replace(objRef, output.Brep))
+                    {
+                        RevertPreparedReplace(childObj, preparedCopy);
                         return false;
+                    }
 
                     var replaced = doc.Objects.FindId(blendId);
                     if (replaced is not null)
                     {
                         doc.Objects.ModifyAttributes(replaced, attrs, quiet: true);
-                        if (def.UsesNativeHistory && !replaced.CopyHistoryOnReplace())
-                        {
-                            using var h = BuildSurfaceHistoryRecord(doc, def);
-                            if (h is not null)
-                                replaced.SetHistory(h);
-                        }
+                        using var h = def.UsesNativeHistory ? BuildSurfaceHistoryRecord(doc, def) : null;
+                        FinalizeManagedReplaceHistory(replaced, h);
                         if (preservedModes is { Length: > 0 })
                         {
                             foreach (var mode in preservedModes)
@@ -849,20 +927,20 @@ public static class BlendHistoryManager
                     curveDef.Side2Anchor = curveOutput.ResolvedSide2Anchor;
                 curveDef.WriteToAttributes(attrs);
 
+                bool preparedCopy = PrepareObjectForManagedReplace(childObj, keepNativeHistory: curveDef.UsesNativeHistory);
                 using var objRef = new ObjRef(doc, curveId);
                 if (!doc.Objects.Replace(objRef, curveOutput.Curve))
+                {
+                    RevertPreparedReplace(childObj, preparedCopy);
                     return false;
+                }
 
                 var replaced = doc.Objects.FindId(curveId);
                 if (replaced is not null)
                 {
                     doc.Objects.ModifyAttributes(replaced, attrs, quiet: true);
-                    if (curveDef.UsesNativeHistory && !replaced.CopyHistoryOnReplace())
-                    {
-                        using var h = BuildCurveHistoryRecord(doc, curveDef);
-                        if (h is not null)
-                            replaced.SetHistory(h);
-                    }
+                    using var h = curveDef.UsesNativeHistory ? BuildCurveHistoryRecord(doc, curveDef) : null;
+                    FinalizeManagedReplaceHistory(replaced, h);
                     if (preservedModes is { Length: > 0 })
                     {
                         foreach (var mode in preservedModes)

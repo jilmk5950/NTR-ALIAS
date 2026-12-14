@@ -902,9 +902,7 @@ public sealed class BlendEditSession : IInteractiveToolSession, IDisposable
                 attrs.Visible = true;
                 _definition.WriteToAttributes(attrs);
 
-                bool hadNativeHistory = existingObj.CopyHistoryOnReplace();
-                bool parentsChanged = !HaveSameParentIds(_initialDefinition, _definition);
-
+                bool preparedCopy = BlendHistoryManager.PrepareObjectForManagedReplace(existingObj, keepNativeHistory: nativeHistory is not null);
                 using var existingRef = new ObjRef(_doc, _existingBlendId);
                 if (_doc.Objects.Replace(existingRef, _currentOutput.Brep))
                 {
@@ -912,19 +910,13 @@ public sealed class BlendEditSession : IInteractiveToolSession, IDisposable
                     if (replaced is not null)
                     {
                         _doc.Objects.ModifyAttributes(replaced, attrs, quiet: true);
-                        if (nativeHistory is not null)
-                        {
-                            // Preserve the HistoryRecord already inherited via CopyOnReplaceObject when
-                            // parents are unchanged, avoiding redundant SetHistory churn in the same Undo record.
-                            if (!hadNativeHistory || !replaced.CopyHistoryOnReplace() || parentsChanged)
-                                replaced.SetHistory(nativeHistory);
-                        }
-                        else if (hadNativeHistory || replaced.CopyHistoryOnReplace())
-                        {
-                            replaced.DeleteHistoryRecord();
-                        }
+                        BlendHistoryManager.FinalizeManagedReplaceHistory(replaced, nativeHistory);
                     }
                     committedId = _existingBlendId;
+                }
+                else
+                {
+                    BlendHistoryManager.RevertPreparedReplace(existingObj, preparedCopy);
                 }
             }
             else
@@ -943,7 +935,7 @@ public sealed class BlendEditSession : IInteractiveToolSession, IDisposable
                         var updatedAttrs = addedObj.Attributes.Duplicate();
                         _definition.WriteToAttributes(updatedAttrs);
                         _doc.Objects.ModifyAttributes(addedObj, updatedAttrs, quiet: true);
-                        if (nativeHistory is not null && !addedObj.CopyHistoryOnReplace())
+                        if (nativeHistory is not null && !addedObj.HasHistoryRecord())
                             addedObj.SetHistory(nativeHistory);
                     }
                 }

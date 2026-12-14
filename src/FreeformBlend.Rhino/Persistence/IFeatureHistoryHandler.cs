@@ -26,6 +26,12 @@ public interface IFeatureHistoryHandler
     bool UsesNativeHistory(RhinoObject obj) => false;
 
     /// <summary>
+    /// Returns true if a non-native-history object (e.g. In-Place Align) has been directly modified
+    /// outside the plugin so its construction history is broken.
+    /// </summary>
+    bool HasBrokenNonNativeHistory(RhinoObject obj) => false;
+
+    /// <summary>
     /// Returns true if automatic history updates are enabled for <paramref name="obj"/>
     /// (including duplicate/owner-ID and native-history-purge checks).
     /// </summary>

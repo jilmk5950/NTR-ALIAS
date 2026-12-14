@@ -995,7 +995,7 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
                     attrs.Visible = true;
                     _definition.WriteToAttributes(attrs);
 
-                    bool hadNativeHistory = targetObj.CopyHistoryOnReplace();
+                    bool preparedCopy = BlendHistoryManager.PrepareObjectForManagedReplace(targetObj, keepNativeHistory: nativeHistory is not null);
                     using var targetRef = new ObjRef(_doc, targetId);
                     if (_doc.Objects.Replace(targetRef, commitBrep))
                     {
@@ -1003,17 +1003,13 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
                         if (replaced is not null)
                         {
                             _doc.Objects.ModifyAttributes(replaced, attrs, quiet: true);
-                            if (nativeHistory is not null)
-                            {
-                                if (!hadNativeHistory || !replaced.CopyHistoryOnReplace())
-                                    replaced.SetHistory(nativeHistory);
-                            }
-                            else if (hadNativeHistory || replaced.CopyHistoryOnReplace())
-                            {
-                                replaced.DeleteHistoryRecord();
-                            }
+                            BlendHistoryManager.FinalizeManagedReplaceHistory(replaced, nativeHistory);
                         }
                         committedId = targetId;
+                    }
+                    else
+                    {
+                        BlendHistoryManager.RevertPreparedReplace(targetObj, preparedCopy);
                     }
                 }
             }
@@ -1043,7 +1039,7 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
                         using var updatedAttrs = addedObj.Attributes.Duplicate();
                         _definition.WriteToAttributes(updatedAttrs);
                         _doc.Objects.ModifyAttributes(addedObj, updatedAttrs, quiet: true);
-                        if (nativeHistory is not null && !addedObj.CopyHistoryOnReplace())
+                        if (nativeHistory is not null && !addedObj.HasHistoryRecord())
                             addedObj.SetHistory(nativeHistory);
                     }
                 }

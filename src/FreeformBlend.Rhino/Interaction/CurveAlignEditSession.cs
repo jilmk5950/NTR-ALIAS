@@ -704,6 +704,7 @@ public sealed class CurveAlignEditSession : IInteractiveToolSession
                     using var attrs = targetObj.Attributes.Duplicate();
                     _definition.WriteToAttributes(attrs);
 
+                    bool preparedCopy = BlendHistoryManager.PrepareObjectForManagedReplace(targetObj, keepNativeHistory: nativeHistory is not null);
                     using var objRef = new ObjRef(_doc, targetId);
                     if (_doc.Objects.Replace(objRef, commitCurve))
                     {
@@ -711,10 +712,13 @@ public sealed class CurveAlignEditSession : IInteractiveToolSession
                         if (replaced is not null)
                         {
                             _doc.Objects.ModifyAttributes(replaced, attrs, quiet: true);
-                            if (nativeHistory is not null)
-                                replaced.SetHistory(nativeHistory);
+                            BlendHistoryManager.FinalizeManagedReplaceHistory(replaced, nativeHistory);
                         }
                         committedId = targetId;
+                    }
+                    else
+                    {
+                        BlendHistoryManager.RevertPreparedReplace(targetObj, preparedCopy);
                     }
                 }
             }
@@ -744,6 +748,8 @@ public sealed class CurveAlignEditSession : IInteractiveToolSession
                         using var updatedAttrs = added.Attributes.Duplicate();
                         _definition.WriteToAttributes(updatedAttrs);
                         _doc.Objects.ModifyAttributes(added, updatedAttrs, quiet: true);
+                        if (nativeHistory is not null && !added.HasHistoryRecord())
+                            added.SetHistory(nativeHistory);
                     }
                 }
             }

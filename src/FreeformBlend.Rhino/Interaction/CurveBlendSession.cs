@@ -590,7 +590,8 @@ public sealed class CurveBlendSession : IInteractiveToolSession, IDisposable
                 _definition.OwnerObjectId = _existingCurveId;
                 _definition.WriteToAttributes(attrs);
 
-                bool hadNativeHistory = existingObj.CopyHistoryOnReplace();
+                bool keepNative = _definition.UsesNativeHistory && nativeHistory is not null;
+                bool preparedCopy = BlendHistoryManager.PrepareObjectForManagedReplace(existingObj, keepNativeHistory: keepNative);
 
                 using var existingRef = new ObjRef(_doc, _existingCurveId);
                 if (_doc.Objects.Replace(existingRef, _currentOutput.Curve))
@@ -599,17 +600,13 @@ public sealed class CurveBlendSession : IInteractiveToolSession, IDisposable
                     if (replaced is not null)
                     {
                         _doc.Objects.ModifyAttributes(replaced, attrs, quiet: true);
-                        if (_definition.UsesNativeHistory && nativeHistory is not null)
-                        {
-                            if (!hadNativeHistory || !replaced.CopyHistoryOnReplace())
-                                replaced.SetHistory(nativeHistory);
-                        }
-                        else if (hadNativeHistory || replaced.CopyHistoryOnReplace())
-                        {
-                            replaced.DeleteHistoryRecord();
-                        }
+                        BlendHistoryManager.FinalizeManagedReplaceHistory(replaced, keepNative ? nativeHistory : null);
                     }
                     committedId = _existingCurveId;
+                }
+                else
+                {
+                    BlendHistoryManager.RevertPreparedReplace(existingObj, preparedCopy);
                 }
             }
             else
@@ -627,7 +624,7 @@ public sealed class CurveBlendSession : IInteractiveToolSession, IDisposable
                         var updatedAttrs = addedObj.Attributes.Duplicate();
                         _definition.WriteToAttributes(updatedAttrs);
                         _doc.Objects.ModifyAttributes(addedObj, updatedAttrs, quiet: true);
-                        if (_definition.UsesNativeHistory && nativeHistory is not null && !addedObj.CopyHistoryOnReplace())
+                        if (_definition.UsesNativeHistory && nativeHistory is not null && !addedObj.HasHistoryRecord())
                             addedObj.SetHistory(nativeHistory);
                     }
                 }
