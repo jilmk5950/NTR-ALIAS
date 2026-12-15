@@ -36,12 +36,12 @@ public sealed class CurveAlignHistoryHandler : IFeatureHistoryHandler
         if (def.OwnerObjectId != Guid.Empty && obj.Id != def.OwnerObjectId)
             return false;
 
-        return HasDirectGeometryEdit(obj, def);
+        return !TryExtractIntactCurveBase(obj, out _);
     }
 
     /// <summary>
     /// Returns true if <paramref name="obj"/> still has intact Curve Align construction history
-    /// eligible for <c>FreeformAlignEdit</c> (neither broken by external edits nor purged).
+    /// eligible for <c>FreeformAlignEdit</c>.
     /// </summary>
     public static bool CanEdit(RhinoObject obj, CurveAlignDefinition def)
     {
@@ -54,7 +54,13 @@ public sealed class CurveAlignHistoryHandler : IFeatureHistoryHandler
         if (def.UsesNativeHistory)
             return obj.HasHistoryRecord();
 
-        return !HasDirectGeometryEdit(obj, def);
+        if (!TryExtractIntactCurveBase(obj, out _))
+            return false;
+
+        if (!def.CreateHistory)
+            return !HasDirectGeometryEdit(obj, def);
+
+        return true;
     }
 
     public bool IsAutoUpdateEnabled(RhinoObject obj)
@@ -80,6 +86,50 @@ public sealed class CurveAlignHistoryHandler : IFeatureHistoryHandler
         return parentIds.Count > 0;
     }
 
+    public bool TryUpdateForSelfEdit(RhinoDoc doc, RhinoObject obj)
+    {
+        if (!CurveAlignDefinition.TryReadFromObject(obj, out var def) || def is null || !def.CreateHistory || def.UsesNativeHistory)
+            return false;
+
+        if (def.OwnerObjectId != Guid.Empty && obj.Id != def.OwnerObjectId)
+            return false;
+
+        if (!HasDirectGeometryEdit(obj, def))
+            return false;
+
+        if (!TryExtractIntactCurveBase(obj, out BSplineCurveData? newBase) || newBase is null)
+        {
+            PurgeMetadata(doc, obj);
+            RhinoApp.WriteLine("FreeformAlign: Topology change broke Align history on 1 curve.");
+            return false;
+        }
+
+        var p = def.Parameters;
+        bool structureChanged = def.BaseCurveSnapshot is null
+            || def.BaseCurveSnapshot.Degree != newBase.Degree
+            || def.BaseCurveSnapshot.Spans != newBase.Spans;
+
+        p = p with
+        {
+            TangentScale = 1.0,
+            CurvatureScale = 1.0,
+            G3Scale = 1.0
+        };
+
+        if (p.ExplicitControl && structureChanged)
+        {
+            p = p with
+            {
+                ExplicitDegree = newBase.Degree,
+                ExplicitSpans = newBase.Spans
+            };
+        }
+
+        def.Parameters = p;
+        def.BaseCurveSnapshot = newBase;
+        return ReplaceCurveChild(doc, obj, def);
+    }
+
     public bool TryUpdateForParentChange(RhinoDoc doc, RhinoObject childObj, HashSet<Guid> changedParentIds)
     {
         if (!CurveAlignDefinition.TryReadFromObject(childObj, out var def) || def is null || !def.CreateHistory)
@@ -88,15 +138,21 @@ public sealed class CurveAlignHistoryHandler : IFeatureHistoryHandler
         if (def.OwnerObjectId != Guid.Empty && childObj.Id != def.OwnerObjectId)
             return false;
 
-        if (HasDirectGeometryEdit(childObj, def))
+        if (!def.UsesNativeHistory && !TryExtractIntactCurveBase(childObj, out _))
             return false;
 
+        return ReplaceCurveChild(doc, childObj, def);
+    }
+
+    private static bool ReplaceCurveChild(RhinoDoc doc, RhinoObject childObj, CurveAlignDefinition def)
+    {
         if (!TrySolveForHistory(doc, def, childObj, out NurbsCurve? updatedCurve, out long newHash) || updatedCurve is null)
             return false;
 
         using (updatedCurve)
         {
             Guid childId = childObj.Id;
+            bool hadGripsOn = childObj.GripsOn;
             var preservedModes = childObj.GetActiveVisualAnalysisModes();
             using var attrs = childObj.Attributes.Duplicate();
             def.LastCommittedGeometryHash = newHash;
@@ -119,10 +175,31 @@ public sealed class CurveAlignHistoryHandler : IFeatureHistoryHandler
 
                 if (preservedModes is { Length: > 0 })
                     LivePreviewObjectHelper.ApplyAnalysisModes(doc, childId, preservedModes);
+
+                if (hadGripsOn)
+                    replaced.GripsOn = true;
             }
 
             return true;
         }
+    }
+
+    /// <summary>
+    /// Verifies that <paramref name="rhObj"/> is still a valid open curve and extracts its current
+    /// NURBS control polygon as a new <see cref="BSplineCurveData"/>.
+    /// </summary>
+    internal static bool TryExtractIntactCurveBase(RhinoObject rhObj, out BSplineCurveData? curveData)
+    {
+        curveData = null;
+        if (rhObj.Geometry is not Curve crv || crv.IsClosed || crv.GetLength() <= 1e-6)
+            return false;
+
+        using NurbsCurve? nurbs = crv.ToNurbsCurve();
+        if (nurbs is null)
+            return false;
+
+        curveData = RhinoCurveBuilder.FromNurbsCurve(nurbs);
+        return curveData is not null;
     }
 
     /// <summary>

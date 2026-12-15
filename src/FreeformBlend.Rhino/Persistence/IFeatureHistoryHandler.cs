@@ -47,6 +47,14 @@ public interface IFeatureHistoryHandler
     /// </summary>
     bool TryUpdateForParentChange(RhinoDoc doc, RhinoObject childObj, HashSet<Guid> changedParentIds);
 
+    /// <summary>
+    /// Optional hook for In-Place constrained features (Surface Align, Curve Align, Symmetry Align):
+    /// when the aligned object itself is directly modified by Rhino (Move/Gumball, PointsOn, Rebuild,
+    /// ChangeDegree), absorbs the edited geometry as its new base snapshot and immediately re-solves
+    /// alignment against its master or symmetry plane. Returns true if the document object was updated.
+    /// </summary>
+    bool TryUpdateForSelfEdit(RhinoDoc doc, RhinoObject obj) => false;
+
     /// <summary>Removes this feature's persisted metadata from <paramref name="obj"/> (called on <c>_HistoryPurge</c>).</summary>
     void PurgeMetadata(RhinoDoc doc, RhinoObject obj);
 }

@@ -35,7 +35,9 @@ public sealed class SymmetryAlignHistoryHandler : IFeatureHistoryHandler
         if (def.OwnerObjectId != Guid.Empty && obj.Id != def.OwnerObjectId)
             return false;
 
-        return HasDirectGeometryEdit(obj, def);
+        return def.IsCurve
+            ? !CurveAlignHistoryHandler.TryExtractIntactCurveBase(obj, out _)
+            : !AlignHistoryHandler.TryExtractIntactSurfaceBase(obj, def.InputSide, out _);
     }
 
     /// <summary>
@@ -53,7 +55,16 @@ public sealed class SymmetryAlignHistoryHandler : IFeatureHistoryHandler
         if (def.UsesNativeHistory)
             return obj.HasHistoryRecord();
 
-        return !HasDirectGeometryEdit(obj, def);
+        bool intact = def.IsCurve
+            ? CurveAlignHistoryHandler.TryExtractIntactCurveBase(obj, out _)
+            : AlignHistoryHandler.TryExtractIntactSurfaceBase(obj, def.InputSide, out _);
+        if (!intact)
+            return false;
+
+        if (!def.CreateHistory)
+            return !HasDirectGeometryEdit(obj, def);
+
+        return true;
     }
 
     public bool IsAutoUpdateEnabled(RhinoObject obj)
@@ -79,6 +90,85 @@ public sealed class SymmetryAlignHistoryHandler : IFeatureHistoryHandler
         return parentIds.Count > 0;
     }
 
+    public bool TryUpdateForSelfEdit(RhinoDoc doc, RhinoObject obj)
+    {
+        if (!SymmetryAlignDefinition.TryReadFromObject(obj, out var def) || def is null || !def.CreateHistory || def.UsesNativeHistory)
+            return false;
+
+        if (def.OwnerObjectId != Guid.Empty && obj.Id != def.OwnerObjectId)
+            return false;
+
+        if (!HasDirectGeometryEdit(obj, def))
+            return false;
+
+        var p = def.Parameters with
+        {
+            StartTangentScale = 1.0,
+            EndTangentScale = 1.0,
+            StartCurvatureScale = 1.0,
+            EndCurvatureScale = 1.0,
+            StartG3Scale = 1.0,
+            EndG3Scale = 1.0
+        };
+
+        if (def.IsCurve)
+        {
+            if (!CurveAlignHistoryHandler.TryExtractIntactCurveBase(obj, out BSplineCurveData? newBase) || newBase is null)
+            {
+                PurgeMetadata(doc, obj);
+                RhinoApp.WriteLine("FreeformSymmetryAlign: Topology change broke Symmetry Align history on 1 curve.");
+                return false;
+            }
+
+            bool structureChanged = def.BaseCurveSnapshot is null
+                || def.BaseCurveSnapshot.Degree != newBase.Degree
+                || def.BaseCurveSnapshot.Spans != newBase.Spans;
+
+            if (p.ExplicitControl && structureChanged)
+            {
+                p = p with
+                {
+                    ExplicitUDegree = newBase.Degree,
+                    ExplicitUSpans = newBase.Spans
+                };
+            }
+
+            def.Parameters = p;
+            def.BaseCurveSnapshot = newBase;
+            return TryUpdateCurveChild(doc, obj, def);
+        }
+        else
+        {
+            if (!AlignHistoryHandler.TryExtractIntactSurfaceBase(obj, def.InputSide, out BSplineSurfaceData? newBase) || newBase is null)
+            {
+                PurgeMetadata(doc, obj);
+                RhinoApp.WriteLine("FreeformSymmetryAlign: Topology change broke Symmetry Align history on 1 surface.");
+                return false;
+            }
+
+            bool structureChanged = def.BaseSurfaceSnapshot is null
+                || def.BaseSurfaceSnapshot.UDegree != newBase.UDegree
+                || def.BaseSurfaceSnapshot.VDegree != newBase.VDegree
+                || def.BaseSurfaceSnapshot.USpans != newBase.USpans
+                || def.BaseSurfaceSnapshot.VSpans != newBase.VSpans;
+
+            if (p.ExplicitControl && structureChanged)
+            {
+                p = p with
+                {
+                    ExplicitUDegree = newBase.UDegree,
+                    ExplicitVDegree = newBase.VDegree,
+                    ExplicitUSpans = newBase.USpans,
+                    ExplicitVSpans = newBase.VSpans
+                };
+            }
+
+            def.Parameters = p;
+            def.BaseSurfaceSnapshot = newBase;
+            return TryUpdateSurfaceChild(doc, obj, def);
+        }
+    }
+
     public bool TryUpdateForParentChange(RhinoDoc doc, RhinoObject childObj, HashSet<Guid> changedParentIds)
     {
         if (!SymmetryAlignDefinition.TryReadFromObject(childObj, out var def) || def is null || !def.CreateHistory)
@@ -87,8 +177,14 @@ public sealed class SymmetryAlignHistoryHandler : IFeatureHistoryHandler
         if (def.OwnerObjectId != Guid.Empty && childObj.Id != def.OwnerObjectId)
             return false;
 
-        if (HasDirectGeometryEdit(childObj, def))
-            return false;
+        if (!def.UsesNativeHistory)
+        {
+            bool intact = def.IsCurve
+                ? CurveAlignHistoryHandler.TryExtractIntactCurveBase(childObj, out _)
+                : AlignHistoryHandler.TryExtractIntactSurfaceBase(childObj, def.InputSide, out _);
+            if (!intact)
+                return false;
+        }
 
         if (def.IsCurve)
             return TryUpdateCurveChild(doc, childObj, def);
@@ -104,6 +200,7 @@ public sealed class SymmetryAlignHistoryHandler : IFeatureHistoryHandler
         using (updatedBrep)
         {
             Guid childId = childObj.Id;
+            bool hadGripsOn = childObj.GripsOn;
             var preservedModes = childObj.GetActiveVisualAnalysisModes();
             using var attrs = childObj.Attributes.Duplicate();
             def.LastCommittedGeometryHash = newHash;
@@ -126,6 +223,9 @@ public sealed class SymmetryAlignHistoryHandler : IFeatureHistoryHandler
 
                 if (preservedModes is { Length: > 0 })
                     LivePreviewObjectHelper.ApplyAnalysisModes(doc, childId, preservedModes);
+
+                if (hadGripsOn)
+                    replaced.GripsOn = true;
             }
 
             return true;
@@ -140,6 +240,7 @@ public sealed class SymmetryAlignHistoryHandler : IFeatureHistoryHandler
         using (updatedCurve)
         {
             Guid childId = childObj.Id;
+            bool hadGripsOn = childObj.GripsOn;
             var preservedModes = childObj.GetActiveVisualAnalysisModes();
             using var attrs = childObj.Attributes.Duplicate();
             def.LastCommittedGeometryHash = newHash;
@@ -162,6 +263,9 @@ public sealed class SymmetryAlignHistoryHandler : IFeatureHistoryHandler
 
                 if (preservedModes is { Length: > 0 })
                     LivePreviewObjectHelper.ApplyAnalysisModes(doc, childId, preservedModes);
+
+                if (hadGripsOn)
+                    replaced.GripsOn = true;
             }
 
             return true;

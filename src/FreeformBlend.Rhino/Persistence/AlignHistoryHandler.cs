@@ -36,12 +36,12 @@ public sealed class AlignHistoryHandler : IFeatureHistoryHandler
         if (def.OwnerObjectId != Guid.Empty && obj.Id != def.OwnerObjectId)
             return false;
 
-        return HasDirectGeometryEdit(obj, def);
+        return !TryExtractIntactSurfaceBase(obj, def.InputSide, out _);
     }
 
     /// <summary>
     /// Returns true if <paramref name="obj"/> still has intact Align construction history
-    /// eligible for <c>FreeformAlignEdit</c> (neither broken by external edits nor purged).
+    /// eligible for <c>FreeformAlignEdit</c>.
     /// </summary>
     public static bool CanEdit(RhinoObject obj, AlignDefinition def)
     {
@@ -54,7 +54,14 @@ public sealed class AlignHistoryHandler : IFeatureHistoryHandler
         if (def.UsesNativeHistory)
             return obj.HasHistoryRecord();
 
-        return !HasDirectGeometryEdit(obj, def);
+        if (!TryExtractIntactSurfaceBase(obj, def.InputSide, out _))
+            return false;
+
+        // If user explicitly disabled history, disallow re-edit after direct manual edits so geometry never jumps back.
+        if (!def.CreateHistory)
+            return !HasDirectGeometryEdit(obj, def);
+
+        return true;
     }
 
     public bool IsAutoUpdateEnabled(RhinoObject obj)
@@ -81,6 +88,63 @@ public sealed class AlignHistoryHandler : IFeatureHistoryHandler
         return parentIds.Count > 0;
     }
 
+    public bool TryUpdateForSelfEdit(RhinoDoc doc, RhinoObject obj)
+    {
+        if (!AlignDefinition.TryReadFromObject(obj, out var def) || def is null || !def.CreateHistory || def.UsesNativeHistory)
+            return false;
+
+        if (def.OwnerObjectId != Guid.Empty && obj.Id != def.OwnerObjectId)
+            return false;
+
+        if (!HasDirectGeometryEdit(obj, def))
+            return false;
+
+        if (!TryExtractIntactSurfaceBase(obj, def.InputSide, out BSplineSurfaceData? newBase) || newBase is null)
+        {
+            PurgeMetadata(doc, obj);
+            RhinoApp.WriteLine("FreeformAlign: Topology change broke Align history on 1 surface.");
+            return false;
+        }
+
+        // Sync Explicit Control structure if user ran Rebuild / ChangeDegree / InsertKnot.
+        var p = def.Parameters;
+        bool structureChanged = def.BaseSurfaceSnapshot is null
+            || def.BaseSurfaceSnapshot.UDegree != newBase.UDegree
+            || def.BaseSurfaceSnapshot.VDegree != newBase.VDegree
+            || def.BaseSurfaceSnapshot.USpans != newBase.USpans
+            || def.BaseSurfaceSnapshot.VSpans != newBase.VSpans;
+
+        // Reset scales to 1.0 and clear CustomCvOffsets because the edited surface already embodies them;
+        // otherwise re-solving would multiply existing arm lengths a second time.
+        p = p with
+        {
+            StartTangentScale = 1.0,
+            EndTangentScale = 1.0,
+            StartCurvatureScale = 1.0,
+            EndCurvatureScale = 1.0,
+            StartG3Scale = 1.0,
+            EndG3Scale = 1.0,
+            CustomCvOffsets = null,
+            CustomCvGridUCount = 0,
+            CustomCvGridVCount = 0
+        };
+
+        if (p.ExplicitControl && structureChanged)
+        {
+            p = p with
+            {
+                ExplicitUDegree = newBase.UDegree,
+                ExplicitVDegree = newBase.VDegree,
+                ExplicitUSpans = newBase.USpans,
+                ExplicitVSpans = newBase.VSpans
+            };
+        }
+
+        def.Parameters = p;
+        def.BaseSurfaceSnapshot = newBase;
+        return ReplaceSurfaceChild(doc, obj, def);
+    }
+
     public bool TryUpdateForParentChange(RhinoDoc doc, RhinoObject childObj, HashSet<Guid> changedParentIds)
     {
         if (!AlignDefinition.TryReadFromObject(childObj, out var def) || def is null || !def.CreateHistory)
@@ -89,16 +153,21 @@ public sealed class AlignHistoryHandler : IFeatureHistoryHandler
         if (def.OwnerObjectId != Guid.Empty && childObj.Id != def.OwnerObjectId)
             return false;
 
-        // For non-native aligned surfaces (e.g. In-Place), do not overwrite manual direct edits.
-        if (HasDirectGeometryEdit(childObj, def))
+        if (!def.UsesNativeHistory && !TryExtractIntactSurfaceBase(childObj, def.InputSide, out _))
             return false;
 
+        return ReplaceSurfaceChild(doc, childObj, def);
+    }
+
+    private static bool ReplaceSurfaceChild(RhinoDoc doc, RhinoObject childObj, AlignDefinition def)
+    {
         if (!TrySolveForHistory(doc, def, childObj, out Brep? updatedBrep, out long newHash) || updatedBrep is null)
             return false;
 
         using (updatedBrep)
         {
             Guid childId = childObj.Id;
+            bool hadGripsOn = childObj.GripsOn;
             var preservedModes = childObj.GetActiveVisualAnalysisModes();
             using var attrs = childObj.Attributes.Duplicate();
             def.LastCommittedGeometryHash = newHash;
@@ -121,9 +190,73 @@ public sealed class AlignHistoryHandler : IFeatureHistoryHandler
 
                 if (preservedModes is { Length: > 0 })
                     LivePreviewObjectHelper.ApplyAnalysisModes(doc, childId, preservedModes);
+
+                if (hadGripsOn)
+                    replaced.GripsOn = true;
             }
 
             return true;
+        }
+    }
+
+    /// <summary>
+    /// Verifies that <paramref name="rhObj"/> is still a single-face surface whose aligned boundary
+    /// (<paramref name="expectedSide"/>) remains an intact natural isoparametric edge (not destroyed by Trim/Split/Join),
+    /// and extracts its current underlying NURBS control grid as a new <see cref="BSplineSurfaceData"/>.
+    /// </summary>
+    internal static bool TryExtractIntactSurfaceBase(
+        RhinoObject rhObj,
+        SurfaceBoundarySide expectedSide,
+        out BSplineSurfaceData? surfaceData)
+    {
+        surfaceData = null;
+        if (!RhinoEdgeSampler.TryResolveBrep(rhObj.Geometry, out Brep? brep, out bool ownsBrep) || brep is null)
+            return false;
+
+        try
+        {
+            if (brep.Faces.Count != 1)
+                return false;
+
+            BrepFace face = brep.Faces[0];
+            IsoStatus expectedIso = expectedSide switch
+            {
+                SurfaceBoundarySide.SouthVMin => IsoStatus.South,
+                SurfaceBoundarySide.NorthVMax => IsoStatus.North,
+                SurfaceBoundarySide.WestUMin => IsoStatus.West,
+                SurfaceBoundarySide.EastUMax => IsoStatus.East,
+                _ => IsoStatus.None
+            };
+
+            BrepLoop? outerLoop = face.OuterLoop;
+            if (outerLoop is null || expectedIso == IsoStatus.None)
+                return false;
+
+            int matchingTrimCount = 0;
+            foreach (BrepTrim trim in outerLoop.Trims)
+            {
+                if (trim.IsoStatus == expectedIso && trim.Edge is not null)
+                    matchingTrimCount++;
+            }
+
+            if (matchingTrimCount != 1)
+                return false;
+
+            using NurbsSurface? nurbs = face.UnderlyingSurface()?.ToNurbsSurface();
+            if (nurbs is null)
+                return false;
+
+            surfaceData = AlignGeometryBridge.ToCoreSurface(nurbs);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (ownsBrep)
+                brep.Dispose();
         }
     }
 

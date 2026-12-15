@@ -509,33 +509,7 @@ public static class BlendHistoryManager
         if (_isUpdating || IsAnyLiveSessionMutating() || e.Document is null || e.ObjectId == Guid.Empty)
             return;
 
-        if (_undoRedoDepth == 0 && e.OldRhinoObject is not null && e.NewRhinoObject is not null)
-            NotifyIfNonNativeHistoryJustBroke(e.OldRhinoObject, e.NewRhinoObject);
-
         MarkParentDirty(e.Document.RuntimeSerialNumber, e.ObjectId, _undoRedoDepth > 0);
-    }
-
-    private static void NotifyIfNonNativeHistoryJustBroke(RhinoObject oldObj, RhinoObject newObj)
-    {
-        try
-        {
-            var handlers = SnapshotHandlers();
-            foreach (var h in handlers)
-            {
-                if (!h.HandlesObject(oldObj) || h.UsesNativeHistory(oldObj))
-                    continue;
-
-                if (!h.HasBrokenNonNativeHistory(oldObj) && h.HasBrokenNonNativeHistory(newObj))
-                {
-                    RhinoApp.WriteLine("FreeformAlign: Direct edit broke Align history on 1 object. (Undo to restore history.)");
-                    break;
-                }
-            }
-        }
-        catch
-        {
-            // Never throw out of RhinoDoc.ReplaceRhinoObject.
-        }
     }
 
     private static void OnUndeleteRhinoObject(object? sender, RhinoObjectEventArgs e)
@@ -676,16 +650,10 @@ public static class BlendHistoryManager
                 if (h.UsesNativeHistory(rhObj) && !rhObj.HasHistoryRecord())
                     continue;
 
-                if (!h.UsesNativeHistory(rhObj) && h.HasBrokenNonNativeHistory(rhObj))
-                    continue;
-
                 if (h.TryGetParentIds(rhObj, out var parentIds) && parentIds.Count > 0)
                     trackedEntries.Add((id, h, parentIds));
             }
         }
-
-        if (trackedEntries.Count == 0)
-            return;
 
         var frontier = new HashSet<Guid>(initialChangedParents);
         var updatedIds = alreadyReplayed is not null
@@ -697,6 +665,59 @@ public static class BlendHistoryManager
         _isUpdating = true;
         try
         {
+            // Phase 0: Live In-Place self-edit re-alignment (Alias-style Sculpt with Live Align).
+            // Handles Move/Gumball, PointsOn, Rebuild, ChangeDegree on In-Place Align / Symmetry Align objects
+            // (including objects with zero document parents such as World XZ Symmetry Align).
+            foreach (Guid editedId in initialChangedParents)
+            {
+                if (editedId == Guid.Empty ||
+                    editedId == activeEditedId ||
+                    editedId == activeEditedBlendId ||
+                    editedId == activeEditedCurveId ||
+                    updatedIds.Contains(editedId))
+                {
+                    continue;
+                }
+
+                var editedObj = doc.Objects.FindId(editedId);
+                if (editedObj is null || editedObj.IsLocked)
+                    continue;
+
+                var editedLayer = doc.Layers.FindIndex(editedObj.Attributes.LayerIndex);
+                if (editedLayer is { IsLocked: true })
+                    continue;
+
+                foreach (var h in handlers)
+                {
+                    if (!h.IsAutoUpdateEnabled(editedObj) || h.UsesNativeHistory(editedObj))
+                        continue;
+
+                    if (undoSerial == 0)
+                        undoSerial = doc.BeginUndoRecord("Update FreeformBlend History");
+
+                    bool selfUpdated = false;
+                    try
+                    {
+                        selfUpdated = h.TryUpdateForSelfEdit(doc, editedObj);
+                    }
+                    catch
+                    {
+                        // Isolate failing handlers so remaining updates still run cleanly.
+                    }
+
+                    if (selfUpdated)
+                    {
+                        updatedIds.Add(editedId);
+                        actuallyUpdatedCount++;
+                        frontier.Add(editedId);
+                        break;
+                    }
+                }
+            }
+
+            if (trackedEntries.Count == 0)
+                return;
+
             for (int depth = 0; depth < MaxCascadeDepth && frontier.Count > 0; depth++)
             {
                 var nextFrontier = new HashSet<Guid>();
