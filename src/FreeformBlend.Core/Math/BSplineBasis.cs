@@ -530,10 +530,32 @@ public static class BSplineBasis
         double fairingWeight = 0.0,
         double autoD3Weight = 0.0)
     {
+        var knots = CreateClampedUniformKnots(degree, spans);
+        return FitCurvePinnedEnds(parameters, targetPoints, degree, knots, fairingWeight, autoD3Weight);
+    }
+
+    /// <summary>
+    /// Fits a clamped B-Spline curve with an arbitrary clamped knot vector to sampled 3D points,
+    /// pinning the first and last control points exactly to targetPoints[0] and targetPoints[^1].
+    /// </summary>
+    public static Vec3[] FitCurvePinnedEnds(
+        double[] parameters,
+        Vec3[] targetPoints,
+        int degree,
+        double[] knots,
+        double fairingWeight = 0.0,
+        double autoD3Weight = 0.0)
+    {
+        ArgumentNullException.ThrowIfNull(knots);
         if (parameters.Length != targetPoints.Length || parameters.Length < 2)
             throw new ArgumentException("Parameters and targetPoints must have identical length >= 2.");
+        if (degree < 1)
+            throw new ArgumentOutOfRangeException(nameof(degree));
 
-        int nCtrl = degree + spans;
+        int nCtrl = knots.Length - degree - 1;
+        if (nCtrl <= degree)
+            throw new ArgumentException("Invalid knot vector length for the specified degree.", nameof(knots));
+
         var ctrl = new Vec3[nCtrl];
         ctrl[0] = targetPoints[0];
         ctrl[nCtrl - 1] = targetPoints[^1];
@@ -541,7 +563,6 @@ public static class BSplineBasis
         if (nCtrl == 2)
             return ctrl;
 
-        var knots = CreateClampedUniformKnots(degree, spans);
         int freeCount = nCtrl - 2;
         var ata = new double[freeCount, freeCount];
         var atb = new double[freeCount, 3];
@@ -755,6 +776,28 @@ public static class BSplineBasis
         c31 = degree >= 3 ? ders[3, 1] : 0.0;
         c32 = degree >= 3 ? ders[3, 2] : 0.0;
         c33 = degree >= 3 ? ders[3, 3] : 0.0;
+    }
+
+    /// <summary>
+    /// Evaluates normalized inward boundary basis derivative coefficients at the upper boundary u = clampedKnots[nCtrl]
+    /// up to 2nd order for an arbitrary clamped knot vector:
+    ///   -C'(1)  = c11 * (P_{n-2} - P_{n-1})
+    ///    C''(1) = c21 * (P_{n-2} - P_{n-1}) + c22 * (P_{n-3} - P_{n-1})
+    /// Matching the exact inward sign conventions of <see cref="EvaluateStartDerivativeCoefficients"/>.
+    /// </summary>
+    public static void EvaluateEndDerivativeCoefficients(
+        int controlPointCount,
+        int degree,
+        double[] clampedKnots,
+        out double c11,
+        out double c21,
+        out double c22)
+    {
+        int spanEnd = FindSpan(controlPointCount, degree, clampedKnots, clampedKnots[controlPointCount]);
+        var ders = EvaluateBasisDerivatives(spanEnd, clampedKnots[controlPointCount], degree, clampedKnots, 2);
+        c11 = degree >= 1 ? -ders[1, degree - 1] : 0.0;
+        c21 = degree >= 2 ? ders[2, degree - 1] : 0.0;
+        c22 = degree >= 2 ? ders[2, degree - 2] : 0.0;
     }
 
     /// <summary>

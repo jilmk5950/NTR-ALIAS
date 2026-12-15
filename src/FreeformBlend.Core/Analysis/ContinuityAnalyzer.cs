@@ -1,4 +1,5 @@
 using System;
+using FreeformBlend.Core.Align;
 using FreeformBlend.Core.Math;
 using FreeformBlend.Core.Models;
 
@@ -18,6 +19,24 @@ public static class ContinuityAnalyzer
         var m1 = AnalyzeBoundary(surface, side1Samples, vParam: 0.0, vInwardSign: 1.0);
         var m2 = AnalyzeBoundary(surface, side2Samples, vParam: 1.0, vInwardSign: -1.0);
         return (m1, m2);
+    }
+
+    /// <summary>
+    /// Evaluates G0/G1/G2/G3 continuity deviations along a single natural boundary of a B-Spline surface.
+    /// </summary>
+    public static BoundaryContinuityMetrics AnalyzeSingleBoundary(
+        BSplineSurfaceData surface,
+        EdgeSample[] samples,
+        SurfaceBoundarySide side)
+    {
+        ArgumentNullException.ThrowIfNull(surface);
+        ArgumentNullException.ThrowIfNull(samples);
+
+        if (samples.Length == 0)
+            return new BoundaryContinuityMetrics();
+
+        var canonical = AlignCanonicalizer.ToCanonical(surface, side, out _);
+        return AnalyzeBoundary(canonical, samples, vParam: 0.0, vInwardSign: 1.0);
     }
 
     private static BoundaryContinuityMetrics AnalyzeBoundary(

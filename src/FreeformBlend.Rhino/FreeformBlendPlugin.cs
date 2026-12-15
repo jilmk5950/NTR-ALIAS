@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using FreeformBlend.Core.Align;
 using FreeformBlend.Core.Models;
 using FreeformBlend.Core.Solver;
+using FreeformBlend.Core.Square;
 using FreeformBlend.Rhino.Interaction;
 using FreeformBlend.Rhino.Persistence;
 using FreeformBlend.Rhino.Shared;
@@ -35,6 +36,7 @@ public sealed class FreeformBlendPlugin : PlugIn
         BlendHistoryManager.RegisterHandler(new AlignHistoryHandler());
         BlendHistoryManager.RegisterHandler(new CurveAlignHistoryHandler());
         BlendHistoryManager.RegisterHandler(new SymmetryAlignHistoryHandler());
+        BlendHistoryManager.RegisterHandler(new SquareHistoryHandler());
         BlendHistoryManager.Start();
         return LoadReturnCode.Success;
     }
@@ -408,5 +410,117 @@ public sealed class FreeformBlendPlugin : PlugIn
         Settings.SetInteger("SymAlignPref.ModifyMode", (int)p.ModifyMode);
         Settings.SetInteger("SymAlignPref.ContinuityCheck", (int)p.ContinuityCheck);
         Settings.SetBool("SymAlignPref.MakeNonRational", p.MakeNonRational);
+    }
+
+    /// <summary>
+    /// Applies persisted Freeform Square Control Options and tool defaults to a newly created SquareDefinition,
+    /// clamping per-edge continuity to G0 when a boundary has no support surface.
+    /// </summary>
+    public void ApplySquareUserPreferences(SquareDefinition def, bool[]? edgeHasSurface = null)
+    {
+        def.AutoUpdateHistory = Settings.GetBool("SquarePref.AutoUpdateHistory", def.AutoUpdateHistory);
+        def.ShowControlPolygon = Settings.GetBool("SquarePref.ShowControlPolygon", def.ShowControlPolygon);
+        def.ShowContinuityLabels = Settings.GetBool("SquarePref.ShowContinuityLabels", def.ShowContinuityLabels);
+        def.ShowDeviationComb = Settings.GetBool("SquarePref.ShowDeviationComb", def.ShowDeviationComb);
+        def.CombScale = System.Math.Clamp(Settings.GetDouble("SquarePref.CombScale", def.CombScale), 0.0, 10.0);
+        def.G2Metric = (G2MetricMode)System.Math.Clamp(Settings.GetInteger("SquarePref.G2Metric", (int)def.G2Metric), 0, 1);
+        def.DragUpdate = (DragUpdateMode)System.Math.Clamp(Settings.GetInteger("SquarePref.DragUpdate", (int)def.DragUpdate), 0, 2);
+        def.DragSensitivity = System.Math.Clamp(Settings.GetDouble("SquarePref.DragSensitivity", def.DragSensitivity), 0.0, 100.0);
+
+        if (!Settings.GetBool("SquarePref.HasSavedOptions", false))
+            return;
+
+        var p = def.Parameters;
+        for (int i = 0; i < 4; i++)
+        {
+            bool hasSurf = edgeHasSurface is not null && i < edgeHasSurface.Length
+                ? edgeHasSurface[i]
+                : def.EdgeHasSupportSurface(i);
+            var savedCont = (SquareEdgeContinuity)System.Math.Clamp(
+                Settings.GetInteger($"SquarePref.Edge{i + 1}Continuity", (int)p.GetEdge(i).Continuity), 0, 3);
+            var effCont = SquareParameters.ResolveEffectiveContinuity(savedCont, hasSurf);
+            var existing = p.GetEdge(i);
+            p = p.WithEdge(i, existing with
+            {
+                Continuity = effCont,
+                Collinear = Settings.GetBool($"SquarePref.Edge{i + 1}Collinear", existing.Collinear),
+                Rebuild = Settings.GetBool($"SquarePref.Edge{i + 1}Rebuild", existing.Rebuild)
+            });
+        }
+
+        def.Parameters = p with
+        {
+            BlendType = (SquareBlendType)System.Math.Clamp(
+                Settings.GetInteger("SquarePref.BlendType", (int)SquareBlendType.Linear), 0, 1),
+            Blend13 = System.Math.Clamp(Settings.GetDouble("SquarePref.Blend13", p.Blend13), 0.0, 1.0),
+            Blend24 = System.Math.Clamp(Settings.GetDouble("SquarePref.Blend24", p.Blend24), 0.0, 1.0),
+            Influence13 = System.Math.Clamp(Settings.GetDouble("SquarePref.Influence13", 1.0), 0.0, 1.0),
+            Influence24 = System.Math.Clamp(Settings.GetDouble("SquarePref.Influence24", 1.0), 0.0, 1.0),
+            FairingWeight = System.Math.Clamp(Settings.GetDouble("SquarePref.FairingWeight", p.FairingWeight), 0.0, 1.0),
+            ExplicitControl = Settings.GetBool("SquarePref.ExplicitControlV2", false),
+            MaxNewSpans = System.Math.Clamp(Settings.GetInteger("SquarePref.MaxNewSpans", 10), 0, 20),
+            InsertAtMidpoint = Settings.GetBool("SquarePref.InsertAtMidpoint", true),
+            ContinuityCheck = (AlignContinuityCheckType)System.Math.Clamp(
+                Settings.GetInteger("SquarePref.ContinuityCheck", (int)p.ContinuityCheck), 0, 3)
+        };
+    }
+
+    /// <summary>
+    /// Persists only Freeform Square Control Options preferences (used when committing Query Edit sessions).
+    /// </summary>
+    public void SaveSquareControlOptionsPreferences(SquareDefinition def)
+    {
+        Settings.SetBool("SquarePref.AutoUpdateHistory", def.AutoUpdateHistory);
+        Settings.SetBool("SquarePref.ShowControlPolygon", def.ShowControlPolygon);
+        Settings.SetBool("SquarePref.ShowContinuityLabels", def.ShowContinuityLabels);
+        Settings.SetBool("SquarePref.ShowDeviationComb", def.ShowDeviationComb);
+        Settings.SetDouble("SquarePref.CombScale", System.Math.Clamp(def.CombScale, 0.0, 10.0));
+        Settings.SetInteger("SquarePref.G2Metric", (int)def.G2Metric);
+        Settings.SetInteger("SquarePref.DragUpdate", (int)def.DragUpdate);
+        Settings.SetDouble("SquarePref.DragSensitivity", System.Math.Clamp(def.DragSensitivity, 0.0, 100.0));
+    }
+
+    /// <summary>
+    /// Persists reusable Freeform Square tool options and Control Options preferences across sessions.
+    /// Continuity is only persisted for edges backed by a support surface so curve-only edges do not downgrade defaults.
+    /// </summary>
+    public void SaveSquareUserPreferences(
+        SquareDefinition def,
+        bool markToolOptionsSaved = true,
+        bool[]? edgeHasSurface = null)
+    {
+        Settings.SetBool("SquarePref.HasSavedOptions", markToolOptionsSaved);
+        SaveSquareControlOptionsPreferences(def);
+
+        var p = def.Parameters;
+        for (int i = 0; i < 4; i++)
+        {
+            bool hasSurf = edgeHasSurface is null || (i < edgeHasSurface.Length && edgeHasSurface[i]);
+            var edge = p.GetEdge(i);
+            if (hasSurf || !markToolOptionsSaved)
+                Settings.SetInteger($"SquarePref.Edge{i + 1}Continuity", (int)edge.Continuity);
+            Settings.SetBool($"SquarePref.Edge{i + 1}Collinear", edge.Collinear);
+            Settings.SetBool($"SquarePref.Edge{i + 1}Rebuild", edge.Rebuild);
+        }
+
+        Settings.SetInteger("SquarePref.BlendType", (int)p.BlendType);
+        Settings.SetDouble("SquarePref.Blend13", System.Math.Clamp(p.Blend13, 0.0, 1.0));
+        Settings.SetDouble("SquarePref.Blend24", System.Math.Clamp(p.Blend24, 0.0, 1.0));
+        Settings.SetDouble("SquarePref.Influence13", System.Math.Clamp(p.Influence13, 0.0, 1.0));
+        Settings.SetDouble("SquarePref.Influence24", System.Math.Clamp(p.Influence24, 0.0, 1.0));
+        Settings.SetDouble("SquarePref.FairingWeight", System.Math.Clamp(p.FairingWeight, 0.0, 1.0));
+        Settings.SetBool("SquarePref.ExplicitControlV2", p.ExplicitControl);
+        Settings.SetInteger("SquarePref.MaxNewSpans", System.Math.Clamp(p.MaxNewSpans, 0, 20));
+        Settings.SetBool("SquarePref.InsertAtMidpoint", p.InsertAtMidpoint);
+        Settings.SetInteger("SquarePref.ContinuityCheck", (int)p.ContinuityCheck);
+    }
+
+    /// <summary>
+    /// Restores all persisted Freeform Square preferences to factory defaults.
+    /// </summary>
+    public void ResetSquareUserPreferences()
+    {
+        var defaults = new SquareDefinition();
+        SaveSquareUserPreferences(defaults, markToolOptionsSaved: false);
     }
 }
