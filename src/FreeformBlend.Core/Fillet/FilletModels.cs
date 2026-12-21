@@ -21,7 +21,7 @@ public enum FilletConstructionType
 }
 
 /// <summary>
-/// Alias 2026 Surface Fillet cross-section profile continuity type (Phase 1).
+/// Alias 2026 Surface Fillet cross-section profile continuity type.
 /// </summary>
 public enum FilletSectionType
 {
@@ -29,7 +29,8 @@ public enum FilletSectionType
     G1Circular = 1,
     G1Tangent = 2,
     G2Curvature = 3,
-    G3Curvature = 4
+    G3Curvature = 4,
+    G2CurvatureArc = 5
 }
 
 /// <summary>
@@ -65,7 +66,10 @@ public enum FilletSpecifyMode
     ChordalLength = 3,
 
     /// <summary>Straight-line distance along each surface tangent from the theoretical intersection to the contact line.</summary>
-    TangentLength = 4
+    TangentLength = 4,
+
+    /// <summary>Both Tangent Offset (Size) and Center Radius are specified simultaneously; Form Factor is solved automatically.</summary>
+    Both = 5
 }
 
 /// <summary>
@@ -95,6 +99,9 @@ public sealed record FilletParameters
 
     /// <summary>Primary fillet size (Radius, Tangent Offset, Center Radius, Chordal Length, or Tangent Length).</summary>
     public double Size { get; init; } = 5.0;
+
+    /// <summary>Target cross-section center radius used when SpecifyMode is <see cref="FilletSpecifyMode.Both"/>.</summary>
+    public double CenterRadius { get; init; } = 3.5;
 
     /// <summary>Alias Form Factor in [0.1, 2.0] (1.0 = equal hull spacing; lower = sharper, higher = flatter).</summary>
     public double FormFactor { get; init; } = 1.0;
@@ -162,9 +169,12 @@ public sealed record FilletParameters
                     ? FilletSpecifyMode.ChordalLength
                     : FilletSpecifyMode.TangentOffset;
 
-            return SpecifyMode == FilletSpecifyMode.CenterRadius
-                ? FilletSpecifyMode.CenterRadius
-                : FilletSpecifyMode.TangentOffset;
+            return SpecifyMode switch
+            {
+                FilletSpecifyMode.CenterRadius => FilletSpecifyMode.CenterRadius,
+                FilletSpecifyMode.Both => FilletSpecifyMode.Both,
+                _ => FilletSpecifyMode.TangentOffset
+            };
         }
 
         // ArcChord or ExistingTheoretical: width-driven via ChordalLength or TangentLength.
@@ -174,10 +184,22 @@ public sealed record FilletParameters
     }
 
     /// <summary>
-    /// Returns true when Form Factor applies to the current section type (G1 Tangent, G2, G3).
+    /// Returns true when Form Factor applies to the current section type (G1 Tangent, G2, G3, G2 Curvature/Arc).
     /// </summary>
     public bool SupportsFormFactor =>
-        SectionType is FilletSectionType.G1Tangent or FilletSectionType.G2Curvature or FilletSectionType.G3Curvature;
+        SectionType is FilletSectionType.G1Tangent
+            or FilletSectionType.G2Curvature
+            or FilletSectionType.G3Curvature
+            or FilletSectionType.G2CurvatureArc;
+
+    /// <summary>
+    /// Returns true when Radius construction with a Form-Factor section uses Specify = Both
+    /// (simultaneous Tangent Offset + Center Radius driving an automatically solved Form Factor).
+    /// </summary>
+    public bool IsBothSpecifyActive =>
+        ConstructionType == FilletConstructionType.Radius
+        && SupportsFormFactor
+        && ResolveEffectiveSpecify() == FilletSpecifyMode.Both;
 
     /// <summary>
     /// Returns true when asymmetric Lead hull weighting applies to the current section type (G1 Tangent, G2, G3).
@@ -200,7 +222,7 @@ public sealed record FilletParameters
             FilletSectionType.G0Chamfer => (ContinuityOrder.G0, ContinuityOrder.G0),
             FilletSectionType.G1Circular => (ContinuityOrder.G1, ContinuityOrder.G1),
             FilletSectionType.G1Tangent => (ContinuityOrder.G1, ContinuityOrder.G1),
-            FilletSectionType.G2Curvature => CurvatureSides switch
+            FilletSectionType.G2Curvature or FilletSectionType.G2CurvatureArc => CurvatureSides switch
             {
                 FilletCurvatureSides.Side1 => (ContinuityOrder.G2, ContinuityOrder.G0),
                 FilletCurvatureSides.Side2 => (ContinuityOrder.G0, ContinuityOrder.G2),
@@ -223,6 +245,12 @@ public sealed record FilletParameters
     {
         if (SectionType == FilletSectionType.G1Circular)
             return 5;
+
+        if (SectionType == FilletSectionType.G2CurvatureArc)
+        {
+            int arcSpans = ExplicitControl ? System.Math.Max(1, VSpans) : 3;
+            return System.Math.Max(arcSpans > 1 ? 5 : 7, 8 - arcSpans);
+        }
 
         var (c1, c2) = ResolveSideContinuities();
         int minCps = ((int)c1 + 1) + ((int)c2 + 1);
@@ -282,8 +310,20 @@ public sealed class FilletSolveResult
     /// <summary>Normalized U location in [0, 1] where <see cref="MeasuredMinRadius"/> occurs.</summary>
     public double MeasuredMinRadiusU { get; init; }
 
-    /// <summary>Actual Form Factor used (may be elevated by Use Minimum Radius protection).</summary>
+    /// <summary>Actual Form Factor used (may be elevated by Use Minimum Radius or solved automatically in Both mode).</summary>
     public double EffectiveFormFactor { get; init; } = 1.0;
+
+    /// <summary>Measured cross-section curvature radius at the section center (u = 0.5, center V).</summary>
+    public double MeasuredCenterRadius { get; init; }
+
+    /// <summary>True unless Specify = Both requested a CenterRadius outside the reachable Form Factor range.</summary>
+    public bool CenterRadiusAchieved { get; init; } = true;
+
+    /// <summary>Minimum reachable center radius across the valid Form Factor range in Specify = Both mode.</summary>
+    public double ReachableMinCenterRadius { get; init; }
+
+    /// <summary>Maximum reachable center radius across the valid Form Factor range in Specify = Both mode.</summary>
+    public double ReachableMaxCenterRadius { get; init; }
 
     /// <summary>True when Use Minimum Radius automatically increased Form Factor.</summary>
     public bool MinRadiusAdjusted { get; init; }

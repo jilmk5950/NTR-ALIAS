@@ -169,6 +169,13 @@ public static class FilletSectionSolver
         if (stations.Count < 2)
             throw new ArgumentException("At least 2 rail stations are required to solve a fillet.", nameof(stations));
 
+        if (parameters.IsBothSpecifyActive)
+        {
+            return SolveBothSpecify(
+                stations, parameters, mergedStations, perPatchInputs, positionTolerance,
+                side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd);
+        }
+
         double baseFF = System.Math.Clamp(parameters.FormFactor, 0.1, 2.0);
         var initial = SolveForFormFactor(
             stations, parameters, baseFF, mergedStations, perPatchInputs, positionTolerance,
@@ -354,6 +361,33 @@ public static class FilletSectionSolver
             return EvaluateDegree5BezierMidpointRadius(cvs);
         }
 
+        if (parameters.SectionType == FilletSectionType.G2CurvatureArc)
+        {
+            var (c1Order, c2Order) = parameters.ResolveSideContinuities();
+            int c1 = st.Side1Sample.HasSurface ? (int)c1Order : 0;
+            int c2 = st.Side2Sample.HasSurface ? (int)c2Order : 0;
+            double ffArc = System.Math.Clamp(parameters.FormFactor, 0.02, 8.0);
+            double leadArc = System.Math.Clamp(parameters.Lead, 0.2, 5.0);
+
+            if (ShouldUseG2ArcTripleKnotLayout(parameters, c1, c2))
+            {
+                var layout = BuildG2ArcTripleKnotLayout(st, c1, c2, ffArc, leadArc);
+                var cvs = ComputeG2CurvatureArcTripleKnotSectionCvs(
+                    st, st.Side1Sample.CrossTangent, st.Side2Sample.CrossTangent,
+                    c1, c2, layout, ffArc, leadArc, planarNormal: null);
+                double vMid = 0.5 * (layout.VArcStart + layout.VArcEnd);
+                return EvaluateBSplineCurveRadiusAt(cvs, layout.VDegree, layout.VKnots, vMid);
+            }
+
+            ResolveG2ArcUniformVStructure(parameters, out int vDeg, out int vSpans, out double[] vKnots);
+            int vCount = vDeg + vSpans;
+            BSplineBasis.EvaluateStartDerivativeCoefficients(vCount, vDeg, vKnots, out double b11, out _, out double b22);
+            var uniformCvs = ComputeG2CurvatureArcSectionCvs(
+                st, st.Side1Sample.CrossTangent, st.Side2Sample.CrossTangent,
+                c1, c2, vDeg, vSpans, vKnots, b11, b22, ffArc, leadArc, planarNormal: null);
+            return EvaluateBSplineCurveRadiusAt(uniformCvs, vDeg, vKnots, 0.5);
+        }
+
         if (parameters.SectionType == FilletSectionType.G0Chamfer && parameters.CrownMode == CrownMode.Off)
         {
             return double.PositiveInfinity;
@@ -408,6 +442,13 @@ public static class FilletSectionSolver
         {
             return SolveCircularDegree5(
                 stations, parameters, mergedStations, positionTolerance,
+                side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd);
+        }
+
+        if (parameters.SectionType == FilletSectionType.G2CurvatureArc)
+        {
+            return SolveG2CurvatureArc(
+                stations, parameters, effectiveFormFactor, mergedStations, perPatchInputs, positionTolerance,
                 side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd);
         }
 
@@ -968,6 +1009,7 @@ public static class FilletSectionSolver
         }
 
         double minRadius = MeasureMinimumSectionRadiusAcrossPatches(patches, out double minRadiusU);
+        double centerRadius = MeasureSectionCenterRadiusAcrossPatches(patches);
         var primary = patches[0];
 
         return new FilletSolveResult
@@ -983,6 +1025,7 @@ public static class FilletSectionSolver
             InterPatchMetrics = interMetrics,
             MeasuredMinRadius = minRadius,
             MeasuredMinRadiusU = minRadiusU,
+            MeasuredCenterRadius = centerRadius,
             EffectiveFormFactor = effectiveFormFactor,
             MinRadiusAdjusted = false,
             MinRadiusAchieved = true
@@ -1133,6 +1176,2108 @@ public static class FilletSectionSolver
         return new[] { b0, b1, b2, b3, b4, b5 };
     }
 
+    private sealed class G2ArcTripleKnotLayout
+    {
+        public required int VDegree { get; init; }
+        public required int VCount { get; init; }
+        public required int VSpans { get; init; }
+        public required double[] VKnots { get; init; }
+        public required int ArcStartCtrl { get; init; }
+        public required double VArcStart { get; init; }
+        public required double VArcEnd { get; init; }
+        public required double[,] ArcBezierToBSpline { get; init; }
+        public required double B11Side1 { get; init; }
+        public required double B21Side1 { get; init; }
+        public required double B22Side1 { get; init; }
+        public required double B11Side2 { get; init; }
+        public required double B21Side2 { get; init; }
+        public required double B22Side2 { get; init; }
+    }
+
+    private static bool ShouldUseG2ArcTripleKnotLayout(FilletParameters parameters, int c1, int c2)
+    {
+        bool hasS1 = c1 >= 2;
+        bool hasS2 = c2 >= 2;
+        if (!hasS1 && !hasS2)
+            return false;
+
+        if (!parameters.ExplicitControl)
+            return true;
+
+        int naturalSpans = (hasS1 ? 1 : 0) + 1 + (hasS2 ? 1 : 0);
+        return parameters.VSpans == naturalSpans;
+    }
+
+    private static void ResolveG2ArcUniformVStructure(
+        FilletParameters parameters,
+        out int vDeg,
+        out int vSpans,
+        out double[] vKnots)
+    {
+        vSpans = parameters.ExplicitControl ? System.Math.Clamp(parameters.VSpans, 1, 8) : 1;
+        int minVDeg = System.Math.Max(vSpans > 1 ? 5 : 7, 8 - vSpans);
+        vDeg = parameters.ExplicitControl
+            ? System.Math.Clamp(System.Math.Max(parameters.VDegree, minVDeg), minVDeg, 9)
+            : minVDeg;
+        vKnots = BSplineBasis.CreateClampedUniformKnots(vDeg, vSpans);
+    }
+
+    private static FilletSolveResult SolveG2CurvatureArc(
+        IReadOnlyList<FilletRailStation> stations,
+        FilletParameters parameters,
+        double effectiveFormFactor,
+        IReadOnlyList<MultiPatchStation>? mergedStations,
+        IReadOnlyList<(EdgeBoundaryInput Side1, EdgeBoundaryInput Side2)>? perPatchInputs,
+        double positionTolerance,
+        Vec3? side1AdjStart,
+        Vec3? side1AdjEnd,
+        Vec3? side2AdjStart,
+        Vec3? side2AdjEnd)
+    {
+        if (parameters.OutputType == BlendOutputType.MultipleSurfaces)
+        {
+            if (parameters.InteriorFlow != InteriorFlowMode.Free &&
+                ((perPatchInputs is { Count: > 1 }) || (mergedStations is { Count: > 2 })))
+            {
+                return SolveG2CurvatureArcMultiPatchExplicit(
+                    stations, parameters, effectiveFormFactor, mergedStations, perPatchInputs, positionTolerance,
+                    side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd);
+            }
+
+            if (mergedStations is { Count: > 2 })
+            {
+                int segmentCount = mergedStations.Count - 1;
+                BSplineSurfaceData unified = FitG2CurvatureArcSegment(
+                    stations, parameters, effectiveFormFactor, positionTolerance,
+                    side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd,
+                    parameters.StartFlow, parameters.EndFlow,
+                    minUSpans: segmentCount,
+                    out var m1, out var m2);
+
+                return FinalizeG2CurvatureArcResult(
+                    unified, m1, m2, parameters, effectiveFormFactor, mergedStations);
+            }
+        }
+
+        BSplineSurfaceData surface = FitG2CurvatureArcSegment(
+            stations, parameters, effectiveFormFactor, positionTolerance,
+            side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd,
+            parameters.StartFlow, parameters.EndFlow,
+            minUSpans: 1,
+            out var side1Metrics, out var side2Metrics);
+
+        return FinalizeG2CurvatureArcResult(
+            surface, side1Metrics, side2Metrics, parameters, effectiveFormFactor, mergedStations: null);
+    }
+
+    private static FilletSolveResult SolveG2CurvatureArcMultiPatchExplicit(
+        IReadOnlyList<FilletRailStation> stations,
+        FilletParameters parameters,
+        double effectiveFormFactor,
+        IReadOnlyList<MultiPatchStation>? mergedStations,
+        IReadOnlyList<(EdgeBoundaryInput Side1, EdgeBoundaryInput Side2)>? perPatchInputs,
+        double positionTolerance,
+        Vec3? side1AdjStart,
+        Vec3? side1AdjEnd,
+        Vec3? side2AdjStart,
+        Vec3? side2AdjEnd)
+    {
+        int patchCount = perPatchInputs is { Count: > 1 }
+            ? perPatchInputs.Count
+            : mergedStations!.Count - 1;
+
+        EdgeAlignMode interiorAlign = parameters.InteriorFlow switch
+        {
+            InteriorFlowMode.Edge => EdgeAlignMode.Edge,
+            InteriorFlowMode.Connect => EdgeAlignMode.ConnectEnds,
+            InteriorFlowMode.Perpendicular => EdgeAlignMode.Perpendicular,
+            _ => EdgeAlignMode.Default
+        };
+
+        bool hasStations = mergedStations is not null && mergedStations.Count == patchCount + 1;
+        var rawPatches = new List<BSplineSurfaceData>(patchCount);
+        var patchSideSamples = new List<(EdgeSample[] Side1, EdgeSample[] Side2)>(patchCount);
+
+        for (int k = 0; k < patchCount; k++)
+        {
+            double u0 = hasStations ? 0.5 * (mergedStations![k].U1 + mergedStations[k].U2) : (double)k / patchCount;
+            double u1 = hasStations ? 0.5 * (mergedStations![k + 1].U1 + mergedStations[k + 1].U2) : (double)(k + 1) / patchCount;
+
+            List<FilletRailStation> subStations;
+            Vec3? a1Start = k == 0 ? side1AdjStart : null;
+            Vec3? a1End = k == patchCount - 1 ? side1AdjEnd : null;
+            Vec3? a2Start = k == 0 ? side2AdjStart : null;
+            Vec3? a2End = k == patchCount - 1 ? side2AdjEnd : null;
+
+            if (perPatchInputs is { Count: > 1 } && k < perPatchInputs.Count)
+            {
+                var (subIn1, subIn2) = perPatchInputs[k];
+                subStations = BuildSubStationsFromInputs(stations, subIn1.Samples, subIn2.Samples, u0, u1);
+                if (subIn1.AdjacentStartTangent.HasValue) a1Start = subIn1.AdjacentStartTangent;
+                if (subIn1.AdjacentEndTangent.HasValue) a1End = subIn1.AdjacentEndTangent;
+                if (subIn2.AdjacentStartTangent.HasValue) a2Start = subIn2.AdjacentStartTangent;
+                if (subIn2.AdjacentEndTangent.HasValue) a2End = subIn2.AdjacentEndTangent;
+            }
+            else
+            {
+                subStations = SliceRailStationsForSegment(stations, u0, u1);
+            }
+
+            EdgeAlignMode segStart = k == 0 ? parameters.StartFlow : interiorAlign;
+            EdgeAlignMode segEnd = k == patchCount - 1 ? parameters.EndFlow : interiorAlign;
+
+            var patchParams = parameters.BezierSurfaces && parameters.ExplicitControl
+                ? parameters with { USpans = 1 }
+                : parameters;
+
+            var patch = FitG2CurvatureArcSegment(
+                subStations, patchParams, effectiveFormFactor, positionTolerance,
+                a1Start, a1End, a2Start, a2End,
+                segStart, segEnd,
+                minUSpans: 1,
+                out _, out _);
+
+            var s1Arr = new EdgeSample[subStations.Count];
+            var s2Arr = new EdgeSample[subStations.Count];
+            for (int i = 0; i < subStations.Count; i++)
+            {
+                s1Arr[i] = subStations[i].Side1Sample;
+                s2Arr[i] = subStations[i].Side2Sample;
+            }
+
+            rawPatches.Add(patch);
+            patchSideSamples.Add((s1Arr, s2Arr));
+        }
+
+        var (c1Order, c2Order) = parameters.ResolveSideContinuities();
+        int c1 = Array.Exists(patchSideSamples[0].Side1, s => s.HasSurface) ? (int)c1Order : 0;
+        int c2 = Array.Exists(patchSideSamples[0].Side2, s => s.HasSurface) ? (int)c2Order : 0;
+        CoupleAdjacentG2ArcPatches(rawPatches, patchSideSamples, c1, c2);
+
+        List<BSplineSurfaceData> finalPatches;
+        if (parameters.BezierSurfaces)
+        {
+            finalPatches = new List<BSplineSurfaceData>(rawPatches.Count);
+            foreach (var p in rawPatches)
+                finalPatches.AddRange(BSplineBasis.DecomposeSurfaceUToBezier(p));
+        }
+        else
+        {
+            finalPatches = rawPatches;
+        }
+
+        var worstS1 = new BoundaryContinuityMetrics();
+        var worstS2 = new BoundaryContinuityMetrics();
+        for (int k = 0; k < rawPatches.Count; k++)
+        {
+            var (m1, m2) = ContinuityAnalyzer.Analyze(rawPatches[k], patchSideSamples[k].Side1, patchSideSamples[k].Side2);
+            worstS1 = CombineWorstMetrics(worstS1, m1);
+            worstS2 = CombineWorstMetrics(worstS2, m2);
+        }
+
+        BoundaryContinuityMetrics? interMetrics = finalPatches.Count > 1
+            ? MeasureInterPatchContinuityRational(finalPatches)
+            : null;
+
+        double minRadius = MeasureMinimumSectionRadiusAcrossPatches(finalPatches, out double minRadiusU);
+        double centerRadius = MeasureSectionCenterRadiusAcrossPatches(finalPatches);
+        var primary = finalPatches[0];
+
+        return new FilletSolveResult
+        {
+            Surface = primary,
+            PatchSurfaces = finalPatches,
+            EffectiveUDegree = primary.UDegree,
+            EffectiveUSpans = primary.USpans,
+            EffectiveVDegree = primary.VDegree,
+            EffectiveVSpans = primary.VSpans,
+            Side1Metrics = worstS1,
+            Side2Metrics = worstS2,
+            InterPatchMetrics = interMetrics,
+            MeasuredMinRadius = minRadius,
+            MeasuredMinRadiusU = minRadiusU,
+            MeasuredCenterRadius = centerRadius,
+            EffectiveFormFactor = effectiveFormFactor,
+            MinRadiusAdjusted = false,
+            MinRadiusAchieved = true
+        };
+    }
+
+    private static List<FilletRailStation> BuildSubStationsFromInputs(
+        IReadOnlyList<FilletRailStation> globalStations,
+        EdgeSample[] subSide1,
+        EdgeSample[] subSide2,
+        double uStart,
+        double uEnd)
+    {
+        int count = System.Math.Min(subSide1.Length, subSide2.Length);
+        var result = new List<FilletRailStation>(count);
+        double span = System.Math.Max(uEnd - uStart, 1e-6);
+
+        for (int i = 0; i < count; i++)
+        {
+            double localU = count > 1 ? (double)i / (count - 1) : 0.0;
+            double globalU = System.Math.Clamp(uStart + localU * span, 0.0, 1.0);
+            var interp = InterpolateRailStation(globalStations, globalU, localU);
+            result.Add(interp with
+            {
+                NormalizedU = localU,
+                Side1Sample = subSide1[i] with { NormalizedU = localU },
+                Side2Sample = subSide2[i] with { NormalizedU = localU }
+            });
+        }
+
+        return result;
+    }
+
+    private static void CoupleAdjacentG2ArcPatches(
+        List<BSplineSurfaceData> patches,
+        List<(EdgeSample[] Side1, EdgeSample[] Side2)> patchSamples,
+        int c1,
+        int c2)
+    {
+        for (int k = 0; k < patches.Count - 1; k++)
+        {
+            var left = patches[k];
+            var right = patches[k + 1];
+            if (left.VCount != right.VCount || left.UCount < 2 || right.UCount < 2)
+                continue;
+
+            int lLast = left.UCount - 1;
+            int vCount = left.VCount;
+            int lastV = vCount - 1;
+
+            Vec3 s1LeftTan = patchSamples[k].Side1[^1].EdgeTangent;
+            Vec3 s1RightTan = patchSamples[k + 1].Side1[0].EdgeTangent;
+            Vec3 s2LeftTan = patchSamples[k].Side2[^1].EdgeTangent;
+            Vec3 s2RightTan = patchSamples[k + 1].Side2[0].EdgeTangent;
+            bool smoothSeam = Vec3.AngleDegrees(s1LeftTan, s1RightTan) <= 5.0
+                && Vec3.AngleDegrees(s2LeftTan, s2RightTan) <= 5.0;
+
+            double uLeftNeighbor = ComputeSingleGreville(lLast - 1, left.UDegree, left.UKnots);
+            double uRightNeighbor = ComputeSingleGreville(1, right.UDegree, right.UKnots);
+
+            for (int j = 0; j < vCount; j++)
+            {
+                Vec3 seamPt = (left.ControlPoints[lLast, j] + right.ControlPoints[0, j]) * 0.5;
+                left.ControlPoints[lLast, j] = seamPt;
+                right.ControlPoints[0, j] = seamPt;
+
+                if (!smoothSeam || j == 0 || j == lastV)
+                    continue;
+
+                Vec3 origL = left.ControlPoints[lLast - 1, j];
+                Vec3 origR = right.ControlPoints[1, j];
+                Vec3 vL = seamPt - origL;
+                Vec3 vR = origR - seamPt;
+                double lenL = vL.Length;
+                double lenR = vR.Length;
+                if (lenL <= 1e-6 || lenR <= 1e-6)
+                    continue;
+
+                Vec3 avgDir = (vL / lenL + vR / lenR).UnitizeOrDefault(vL / lenL);
+                Vec3 targetL = seamPt - avgDir * lenL;
+                Vec3 targetR = seamPt + avgDir * lenR;
+
+                bool side1Row = c1 >= 1 && j <= c1;
+                bool side2Row = c2 >= 1 && j >= lastV - c2;
+                if (side1Row)
+                {
+                    targetL = PreserveNormalHeight(origL, targetL, left.ControlPoints[lLast - 1, 0],
+                        SampleNormalNearU(patchSamples[k].Side1, uLeftNeighbor));
+                    targetR = PreserveNormalHeight(origR, targetR, right.ControlPoints[1, 0],
+                        SampleNormalNearU(patchSamples[k + 1].Side1, uRightNeighbor));
+                }
+                else if (side2Row)
+                {
+                    targetL = PreserveNormalHeight(origL, targetL, left.ControlPoints[lLast - 1, lastV],
+                        SampleNormalNearU(patchSamples[k].Side2, uLeftNeighbor));
+                    targetR = PreserveNormalHeight(origR, targetR, right.ControlPoints[1, lastV],
+                        SampleNormalNearU(patchSamples[k + 1].Side2, uRightNeighbor));
+                }
+
+                left.ControlPoints[lLast - 1, j] = targetL;
+                right.ControlPoints[1, j] = targetR;
+
+                if (side1Row || side2Row)
+                {
+                    double t = lenL / (lenL + lenR);
+                    Vec3 newSeam = targetL + (targetR - targetL) * t;
+                    left.ControlPoints[lLast, j] = newSeam;
+                    right.ControlPoints[0, j] = newSeam;
+                }
+            }
+        }
+    }
+
+    private static Vec3 SampleNormalNearU(EdgeSample[] samples, double u)
+    {
+        if (samples.Length == 0) return Vec3.ZAxis;
+        int idx = System.Math.Clamp((int)System.Math.Round(u * (samples.Length - 1)), 0, samples.Length - 1);
+        return samples[idx].HasSurface ? samples[idx].SurfaceNormal.UnitizeOrDefault(Vec3.ZAxis) : Vec3.ZAxis;
+    }
+
+    private static Vec3 PreserveNormalHeight(Vec3 origPt, Vec3 targetPt, Vec3 boundaryPt, Vec3 unitNormal)
+    {
+        double origH = Vec3.Dot(origPt - boundaryPt, unitNormal);
+        double newH = Vec3.Dot(targetPt - boundaryPt, unitNormal);
+        return targetPt + unitNormal * (origH - newH);
+    }
+
+    private static FilletSolveResult FinalizeG2CurvatureArcResult(
+        BSplineSurfaceData surface,
+        BoundaryContinuityMetrics side1Metrics,
+        BoundaryContinuityMetrics side2Metrics,
+        FilletParameters parameters,
+        double effectiveFormFactor,
+        IReadOnlyList<MultiPatchStation>? mergedStations)
+    {
+        List<BSplineSurfaceData> patches;
+        if (parameters.OutputType == BlendOutputType.MultipleSurfaces && mergedStations is { Count: > 2 })
+        {
+            var splitFracs = new List<double>(mergedStations.Count - 2);
+            for (int k = 1; k < mergedStations.Count - 1; k++)
+                splitFracs.Add(0.5 * (mergedStations[k].U1 + mergedStations[k].U2));
+            patches = BSplineBasis.SplitSurfaceU(surface, splitFracs);
+        }
+        else
+        {
+            patches = new List<BSplineSurfaceData> { surface };
+        }
+
+        if (parameters.BezierSurfaces)
+        {
+            var bezierPatches = new List<BSplineSurfaceData>();
+            foreach (var p in patches)
+                bezierPatches.AddRange(BSplineBasis.DecomposeSurfaceUToBezier(p));
+            patches = bezierPatches;
+        }
+
+        BoundaryContinuityMetrics? interMetrics = patches.Count > 1
+            ? MeasureInterPatchContinuityRational(patches)
+            : null;
+
+        double minRadius = MeasureMinimumSectionRadiusAcrossPatches(patches, out double minRadiusU);
+        double centerRadius = MeasureSectionCenterRadiusAcrossPatches(patches);
+        var primary = patches[0];
+
+        return new FilletSolveResult
+        {
+            Surface = primary,
+            PatchSurfaces = patches,
+            EffectiveUDegree = primary.UDegree,
+            EffectiveUSpans = primary.USpans,
+            EffectiveVDegree = primary.VDegree,
+            EffectiveVSpans = primary.VSpans,
+            Side1Metrics = side1Metrics,
+            Side2Metrics = side2Metrics,
+            InterPatchMetrics = interMetrics,
+            MeasuredMinRadius = minRadius,
+            MeasuredMinRadiusU = minRadiusU,
+            MeasuredCenterRadius = centerRadius,
+            EffectiveFormFactor = effectiveFormFactor,
+            MinRadiusAdjusted = false,
+            MinRadiusAchieved = true
+        };
+    }
+
+    private static BSplineSurfaceData FitG2CurvatureArcSegment(
+        IReadOnlyList<FilletRailStation> stations,
+        FilletParameters parameters,
+        double effectiveFormFactor,
+        double positionTolerance,
+        Vec3? side1AdjStart,
+        Vec3? side1AdjEnd,
+        Vec3? side2AdjStart,
+        Vec3? side2AdjEnd,
+        EdgeAlignMode startAlign,
+        EdgeAlignMode endAlign,
+        int minUSpans,
+        out BoundaryContinuityMetrics side1Metrics,
+        out BoundaryContinuityMetrics side2Metrics)
+    {
+        int n = stations.Count;
+        var uParams = new double[n];
+        var side1Samples = new EdgeSample[n];
+        var side2Samples = new EdgeSample[n];
+
+        for (int i = 0; i < n; i++)
+        {
+            uParams[i] = stations[i].NormalizedU;
+            side1Samples[i] = stations[i].Side1Sample;
+            side2Samples[i] = stations[i].Side2Sample;
+        }
+
+        var side1Input = new EdgeBoundaryInput
+        {
+            Samples = side1Samples,
+            AdjacentStartTangent = side1AdjStart,
+            AdjacentEndTangent = side1AdjEnd
+        };
+        var side2Input = new EdgeBoundaryInput
+        {
+            Samples = side2Samples,
+            AdjacentStartTangent = side2AdjStart,
+            AdjacentEndTangent = side2AdjEnd
+        };
+
+        Vec3[] dir1 = EdgeAligner.ComputeDepartureDirections(side1Input, side2Input, startAlign, endAlign, Vec3.ZAxis);
+        Vec3[] dir2 = EdgeAligner.ComputeDepartureDirections(side2Input, side1Input, startAlign, endAlign, Vec3.ZAxis);
+
+        Vec3? startConnectPlane = startAlign == EdgeAlignMode.ConnectEnds
+            && EdgeAligner.TryComputeConnectPlaneNormal(side1Samples[0], side2Samples[0], out var startPlaneN)
+            ? startPlaneN : null;
+        Vec3? endConnectPlane = endAlign == EdgeAlignMode.ConnectEnds
+            && EdgeAligner.TryComputeConnectPlaneNormal(side1Samples[^1], side2Samples[^1], out var endPlaneN)
+            ? endPlaneN : null;
+
+        var (c1Order, c2Order) = parameters.ResolveSideContinuities();
+        bool s1HasSurf = Array.Exists(side1Samples, s => s.HasSurface);
+        bool s2HasSurf = Array.Exists(side2Samples, s => s.HasSurface);
+        int c1 = s1HasSurf ? (int)c1Order : 0;
+        int c2 = s2HasSurf ? (int)c2Order : 0;
+
+        double ff = System.Math.Clamp(effectiveFormFactor, 0.02, 8.0);
+        double lead = System.Math.Clamp(parameters.Lead, 0.2, 5.0);
+
+        bool useTripleKnot = ShouldUseG2ArcTripleKnotLayout(parameters, c1, c2);
+        G2ArcTripleKnotLayout? tripleLayout = null;
+        int vDeg;
+        int vSpans;
+        int vCount;
+        double[] vKnots;
+        double b11Side1, b21Side1, b22Side1, b31Side1, b32Side1, b33Side1;
+        double b11Side2, b21Side2, b22Side2, b31Side2, b32Side2, b33Side2;
+
+        if (useTripleKnot)
+        {
+            tripleLayout = BuildG2ArcTripleKnotLayout(stations[n / 2], c1, c2, ff, lead);
+            vDeg = tripleLayout.VDegree;
+            vSpans = tripleLayout.VSpans;
+            vCount = tripleLayout.VCount;
+            vKnots = tripleLayout.VKnots;
+            b11Side1 = tripleLayout.B11Side1;
+            b21Side1 = tripleLayout.B21Side1;
+            b22Side1 = tripleLayout.B22Side1;
+            b31Side1 = b32Side1 = b33Side1 = 0.0;
+            b11Side2 = tripleLayout.B11Side2;
+            b21Side2 = tripleLayout.B21Side2;
+            b22Side2 = tripleLayout.B22Side2;
+            b31Side2 = b32Side2 = b33Side2 = 0.0;
+        }
+        else
+        {
+            ResolveG2ArcUniformVStructure(parameters, out vDeg, out vSpans, out vKnots);
+            vCount = vDeg + vSpans;
+            BSplineBasis.EvaluateStartDerivativeCoefficients(
+                vCount, vDeg, vKnots,
+                out b11Side1, out b21Side1, out b22Side1,
+                out b31Side1, out b32Side1, out b33Side1);
+            BSplineBasis.EvaluateEndDerivativeCoefficients(
+                vCount, vDeg, vKnots,
+                out b11Side2, out b21Side2, out b22Side2);
+            b31Side2 = b31Side1;
+            b32Side2 = b32Side1;
+            b33Side2 = b33Side1;
+        }
+
+        var rows = new Vec3[vCount][];
+        for (int j = 0; j < vCount; j++)
+            rows[j] = new Vec3[n];
+
+        for (int i = 0; i < n; i++)
+        {
+            Vec3? slicePlane = i == 0 ? startConnectPlane : (i == n - 1 ? endConnectPlane : null);
+            var cvs = useTripleKnot
+                ? ComputeG2CurvatureArcTripleKnotSectionCvs(
+                    stations[i], dir1[i], dir2[i],
+                    c1, c2, tripleLayout!,
+                    ff, lead, slicePlane)
+                : ComputeG2CurvatureArcSectionCvs(
+                    stations[i], dir1[i], dir2[i],
+                    c1, c2, vDeg, vSpans, vKnots, b11Side1, b22Side1,
+                    ff, lead, slicePlane);
+            for (int j = 0; j < vCount; j++)
+                rows[j][i] = cvs[j];
+        }
+
+        BSplineSurfaceData BuildG2ArcSurface(int uDeg, int uSpans)
+        {
+            var uKnots = BSplineBasis.CreateClampedUniformKnots(uDeg, uSpans);
+            int uCount = uDeg + uSpans;
+
+            var cps = new Vec3[uCount, vCount];
+            for (int j = 0; j < vCount; j++)
+            {
+                Vec3[] fittedRow = BSplineBasis.FitCurvePinnedEnds(uParams, rows[j], uDeg, uKnots);
+                for (int i = 0; i < uCount; i++)
+                    cps[i, j] = fittedRow[i];
+            }
+
+            double normalAutoFairing = ComputeG2ArcNormalAutoFairing(uDeg, uCount);
+            if (c1 >= 1 && s1HasSurf)
+            {
+                SingleSpanBlendSolver.ReMatchSideContinuity(
+                    cps, side1Input, uDeg, uKnots,
+                    isSide2: false, c1, b11Side1, b21Side1, b22Side1, b31Side1, b32Side1, b33Side1,
+                    normalFairingWeight: normalAutoFairing,
+                    startPlaneNormal: startConnectPlane,
+                    endPlaneNormal: endConnectPlane);
+            }
+
+            if (c2 >= 1 && s2HasSurf)
+            {
+                SingleSpanBlendSolver.ReMatchSideContinuity(
+                    cps, side2Input, uDeg, uKnots,
+                    isSide2: true, c2, b11Side2, b21Side2, b22Side2, b31Side2, b32Side2, b33Side2,
+                    normalFairingWeight: normalAutoFairing,
+                    startPlaneNormal: startConnectPlane,
+                    endPlaneNormal: endConnectPlane);
+            }
+
+            var surf = new BSplineSurfaceData
+            {
+                UDegree = uDeg,
+                VDegree = vDeg,
+                UKnots = uKnots,
+                VKnots = vKnots,
+                ControlPoints = cps,
+                Weights = null
+            };
+
+            if (useTripleKnot && parameters.ExplicitControl && parameters.VDegree > vDeg)
+            {
+                int targetVDeg = System.Math.Clamp(parameters.VDegree, vDeg, 9);
+                surf = BSplineBasis.ElevateSurfaceDegreeV(surf, targetVDeg);
+            }
+
+            return surf;
+        }
+
+        return FitG2ArcWithOptionalAutoRefine(
+            BuildG2ArcSurface, side1Samples, side2Samples, c1, c2, parameters, minUSpans, positionTolerance,
+            out side1Metrics, out side2Metrics);
+    }
+
+    private static BSplineSurfaceData FitG2ArcWithOptionalAutoRefine(
+        Func<int, int, BSplineSurfaceData> buildSurface,
+        EdgeSample[] side1Samples,
+        EdgeSample[] side2Samples,
+        int c1,
+        int c2,
+        FilletParameters parameters,
+        int minUSpans,
+        double positionTolerance,
+        out BoundaryContinuityMetrics side1Metrics,
+        out BoundaryContinuityMetrics side2Metrics)
+    {
+        int sampleCount = side1Samples.Length;
+
+        if (parameters.ExplicitControl)
+        {
+            int uDeg = System.Math.Clamp(parameters.UDegree, 1, System.Math.Min(9, sampleCount - 1));
+            int uSpans = System.Math.Clamp(parameters.USpans, 1, SingleSpanBlendSolver.MaxExplicitSpans);
+            if (uDeg + uSpans > sampleCount)
+                uSpans = System.Math.Max(1, sampleCount - uDeg);
+
+            var explicitSurf = buildSurface(uDeg, uSpans);
+            (side1Metrics, side2Metrics) = ContinuityAnalyzer.Analyze(explicitSurf, side1Samples, side2Samples);
+            return explicitSurf;
+        }
+
+        int baseUDeg = System.Math.Clamp(System.Math.Min(5, sampleCount - 1), 1, 5);
+        int clampedMinSpans = System.Math.Clamp(minUSpans, 1, System.Math.Max(1, sampleCount - baseUDeg));
+        var first = buildSurface(baseUDeg, clampedMinSpans);
+        (side1Metrics, side2Metrics) = ContinuityAnalyzer.Analyze(first, side1Samples, side2Samples);
+
+        double g0Tol = System.Math.Max(positionTolerance, 1e-6);
+        if (ComputeG0G1G2Score(side1Metrics, side2Metrics, c1, c2, g0Tol) <= 1.0)
+            return first;
+
+        int maxAutoSpans = System.Math.Min(
+            12,
+            System.Math.Max(clampedMinSpans, (sampleCount - 1) / 2 - baseUDeg));
+        if (maxAutoSpans <= clampedMinSpans)
+            return first;
+
+        BSplineSurfaceData bestSurf = first;
+        BoundaryContinuityMetrics bestM1 = side1Metrics;
+        BoundaryContinuityMetrics bestM2 = side2Metrics;
+        double bestScore = ComputeG0G1G2Score(bestM1, bestM2, c1, c2, g0Tol);
+        int lastFailSpan = clampedMinSpans;
+
+        int[] presetProbes = { 2, 4, 8, 12 };
+        var probes = new List<int>(presetProbes.Length + 1);
+        foreach (int p in presetProbes)
+        {
+            if (p > clampedMinSpans && p <= maxAutoSpans)
+                probes.Add(p);
+        }
+        if (probes.Count == 0 || probes[^1] < maxAutoSpans)
+            probes.Add(maxAutoSpans);
+
+        foreach (int span in probes)
+        {
+            var cand = buildSurface(baseUDeg, span);
+            var (m1, m2) = ContinuityAnalyzer.Analyze(cand, side1Samples, side2Samples);
+            double score = ComputeG0G1G2Score(m1, m2, c1, c2, g0Tol);
+            bool meaningfulGain = score < bestScore * 0.85;
+            if (score < bestScore)
+            {
+                bestScore = score;
+                bestSurf = cand;
+                bestM1 = m1;
+                bestM2 = m2;
+            }
+
+            if (score <= 1.0)
+            {
+                int lo = lastFailSpan;
+                int hi = span;
+                BSplineSurfaceData minPass = cand;
+                BoundaryContinuityMetrics passM1 = m1;
+                BoundaryContinuityMetrics passM2 = m2;
+
+                for (int iter = 0; iter < 4 && hi - lo > 1; iter++)
+                {
+                    int mid = (lo + hi) / 2;
+                    var midSurf = buildSurface(baseUDeg, mid);
+                    var (mm1, mm2) = ContinuityAnalyzer.Analyze(midSurf, side1Samples, side2Samples);
+                    if (ComputeG0G1G2Score(mm1, mm2, c1, c2, g0Tol) <= 1.0)
+                    {
+                        hi = mid;
+                        minPass = midSurf;
+                        passM1 = mm1;
+                        passM2 = mm2;
+                    }
+                    else
+                    {
+                        lo = mid;
+                    }
+                }
+
+                side1Metrics = passM1;
+                side2Metrics = passM2;
+                return minPass;
+            }
+
+            if (!meaningfulGain && span >= 4)
+                break;
+
+            lastFailSpan = span;
+        }
+
+        side1Metrics = bestM1;
+        side2Metrics = bestM2;
+        return bestSurf;
+    }
+
+    private static double ComputeG0G1G2Score(
+        BoundaryContinuityMetrics m1,
+        BoundaryContinuityMetrics m2,
+        int c1,
+        int c2,
+        double g0Tol)
+    {
+        static double SideScore(BoundaryContinuityMetrics m, int c, double tol)
+        {
+            double ratio = m.MaxPositionError / tol;
+            if (c >= 1)
+                ratio = System.Math.Max(ratio, m.MaxTangentAngleDeg / 0.1);
+            if (c >= 2 && m.MaxCurvatureAbsoluteError > 1e-3)
+                ratio = System.Math.Max(ratio, m.MaxCurvatureAliasError / 0.05);
+            return ratio;
+        }
+
+        return System.Math.Max(SideScore(m1, c1, g0Tol), SideScore(m2, c2, g0Tol));
+    }
+
+    private static double ComputeG2ArcNormalAutoFairing(int uDegree, int uCount)
+    {
+        if (uCount < 3 || uDegree <= 5)
+            return 0.0;
+
+        return uDegree switch
+        {
+            6 => 5e-5,
+            7 => 1.5e-4,
+            8 => 3e-4,
+            _ => 6e-4
+        };
+    }
+
+    private static double ComputeSingleGreville(int index, int degree, double[] knots)
+    {
+        double sum = 0.0;
+        for (int r = 1; r <= degree; r++)
+            sum += knots[index + r];
+        return sum / degree;
+    }
+
+    private readonly struct G2Arc2DSolution
+    {
+        public required bool Valid { get; init; }
+        public required double ArcRadius { get; init; }
+        public required double ArcAngle { get; init; }
+        public required double Alpha1 { get; init; }
+        public required double Alpha2 { get; init; }
+        public required double ClothLen1 { get; init; }
+        public required double ClothLen2 { get; init; }
+        public required double ArcLen { get; init; }
+        public required double Ox { get; init; }
+        public required double Oy { get; init; }
+        public required double A1x { get; init; }
+        public required double A1y { get; init; }
+        public required double T1Ax { get; init; }
+        public required double T1Ay { get; init; }
+        public required double N1Ax { get; init; }
+        public required double N1Ay { get; init; }
+        public required double A2x { get; init; }
+        public required double A2y { get; init; }
+        public required double T2Ax { get; init; }
+        public required double T2Ay { get; init; }
+        public required double N2Ax { get; init; }
+        public required double N2Ay { get; init; }
+    }
+
+    // 4-point Gauss-Legendre nodes and weights mapped to [0, 1] for exact Fresnel clothoid integrals.
+    private static readonly double[] Gauss4U =
+    {
+        0.06943184420297371,
+        0.33000947820757187,
+        0.6699905217924281,
+        0.9305681557970263
+    };
+
+    private static readonly double[] Gauss4W =
+    {
+        0.17392742256872693,
+        0.32607257743127307,
+        0.32607257743127307,
+        0.17392742256872693
+    };
+
+    /// <summary>
+    /// Evaluates one linear-curvature clothoid lead-in shoulder (turning through <paramref name="alpha"/>
+    /// from parent curvature <paramref name="kappaWall"/> to circular core curvature 1/R) using 4-point
+    /// Gauss-Legendre quadrature. Returns the circle center's normal offset <paramref name="hDist"/>
+    /// from the parent tangent line, tangent advance <paramref name="xOff"/> from contact point, and shoulder arc length.
+    /// </summary>
+    private static void EvaluateClothoidShoulder(
+        double radius,
+        double alpha,
+        double kappaWall,
+        out double hDist,
+        out double xOff,
+        out double deltaT,
+        out double deltaN,
+        out double arcLen)
+    {
+        if (alpha <= 1e-8 || radius <= 1e-12)
+        {
+            hDist = radius;
+            xOff = 0.0;
+            deltaT = 0.0;
+            deltaN = 0.0;
+            arcLen = 0.0;
+            return;
+        }
+
+        double kappaArc = 1.0 / radius;
+        double kappaEff = System.Math.Clamp(kappaWall, -0.55 * kappaArc, 0.85 * kappaArc);
+        arcLen = (2.0 * alpha) / (kappaEff + kappaArc);
+
+        double dt = 0.0;
+        double dn = 0.0;
+        double dKappa = kappaArc - kappaEff;
+        for (int k = 0; k < 4; k++)
+        {
+            double u = Gauss4U[k];
+            double w = Gauss4W[k];
+            double ang = arcLen * (kappaEff * u + 0.5 * dKappa * u * u);
+            dt += w * System.Math.Cos(ang);
+            dn += w * System.Math.Sin(ang);
+        }
+
+        deltaT = arcLen * dt;
+        deltaN = arcLen * dn;
+        hDist = deltaN + radius * System.Math.Cos(alpha);
+        xOff = deltaT - radius * System.Math.Sin(alpha);
+    }
+
+    private static void ComputeG2ArcShoulderAngles(
+        double theta,
+        int c1,
+        int c2,
+        double formFactor,
+        double lead,
+        out double alpha1,
+        out double alpha2)
+    {
+        double ff = System.Math.Clamp(formFactor, 0.02, 8.0);
+        double clampedLead = System.Math.Clamp(lead, 0.2, 5.0);
+
+        // Smooth, strictly monotone decreasing shoulder fraction over FF in [0.02..8.0]:
+        // higher FF -> narrower shoulders, wider circular core, larger locked center radius (exact 0.40 at FF=1.0).
+        double totalFrac = 0.06 + 0.80 / (1.0 + 1.35 * System.Math.Pow(ff, 1.05));
+
+        bool hasS1 = c1 >= 2;
+        bool hasS2 = c2 >= 2;
+
+        if (hasS1 && hasS2)
+        {
+            double w1 = System.Math.Pow(clampedLead, 0.75);
+            double w2 = 1.0 / w1;
+            double r1 = System.Math.Clamp(w1 / (w1 + w2), 0.12, 0.88);
+            double r2 = 1.0 - r1;
+            alpha1 = theta * totalFrac * r1;
+            alpha2 = theta * totalFrac * r2;
+        }
+        else if (hasS1)
+        {
+            alpha1 = theta * (0.5 * totalFrac);
+            alpha2 = 0.0;
+        }
+        else if (hasS2)
+        {
+            alpha1 = 0.0;
+            alpha2 = theta * (0.5 * totalFrac);
+        }
+        else
+        {
+            alpha1 = 0.0;
+            alpha2 = 0.0;
+        }
+    }
+
+    private static G2Arc2DSolution SolveG2Arc2DGeometry(
+        double chord,
+        double t1x, double t1y,
+        double t2x, double t2y,
+        double kappa1, double kappa2,
+        int c1, int c2,
+        double formFactor,
+        double lead)
+    {
+        // Inward normals pointing toward +eY (rolling-ball center side).
+        double n1x = -t1y;
+        double n1y = t1x;
+        double n2x = t2y;
+        double n2y = -t2x;
+
+        double dotN = System.Math.Clamp(n1x * n2x + n1y * n2y, -1.0, 1.0);
+        double theta = System.Math.Acos(dotN);
+        if (theta < 0.03 || theta > System.Math.PI - 0.03 || chord <= 1e-8)
+            return new G2Arc2DSolution { Valid = false, ArcRadius = 0, ArcAngle = 0, Alpha1 = 0, Alpha2 = 0, ClothLen1 = 0, ClothLen2 = 0, ArcLen = 0, Ox = 0, Oy = 0, A1x = 0, A1y = 0, T1Ax = 0, T1Ay = 0, N1Ax = 0, N1Ay = 0, A2x = 0, A2y = 0, T2Ax = 0, T2Ay = 0, N2Ax = 0, N2Ay = 0 };
+
+        ComputeG2ArcShoulderAngles(theta, c1, c2, formFactor, lead, out double alpha1, out double alpha2);
+
+        double sinTheta = System.Math.Sin(theta);
+        double cosTheta = System.Math.Cos(theta);
+
+        bool hasS1 = c1 >= 2;
+        bool hasS2 = c2 >= 2;
+
+        if (hasS1 && hasS2)
+        {
+            // Tangent intersection Q = d1*t1 = (chord, 0) + d2*t2.
+            double det = -t1x * t2y + t1y * t2x;
+            double d1, d2;
+            if (det > 1e-6)
+            {
+                d1 = (-chord * t2y) / det;
+                d2 = (-chord * t1y) / det;
+            }
+            else
+            {
+                d1 = d2 = 0.5 * chord / System.Math.Max(System.Math.Cos(0.5 * theta), 1e-3);
+            }
+
+            if (d1 <= 1e-6 * chord || d2 <= 1e-6 * chord || d1 > chord * 50.0 || d2 > chord * 50.0)
+                return new G2Arc2DSolution { Valid = false, ArcRadius = 0, ArcAngle = 0, Alpha1 = 0, Alpha2 = 0, ClothLen1 = 0, ClothLen2 = 0, ArcLen = 0, Ox = 0, Oy = 0, A1x = 0, A1y = 0, T1Ax = 0, T1Ay = 0, N1Ax = 0, N1Ay = 0, A2x = 0, A2y = 0, T2Ax = 0, T2Ay = 0, N2Ax = 0, N2Ay = 0 };
+
+            double alphaTotal = alpha1 + alpha2;
+            double clampedLead = System.Math.Clamp(lead, 0.2, 5.0);
+            double wLead1 = System.Math.Pow(clampedLead, 0.75);
+            double wLead2 = 1.0 / wLead1;
+            double leadFrac = System.Math.Clamp(wLead1 / (wLead1 + wLead2), 0.12, 0.88);
+            bool hasCurvatureAsymmetry = System.Math.Abs(kappa1 - kappa2) > 1e-7;
+
+            // Solve the curvature-balanced angle split alpha1* in [0.08, 0.92]*alphaTotal where
+            // D1(r, alpha1*) == D2(r, alphaTotal - alpha1*) so opposite-curvature curved walls (e.g. convex vs concave)
+            // have zero artificial tangent slack and strictly monotone shoulder curvature (zero MinR dip!).
+            // When Lead != 1.0, smoothly shift around the balanced split using Lead's asymmetry ratio.
+            void ComputeCurvatureBalancedAlphas(double r, out double a1, out double a2)
+            {
+                double r1Bal = 0.5;
+                if (hasCurvatureAsymmetry)
+                {
+                    double EvalDiff(double frac)
+                    {
+                        double t1a = alphaTotal * frac;
+                        double t2a = alphaTotal * (1.0 - frac);
+                        EvaluateClothoidShoulder(r, t1a, kappa1, out double h1, out double x1, out _, out _, out _);
+                        EvaluateClothoidShoulder(r, t2a, kappa2, out double h2, out double x2, out _, out _, out _);
+                        double req1 = x1 + (h2 - h1 * cosTheta) / sinTheta;
+                        double req2 = x2 + (h1 - h2 * cosTheta) / sinTheta;
+                        return req1 - req2;
+                    }
+
+                    double fLo = 0.08;
+                    double fHi = 0.92;
+                    double dLo = EvalDiff(fLo);
+                    double dHi = EvalDiff(fHi);
+                    if (dLo * dHi <= 0.0)
+                    {
+                        for (int k = 0; k < 14; k++)
+                        {
+                            double fMid = 0.5 * (fLo + fHi);
+                            double dMid = EvalDiff(fMid);
+                            if (dMid * dLo <= 0.0)
+                            {
+                                fHi = fMid;
+                                dHi = dMid;
+                            }
+                            else
+                            {
+                                fLo = fMid;
+                                dLo = dMid;
+                            }
+                        }
+                        r1Bal = 0.5 * (fLo + fHi);
+                    }
+                    else
+                    {
+                        r1Bal = System.Math.Abs(dLo) < System.Math.Abs(dHi) ? fLo : fHi;
+                    }
+                }
+
+                // Combine balanced fraction r1Bal with Lead asymmetry via odds multiplication:
+                // at Lead == 1.0 (leadFrac == 0.5) => r1 == r1Bal exactly;
+                // on flat walls (r1Bal == 0.5) => r1 == leadFrac exactly.
+                double odds = (r1Bal / (1.0 - r1Bal)) * (leadFrac / (1.0 - leadFrac));
+                double r1 = System.Math.Clamp(odds / (1.0 + odds), 0.08, 0.92);
+                a1 = alphaTotal * r1;
+                a2 = alphaTotal * (1.0 - r1);
+            }
+
+            double EvalMaxRatio(double r)
+            {
+                ComputeCurvatureBalancedAlphas(r, out double a1, out double a2);
+                EvaluateClothoidShoulder(r, a1, kappa1, out double h1, out double x1, out _, out _, out _);
+                EvaluateClothoidShoulder(r, a2, kappa2, out double h2, out double x2, out _, out _, out _);
+                double req1 = x1 + (h2 - h1 * cosTheta) / sinTheta;
+                double req2 = x2 + (h1 - h2 * cosTheta) / sinTheta;
+                return System.Math.Max(req1 / d1, req2 / d2);
+            }
+
+            double rLo = 1e-6 * chord;
+            double rHi = System.Math.Max(d1, d2) / System.Math.Max(System.Math.Tan(0.5 * theta), 1e-3) * 1.5;
+            while (EvalMaxRatio(rHi) < 1.0 && rHi < chord * 100.0)
+                rHi *= 2.0;
+
+            for (int iter = 0; iter < 30; iter++)
+            {
+                double rMid = 0.5 * (rLo + rHi);
+                if (EvalMaxRatio(rMid) < 1.0)
+                    rLo = rMid;
+                else
+                    rHi = rMid;
+            }
+
+            double rArc = 0.5 * (rLo + rHi);
+            ComputeCurvatureBalancedAlphas(rArc, out alpha1, out alpha2);
+            EvaluateClothoidShoulder(rArc, alpha1, kappa1, out double h1F, out double x1F, out double dt1F, out double dn1F, out double cloth1);
+            EvaluateClothoidShoulder(rArc, alpha2, kappa2, out double h2F, out double x2F, out double dt2F, out double dn2F, out double cloth2);
+
+            double qx = d1 * t1x;
+            double qy = d1 * t1y;
+            double a1Dist = (h2F - h1F * cosTheta) / sinTheta;
+            double ox = qx - a1Dist * t1x + h1F * n1x;
+            double oy = qy - a1Dist * t1y + h1F * n1y;
+
+            // When asymmetric Lead != 1.0 leaves extra tangent slack on the tighter side, slide the circle
+            // center safely toward the tighter shoulder within the opposite shoulder's convex-hull bound.
+            // Keep shift == 0 when Lead == 1.0 so curved-wall clothoids stay strictly monotone with zero overshoot.
+            double leadBlend = System.Math.Clamp(System.Math.Abs(System.Math.Log(clampedLead)) / System.Math.Log(2.0), 0.0, 1.0);
+            if (leadBlend > 1e-4)
+            {
+                double s1Slack = System.Math.Max(0.0, d1 - (x1F + a1Dist));
+                double a2Dist = (h1F - h2F * cosTheta) / sinTheta;
+                double s2Slack = System.Math.Max(0.0, d2 - (x2F + a2Dist));
+                if (clampedLead > 1.0 && s2Slack > 1e-6 * chord)
+                {
+                    double maxDn1 = 0.65 * dt1F * System.Math.Tan(System.Math.Min(alpha1, 1.2));
+                    double maxShift = System.Math.Max(0.0, (maxDn1 - dn1F) / System.Math.Max(sinTheta, 1e-3));
+                    double shift = System.Math.Min(0.85 * s2Slack, maxShift) * leadBlend;
+                    ox -= shift * t2x;
+                    oy -= shift * t2y;
+                }
+                else if (clampedLead < 1.0 && s1Slack > 1e-6 * chord)
+                {
+                    double maxDn2 = 0.65 * dt2F * System.Math.Tan(System.Math.Min(alpha2, 1.2));
+                    double maxShift = System.Math.Max(0.0, (maxDn2 - dn2F) / System.Math.Max(sinTheta, 1e-3));
+                    double shift = System.Math.Min(0.85 * s1Slack, maxShift) * leadBlend;
+                    ox -= shift * t1x;
+                    oy -= shift * t1y;
+                }
+            }
+
+            double cosA1 = System.Math.Cos(alpha1), sinA1 = System.Math.Sin(alpha1);
+            double t1Ax = cosA1 * t1x + sinA1 * n1x;
+            double t1Ay = cosA1 * t1y + sinA1 * n1y;
+            double n1Ax = -sinA1 * t1x + cosA1 * n1x;
+            double n1Ay = -sinA1 * t1y + cosA1 * n1y;
+
+            double cosA2 = System.Math.Cos(alpha2), sinA2 = System.Math.Sin(alpha2);
+            double t2Ax = cosA2 * t2x + sinA2 * n2x;
+            double t2Ay = cosA2 * t2y + sinA2 * n2y;
+            double n2Ax = -sinA2 * t2x + cosA2 * n2x;
+            double n2Ay = -sinA2 * t2y + cosA2 * n2y;
+
+            double a1x = ox - rArc * n1Ax;
+            double a1y = oy - rArc * n1Ay;
+            double a2x = ox - rArc * n2Ax;
+            double a2y = oy - rArc * n2Ay;
+            double phi = System.Math.Max(theta - alpha1 - alpha2, 1e-4);
+
+            return new G2Arc2DSolution
+            {
+                Valid = true,
+                ArcRadius = rArc,
+                ArcAngle = phi,
+                Alpha1 = alpha1,
+                Alpha2 = alpha2,
+                ClothLen1 = cloth1,
+                ClothLen2 = cloth2,
+                ArcLen = rArc * phi,
+                Ox = ox,
+                Oy = oy,
+                A1x = a1x,
+                A1y = a1y,
+                T1Ax = t1Ax,
+                T1Ay = t1Ay,
+                N1Ax = n1Ax,
+                N1Ay = n1Ay,
+                A2x = a2x,
+                A2y = a2y,
+                T2Ax = t2Ax,
+                T2Ay = t2Ay,
+                N2Ax = n2Ax,
+                N2Ay = n2Ay
+            };
+        }
+
+        if (hasS1)
+        {
+            // Side 1 is G2 (clothoid shoulder + circular arc), Side 2 is G0 (arc terminates exactly at P2 = (chord, 0)).
+            double cosA1 = System.Math.Cos(alpha1), sinA1 = System.Math.Sin(alpha1);
+            double t1Ax = cosA1 * t1x + sinA1 * n1x;
+            double t1Ay = cosA1 * t1y + sinA1 * n1y;
+            double n1Ax = -sinA1 * t1x + cosA1 * n1x;
+            double n1Ay = -sinA1 * t1y + cosA1 * n1y;
+
+            double EvalResidualS1(double r)
+            {
+                EvaluateClothoidShoulder(r, alpha1, kappa1, out _, out _, out double dt1, out double dn1, out _);
+                double a1x = dt1 * t1x + dn1 * n1x;
+                double a1y = dt1 * t1y + dn1 * n1y;
+                double wx = chord - a1x;
+                double wy = -a1y;
+                double wDotN = wx * n1Ax + wy * n1Ay;
+                if (wDotN <= 1e-9)
+                    return 1.0;
+                double rReq = (wx * wx + wy * wy) / (2.0 * wDotN);
+                return r - rReq;
+            }
+
+            double rLo = 1e-6 * chord;
+            double rHi = chord / System.Math.Max(2.0 * System.Math.Sin(0.5 * theta), 1e-3) * 2.5;
+            while (EvalResidualS1(rHi) < 0.0 && rHi < chord * 100.0)
+                rHi *= 2.0;
+
+            for (int iter = 0; iter < 30; iter++)
+            {
+                double rMid = 0.5 * (rLo + rHi);
+                if (EvalResidualS1(rMid) < 0.0)
+                    rLo = rMid;
+                else
+                    rHi = rMid;
+            }
+
+            double rArc = 0.5 * (rLo + rHi);
+            EvaluateClothoidShoulder(rArc, alpha1, kappa1, out _, out _, out double dt1F, out double dn1F, out double cloth1);
+            double a1xF = dt1F * t1x + dn1F * n1x;
+            double a1yF = dt1F * t1y + dn1F * n1y;
+            double ox = a1xF + rArc * n1Ax;
+            double oy = a1yF + rArc * n1Ay;
+
+            double a2x = chord;
+            double a2y = 0.0;
+            double dx2 = ox - a2x;
+            double dy2 = oy - a2y;
+            double len2 = System.Math.Sqrt(dx2 * dx2 + dy2 * dy2);
+            if (len2 <= 1e-9)
+                return new G2Arc2DSolution { Valid = false, ArcRadius = 0, ArcAngle = 0, Alpha1 = 0, Alpha2 = 0, ClothLen1 = 0, ClothLen2 = 0, ArcLen = 0, Ox = 0, Oy = 0, A1x = 0, A1y = 0, T1Ax = 0, T1Ay = 0, N1Ax = 0, N1Ay = 0, A2x = 0, A2y = 0, T2Ax = 0, T2Ay = 0, N2Ax = 0, N2Ay = 0 };
+
+            double n2Ax = dx2 / len2;
+            double n2Ay = dy2 / len2;
+            // Inward tangent at A2 pointing back toward A1 (perpendicular to n2A).
+            double t2Ax = -n2Ay;
+            double t2Ay = n2Ax;
+            if (t2Ax * (a1xF - a2x) + t2Ay * (a1yF - a2y) < 0.0)
+            {
+                t2Ax = -t2Ax;
+                t2Ay = -t2Ay;
+            }
+
+            double phi = System.Math.Acos(System.Math.Clamp(n1Ax * n2Ax + n1Ay * n2Ay, -1.0, 1.0));
+            phi = System.Math.Max(phi, 1e-4);
+
+            return new G2Arc2DSolution
+            {
+                Valid = true,
+                ArcRadius = rArc,
+                ArcAngle = phi,
+                Alpha1 = alpha1,
+                Alpha2 = 0.0,
+                ClothLen1 = cloth1,
+                ClothLen2 = 0.0,
+                ArcLen = rArc * phi,
+                Ox = ox,
+                Oy = oy,
+                A1x = a1xF,
+                A1y = a1yF,
+                T1Ax = t1Ax,
+                T1Ay = t1Ay,
+                N1Ax = n1Ax,
+                N1Ay = n1Ay,
+                A2x = a2x,
+                A2y = a2y,
+                T2Ax = t2Ax,
+                T2Ay = t2Ay,
+                N2Ax = n2Ax,
+                N2Ay = n2Ay
+            };
+        }
+
+        // Side 2 is G2 (circular arc starting at P1 = (0,0) + Side 2 clothoid shoulder), Side 1 is G0.
+        {
+            double cosA2 = System.Math.Cos(alpha2), sinA2 = System.Math.Sin(alpha2);
+            double t2Ax = cosA2 * t2x + sinA2 * n2x;
+            double t2Ay = cosA2 * t2y + sinA2 * n2y;
+            double n2Ax = -sinA2 * t2x + cosA2 * n2x;
+            double n2Ay = -sinA2 * t2y + cosA2 * n2y;
+
+            double EvalResidualS2(double r)
+            {
+                EvaluateClothoidShoulder(r, alpha2, kappa2, out _, out _, out double dt2, out double dn2, out _);
+                double a2x = chord + dt2 * t2x + dn2 * n2x;
+                double a2y = dt2 * t2y + dn2 * n2y;
+                double wx = -a2x;
+                double wy = -a2y;
+                double wDotN = wx * n2Ax + wy * n2Ay;
+                if (wDotN <= 1e-9)
+                    return 1.0;
+                double rReq = (wx * wx + wy * wy) / (2.0 * wDotN);
+                return r - rReq;
+            }
+
+            double rLo = 1e-6 * chord;
+            double rHi = chord / System.Math.Max(2.0 * System.Math.Sin(0.5 * theta), 1e-3) * 2.5;
+            while (EvalResidualS2(rHi) < 0.0 && rHi < chord * 100.0)
+                rHi *= 2.0;
+
+            for (int iter = 0; iter < 30; iter++)
+            {
+                double rMid = 0.5 * (rLo + rHi);
+                if (EvalResidualS2(rMid) < 0.0)
+                    rLo = rMid;
+                else
+                    rHi = rMid;
+            }
+
+            double rArc = 0.5 * (rLo + rHi);
+            EvaluateClothoidShoulder(rArc, alpha2, kappa2, out _, out _, out double dt2F, out double dn2F, out double cloth2);
+            double a2xF = chord + dt2F * t2x + dn2F * n2x;
+            double a2yF = dt2F * t2y + dn2F * n2y;
+            double ox = a2xF + rArc * n2Ax;
+            double oy = a2yF + rArc * n2Ay;
+
+            double a1x = 0.0;
+            double a1y = 0.0;
+            double dx1 = ox - a1x;
+            double dy1 = oy - a1y;
+            double len1 = System.Math.Sqrt(dx1 * dx1 + dy1 * dy1);
+            if (len1 <= 1e-9)
+                return new G2Arc2DSolution { Valid = false, ArcRadius = 0, ArcAngle = 0, Alpha1 = 0, Alpha2 = 0, ClothLen1 = 0, ClothLen2 = 0, ArcLen = 0, Ox = 0, Oy = 0, A1x = 0, A1y = 0, T1Ax = 0, T1Ay = 0, N1Ax = 0, N1Ay = 0, A2x = 0, A2y = 0, T2Ax = 0, T2Ay = 0, N2Ax = 0, N2Ay = 0 };
+
+            double n1Ax = dx1 / len1;
+            double n1Ay = dy1 / len1;
+            double t1Ax = n1Ay;
+            double t1Ay = -n1Ax;
+            if (t1Ax * (a2xF - a1x) + t1Ay * (a2yF - a1y) < 0.0)
+            {
+                t1Ax = -t1Ax;
+                t1Ay = -t1Ay;
+            }
+
+            double phi = System.Math.Acos(System.Math.Clamp(n1Ax * n2Ax + n1Ay * n2Ay, -1.0, 1.0));
+            phi = System.Math.Max(phi, 1e-4);
+
+            return new G2Arc2DSolution
+            {
+                Valid = true,
+                ArcRadius = rArc,
+                ArcAngle = phi,
+                Alpha1 = 0.0,
+                Alpha2 = alpha2,
+                ClothLen1 = 0.0,
+                ClothLen2 = cloth2,
+                ArcLen = rArc * phi,
+                Ox = ox,
+                Oy = oy,
+                A1x = a1x,
+                A1y = a1y,
+                T1Ax = t1Ax,
+                T1Ay = t1Ay,
+                N1Ax = n1Ax,
+                N1Ay = n1Ay,
+                A2x = a2xF,
+                A2y = a2yF,
+                T2Ax = t2Ax,
+                T2Ay = t2Ay,
+                N2Ax = n2Ax,
+                N2Ay = n2Ay
+            };
+        }
+    }
+
+    private static void BuildCrossSectionFrame(
+        FilletRailStation st,
+        Vec3 t1In,
+        Vec3 t2In,
+        Vec3? planarNormal,
+        out Vec3 p1,
+        out Vec3 ex,
+        out Vec3 ey,
+        out Vec3 ez,
+        out double chord,
+        out Vec3 t1Unit,
+        out Vec3 t2Unit,
+        out double t1x, out double t1y, out double t1z,
+        out double t2x, out double t2y, out double t2z)
+    {
+        var e1 = st.Side1Sample;
+        var e2 = st.Side2Sample;
+        p1 = e1.Position;
+        Vec3 p2 = e2.Position;
+        Vec3 d = p2 - p1;
+        chord = System.Math.Max(d.Length, 1e-6);
+        ex = d / chord;
+
+        Vec3 n1 = e1.SurfaceNormal.UnitizeOrDefault(Vec3.ZAxis);
+        Vec3 n2 = e2.SurfaceNormal.UnitizeOrDefault(Vec3.ZAxis);
+        Vec3 nSum = n1 + n2;
+
+        if (planarNormal is Vec3 m)
+        {
+            ez = m.UnitizeOrDefault(Vec3.ZAxis);
+            ey = Vec3.Cross(ez, ex).UnitizeOrDefault(Vec3.YAxis);
+            if (Vec3.Dot(ey, nSum) < 0.0)
+            {
+                ey = -ey;
+                ez = -ez;
+            }
+        }
+        else
+        {
+            Vec3 nProj = nSum - ex * Vec3.Dot(nSum, ex);
+            if (!nProj.TryUnitize(out ey))
+            {
+                Vec3 alt = n1 - ex * Vec3.Dot(n1, ex);
+                ey = alt.TryUnitize(out var a) ? a : Vec3.ZAxis;
+            }
+            ez = Vec3.Cross(ex, ey).UnitizeOrDefault(Vec3.ZAxis);
+        }
+
+        t1Unit = t1In.UnitizeOrDefault(e1.CrossTangent.UnitizeOrDefault(ex));
+        t2Unit = t2In.UnitizeOrDefault(e2.CrossTangent.UnitizeOrDefault(-ex));
+
+        t1z = Vec3.Dot(t1Unit, ez);
+        t2z = Vec3.Dot(t2Unit, ez);
+
+        double raw1x = Vec3.Dot(t1Unit, ex);
+        double raw1y = Vec3.Dot(t1Unit, ey);
+        double len1 = System.Math.Sqrt(raw1x * raw1x + raw1y * raw1y);
+        if (len1 > 1e-8)
+        {
+            t1x = raw1x / len1;
+            t1y = raw1y / len1;
+        }
+        else
+        {
+            t1x = 1.0;
+            t1y = 0.0;
+        }
+
+        double raw2x = Vec3.Dot(t2Unit, ex);
+        double raw2y = Vec3.Dot(t2Unit, ey);
+        double len2 = System.Math.Sqrt(raw2x * raw2x + raw2y * raw2y);
+        if (len2 > 1e-8)
+        {
+            t2x = raw2x / len2;
+            t2y = raw2y / len2;
+        }
+        else
+        {
+            t2x = -1.0;
+            t2y = 0.0;
+        }
+    }
+
+    private static G2ArcTripleKnotLayout BuildG2ArcTripleKnotLayout(
+        FilletRailStation refStation,
+        int c1,
+        int c2,
+        double formFactor,
+        double lead)
+    {
+        const int vDeg = 5;
+        bool hasS1 = c1 >= 2;
+        bool hasS2 = c2 >= 2;
+
+        BuildCrossSectionFrame(
+            refStation, refStation.Side1Sample.CrossTangent, refStation.Side2Sample.CrossTangent, planarNormal: null,
+            out _, out _, out _, out _, out double chord, out var t1U, out var t2U,
+            out double t1x, out double t1y, out _, out double t2x, out double t2y, out _);
+
+        double k1 = refStation.Side1Sample.HasSurface ? refStation.Side1Sample.NormalCurvatureAlong(t1U) : 0.0;
+        double k2 = refStation.Side2Sample.HasSurface ? refStation.Side2Sample.NormalCurvatureAlong(t2U) : 0.0;
+        var sol = SolveG2Arc2DGeometry(chord, t1x, t1y, t2x, t2y, k1, k2, c1, c2, formFactor, lead);
+
+        double[] vKnots;
+        int vCount;
+        int vSpans;
+        int arcStartCtrl;
+        double vArcStart;
+        double vArcEnd;
+
+        if (hasS1 && hasS2)
+        {
+            double l0 = sol.Valid ? System.Math.Max(sol.ClothLen1, 1e-6) : 0.3;
+            double l1 = sol.Valid ? System.Math.Max(sol.ArcLen, 1e-6) : 0.4;
+            double l2 = sol.Valid ? System.Math.Max(sol.ClothLen2, 1e-6) : 0.3;
+            double sum = l0 + l1 + l2;
+            double w0 = System.Math.Clamp(l0 / sum, 0.12, 0.42);
+            double w2 = System.Math.Clamp(l2 / sum, 0.12, 0.42);
+            double w1 = System.Math.Max(0.16, 1.0 - w0 - w2);
+            double renorm = w0 + w1 + w2;
+            w0 /= renorm;
+            w1 /= renorm;
+
+            double v1 = w0;
+            double v2 = w0 + w1;
+            vSpans = 3;
+            vCount = 12;
+            arcStartCtrl = 3;
+            vArcStart = v1;
+            vArcEnd = v2;
+            vKnots = new[]
+            {
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                v1, v1, v1,
+                v2, v2, v2,
+                1.0, 1.0, 1.0, 1.0, 1.0, 1.0
+            };
+        }
+        else if (hasS1)
+        {
+            double l0 = sol.Valid ? System.Math.Max(sol.ClothLen1, 1e-6) : 0.35;
+            double l1 = sol.Valid ? System.Math.Max(sol.ArcLen, 1e-6) : 0.65;
+            double v1 = System.Math.Clamp(l0 / (l0 + l1), 0.15, 0.55);
+            vSpans = 2;
+            vCount = 9;
+            arcStartCtrl = 3;
+            vArcStart = v1;
+            vArcEnd = 1.0;
+            vKnots = new[]
+            {
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                v1, v1, v1,
+                1.0, 1.0, 1.0, 1.0, 1.0, 1.0
+            };
+        }
+        else
+        {
+            double l1 = sol.Valid ? System.Math.Max(sol.ArcLen, 1e-6) : 0.65;
+            double l2 = sol.Valid ? System.Math.Max(sol.ClothLen2, 1e-6) : 0.35;
+            double v2 = 1.0 - System.Math.Clamp(l2 / (l1 + l2), 0.15, 0.55);
+            vSpans = 2;
+            vCount = 9;
+            arcStartCtrl = 0;
+            vArcStart = 0.0;
+            vArcEnd = v2;
+            vKnots = new[]
+            {
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                v2, v2, v2,
+                1.0, 1.0, 1.0, 1.0, 1.0, 1.0
+            };
+        }
+
+        double[,] basisToBSpline = BuildArcSpanBezierToBSplineMatrix(vCount, vDeg, vKnots, arcStartCtrl, vArcStart, vArcEnd);
+
+        BSplineBasis.EvaluateStartDerivativeCoefficients(vCount, vDeg, vKnots, out double b11S1, out double b21S1, out double b22S1);
+        BSplineBasis.EvaluateEndDerivativeCoefficients(vCount, vDeg, vKnots, out double b11S2, out double b21S2, out double b22S2);
+
+        return new G2ArcTripleKnotLayout
+        {
+            VDegree = vDeg,
+            VCount = vCount,
+            VSpans = vSpans,
+            VKnots = vKnots,
+            ArcStartCtrl = arcStartCtrl,
+            VArcStart = vArcStart,
+            VArcEnd = vArcEnd,
+            ArcBezierToBSpline = basisToBSpline,
+            B11Side1 = b11S1,
+            B21Side1 = b21S1,
+            B22Side1 = b22S1,
+            B11Side2 = b11S2,
+            B21Side2 = b21S2,
+            B22Side2 = b22S2
+        };
+    }
+
+    /// <summary>
+    /// Computes the exact 6x6 change-of-basis matrix mapping a degree-5 Bezier curve M[0..5] on
+    /// [vStart, vEnd] to the 6 active B-spline control points B[arcStartCtrl .. arcStartCtrl + 5].
+    /// </summary>
+    private static double[,] BuildArcSpanBezierToBSplineMatrix(
+        int vCount,
+        int vDeg,
+        double[] vKnots,
+        int arcStartCtrl,
+        double vStart,
+        double vEnd)
+    {
+        const int n = 6;
+        var aMat = new double[n, n];
+        var rhs = new double[n, n];
+        Span<double> bspBasis = stackalloc double[n];
+        double vSpan = vEnd - vStart;
+
+        for (int k = 0; k < n; k++)
+        {
+            double s = (double)k / (n - 1);
+            // Pull endpoints slightly inside [vStart, vEnd] so FindSpan always selects the middle span cleanly.
+            double vEval = vStart + System.Math.Clamp(s, 1e-9, 1.0 - 1e-9) * vSpan;
+            int span = BSplineBasis.FindSpan(vCount, vDeg, vKnots, vEval);
+            BSplineBasis.EvaluateBasisDerivativesInto(span, vEval, vDeg, vKnots, 0, bspBasis);
+            int jStart = span - vDeg;
+            for (int r = 0; r < n; r++)
+            {
+                int ctrlIdx = jStart + r - arcStartCtrl;
+                if (ctrlIdx >= 0 && ctrlIdx < n)
+                    aMat[k, ctrlIdx] = bspBasis[r];
+            }
+
+            double u = 1.0 - s;
+            double u2 = u * u, u3 = u2 * u, u4 = u3 * u, u5 = u4 * u;
+            double s2 = s * s, s3 = s2 * s, s4 = s3 * s, s5 = s4 * s;
+            rhs[k, 0] = u5;
+            rhs[k, 1] = 5.0 * u4 * s;
+            rhs[k, 2] = 10.0 * u3 * s2;
+            rhs[k, 3] = 10.0 * u2 * s3;
+            rhs[k, 4] = 5.0 * u * s4;
+            rhs[k, 5] = s5;
+        }
+
+        return DenseLinearSolver.SolveMultiRhs(aMat, rhs);
+    }
+
+    /// <summary>
+    /// Computes closed-form dimensionless leg parameters (lambda, mu) for a symmetric degree-5 non-rational
+    /// Bezier circular arc of sweep angle <paramref name="arcAngle"/> that simultaneously achieves:
+    /// - Exact endpoint position, tangent, and curvature (kappa(0) = kappa(1) = 1/R)
+    /// - Exact midpoint position on the circle (M(0.5) = A_mid)
+    /// - Near-zero tangent acceleration (mu ~= 2 * lambda) and &lt; 0.02% curvature variation up to 90°.
+    /// </summary>
+    private static void SolveOptimalDegree5CircularArcParams(double arcAngle, out double lambda, out double mu)
+    {
+        double phi = System.Math.Clamp(arcAngle, 1e-4, System.Math.PI - 0.02);
+        double psi = 0.5 * phi;
+        double sinP = System.Math.Sin(psi);
+        double cosP = System.Math.Cos(psi);
+
+        lambda = 0.2 * phi;
+        if (sinP < 1e-5)
+        {
+            mu = 0.4 * phi;
+            return;
+        }
+
+        mu = (1.6 * (1.0 - cosP) + 1.25 * lambda * lambda * cosP) / sinP - 0.5 * lambda;
+    }
+
+    /// <summary>
+    /// Computes the exact 3-span (V(5/3sp), 12 CVs) or single-sided 2-span (V(5/2sp), 9 CVs) non-rational
+    /// C2 B-spline cross-section for G2 Curvature/Arc:
+    /// - The middle span [VArcStart, VArcEnd] is an exact degree-5 non-rational circular arc of locked radius R_arc
+    ///   (decoupled from boundary G0/G1/G2 CVs B[0..2] and B[last-2..last], so parent curvature and ReMatchSideContinuity
+    ///   never perturb the circular core).
+    /// - Side G2 shoulders are quintic C2 clothoid-like transitions with zero tangent acceleration (arm2 = 2 * arm1)
+    ///   and strict planar Connect compliance when <paramref name="planarNormal"/> is set.
+    /// </summary>
+    private static Vec3[] ComputeG2CurvatureArcTripleKnotSectionCvs(
+        FilletRailStation st,
+        Vec3 t1In,
+        Vec3 t2In,
+        int c1,
+        int c2,
+        G2ArcTripleKnotLayout layout,
+        double formFactor,
+        double lead,
+        Vec3? planarNormal)
+    {
+        var e1 = st.Side1Sample;
+        var e2 = st.Side2Sample;
+        Vec3 n1 = e1.SurfaceNormal.UnitizeOrDefault(Vec3.ZAxis);
+        Vec3 n2 = e2.SurfaceNormal.UnitizeOrDefault(Vec3.ZAxis);
+
+        BuildCrossSectionFrame(
+            st, t1In, t2In, planarNormal,
+            out Vec3 p1, out Vec3 ex, out Vec3 ey, out Vec3 ez, out double chord,
+            out Vec3 t1Unit, out Vec3 t2Unit,
+            out double t1x, out double t1y, out double t1z,
+            out double t2x, out double t2y, out double t2z);
+
+        double kappa1 = e1.HasSurface ? e1.NormalCurvatureAlong(t1Unit) : 0.0;
+        double kappa2 = e2.HasSurface ? e2.NormalCurvatureAlong(t2Unit) : 0.0;
+
+        var sol = SolveG2Arc2DGeometry(chord, t1x, t1y, t2x, t2y, kappa1, kappa2, c1, c2, formFactor, lead);
+        if (!sol.Valid)
+        {
+            // Degenerate geometry fallback (nearly flat < 2 deg or U-turn > 178 deg).
+            return ComputeG2CurvatureArcSectionCvs(
+                st, t1In, t2In, c1, c2,
+                layout.VDegree, layout.VCount - layout.VDegree, layout.VKnots,
+                layout.B11Side1, layout.B22Side1, formFactor, lead, planarNormal);
+        }
+
+        // Lift 2D section points (x, y) to 3D with optional smooth cubic Hermite out-of-plane twist
+        // when 3D Edge Align tilts t1 or t2 out of the cross-section plane (strictly 0 for planar Connect).
+        double totalArcApprox = System.Math.Max(sol.ClothLen1 + sol.ArcLen + sol.ClothLen2, chord);
+        bool hasOutOfPlane = !planarNormal.HasValue && (System.Math.Abs(t1z) + System.Math.Abs(t2z) > 1e-7);
+
+        double EvalHermiteZ(double sGlobal)
+        {
+            if (!hasOutOfPlane) return 0.0;
+            double s = System.Math.Clamp(sGlobal, 0.0, 1.0);
+            double s2 = s * s;
+            double s3 = s2 * s;
+            double h10 = s3 - 2.0 * s2 + s;
+            double h11 = s3 - s2;
+            return h10 * (totalArcApprox * t1z) + h11 * (-totalArcApprox * t2z);
+        }
+
+        Vec3 Lift2D(double x, double y, double sGlobal)
+            => p1 + ex * x + ey * y + ez * EvalHermiteZ(sGlobal);
+
+        // Build ultra-accurate G2/midpoint-curvature-exact degree-5 non-rational circular arc Bezier M[0..5]
+        // on [VArcStart, VArcEnd] (< 0.01% curvature variation even for wide 90+ deg arc cores).
+        double rArc = sol.ArcRadius;
+        SolveOptimalDegree5CircularArcParams(sol.ArcAngle, out double lambdaOpt, out double muOpt);
+        double leg1 = lambdaOpt * rArc;
+        double leg2 = muOpt * rArc;
+        double h2Arc = 1.25 * lambdaOpt * lambdaOpt * rArc;
+
+        double m0x = sol.A1x, m0y = sol.A1y;
+        double m5x = sol.A2x, m5y = sol.A2y;
+        double m1x = m0x + sol.T1Ax * leg1, m1y = m0y + sol.T1Ay * leg1;
+        double m4x = m5x + sol.T2Ax * leg1, m4y = m5y + sol.T2Ay * leg1;
+        double m2x = m0x + sol.T1Ax * leg2 + sol.N1Ax * h2Arc;
+        double m2y = m0y + sol.T1Ay * leg2 + sol.N1Ay * h2Arc;
+        double m3x = m5x + sol.T2Ax * leg2 + sol.N2Ax * h2Arc;
+        double m3y = m5y + sol.T2Ay * leg2 + sol.N2Ay * h2Arc;
+
+        double sStart = layout.VArcStart;
+        double sSpan = layout.VArcEnd - layout.VArcStart;
+        Span<Vec3> arcBezier = stackalloc Vec3[6];
+        arcBezier[0] = Lift2D(m0x, m0y, sStart);
+        arcBezier[1] = Lift2D(m1x, m1y, sStart + 0.2 * sSpan);
+        arcBezier[2] = Lift2D(m2x, m2y, sStart + 0.4 * sSpan);
+        arcBezier[3] = Lift2D(m3x, m3y, sStart + 0.6 * sSpan);
+        arcBezier[4] = Lift2D(m4x, m4y, sStart + 0.8 * sSpan);
+        arcBezier[5] = Lift2D(m5x, m5y, sStart + sSpan);
+
+        // Pin arc endpoints directly to contact points when a side is G0.
+        if (c1 < 2) arcBezier[0] = e1.Position;
+        if (c2 < 2) arcBezier[5] = e2.Position;
+
+        var cvs = new Vec3[layout.VCount];
+        var wMat = layout.ArcBezierToBSpline;
+        for (int r = 0; r < 6; r++)
+        {
+            Vec3 pt = Vec3.Zero;
+            for (int m = 0; m < 6; m++)
+                pt += arcBezier[m] * wMat[r, m];
+            cvs[layout.ArcStartCtrl + r] = pt;
+        }
+
+        // Exact planar G2 curvature lift vectors when planar Connect is active.
+        Vec3 g2Lift1 = n1;
+        Vec3 g2Lift2 = n2;
+        if (planarNormal is Vec3 pm)
+        {
+            if (EdgeAligner.TryComputePlanarLiftVector(pm, t1Unit, n1, out var lift1))
+                g2Lift1 = lift1;
+            if (EdgeAligner.TryComputePlanarLiftVector(pm, t2Unit, n2, out var lift2))
+                g2Lift2 = lift2;
+        }
+
+        // Side 1 G0/G1/G2 shoulder CVs: B[0], B[1], B[2].
+        if (c1 >= 2)
+        {
+            double v1 = layout.VArcStart;
+            double ratio1 = v1 / System.Math.Max(sSpan, 1e-6);
+            Vec3 q4 = arcBezier[0] - (arcBezier[1] - arcBezier[0]) * ratio1;
+            Vec3 q3 = q4 * 2.0 - arcBezier[0] + (arcBezier[2] - arcBezier[1] * 2.0 + arcBezier[0]) * (ratio1 * ratio1);
+
+            double dAvail1 = Vec3.Dot(q3 - e1.Position, t1Unit);
+            double dMin1 = System.Math.Max(chord * 0.02, 1e-5);
+            double dSafe1 = System.Math.Max(dAvail1, dMin1);
+            double arm1 = dSafe1 / 3.0;
+            double arm2 = 2.0 * arm1;
+
+            cvs[0] = e1.Position;
+            cvs[1] = e1.Position + t1Unit * arm1;
+            double svSpeed1 = System.Math.Abs(layout.B11Side1) * arm1;
+            double hN2_1 = System.Math.Abs(layout.B22Side1) > 1e-12
+                ? (kappa1 * svSpeed1 * svSpeed1) / layout.B22Side1
+                : 0.0;
+            cvs[2] = e1.Position + t1Unit * arm2 + g2Lift1 * hN2_1;
+        }
+
+        // Side 2 G0/G1/G2 shoulder CVs: B[last], B[last - 1], B[last - 2].
+        if (c2 >= 2)
+        {
+            int last = layout.VCount - 1;
+            double v2Len = 1.0 - layout.VArcEnd;
+            double ratio2 = v2Len / System.Math.Max(sSpan, 1e-6);
+            Vec3 q4 = arcBezier[5] - (arcBezier[4] - arcBezier[5]) * ratio2;
+            Vec3 q3 = q4 * 2.0 - arcBezier[5] + (arcBezier[3] - arcBezier[4] * 2.0 + arcBezier[5]) * (ratio2 * ratio2);
+
+            double dAvail2 = Vec3.Dot(q3 - e2.Position, t2Unit);
+            double dMin2 = System.Math.Max(chord * 0.02, 1e-5);
+            double dSafe2 = System.Math.Max(dAvail2, dMin2);
+            double arm1 = dSafe2 / 3.0;
+            double arm2 = 2.0 * arm1;
+
+            cvs[last] = e2.Position;
+            cvs[last - 1] = e2.Position + t2Unit * arm1;
+            double svSpeed2 = System.Math.Abs(layout.B11Side2) * arm1;
+            double hN2_2 = System.Math.Abs(layout.B22Side2) > 1e-12
+                ? (kappa2 * svSpeed2 * svSpeed2) / layout.B22Side2
+                : 0.0;
+            cvs[last - 2] = e2.Position + t2Unit * arm2 + g2Lift2 * hN2_2;
+        }
+
+        return cvs;
+    }
+
+    /// <summary>
+    /// Computes non-rational B-spline / Bezier control points for one G2 Curvature/Arc cross-section:
+    /// exact G0/G1/G2 boundary lead-in shoulders coupled via SPD least-squares to a Form-Factor-modulated
+    /// circular-arc core target curve. Guarantees strict coplanarity when <paramref name="planarNormal"/> is set.
+    /// </summary>
+    private static Vec3[] ComputeG2CurvatureArcSectionCvs(
+        FilletRailStation st,
+        Vec3 t1In,
+        Vec3 t2In,
+        int c1,
+        int c2,
+        int vDeg,
+        int vSpans,
+        double[] vKnots,
+        double b11,
+        double b22,
+        double formFactor,
+        double lead,
+        Vec3? planarNormal)
+    {
+        int vCount = vDeg + vSpans;
+        int last = vCount - 1;
+
+        var e1 = st.Side1Sample;
+        var e2 = st.Side2Sample;
+        Vec3 p1 = e1.Position;
+        Vec3 p2 = e2.Position;
+        Vec3 n1 = e1.SurfaceNormal.UnitizeOrDefault(Vec3.ZAxis);
+        Vec3 n2 = e2.SurfaceNormal.UnitizeOrDefault(Vec3.ZAxis);
+
+        Vec3 t1 = t1In.UnitizeOrDefault(e1.CrossTangent.UnitizeOrDefault((p2 - p1).UnitizeOrDefault(Vec3.XAxis)));
+        Vec3 t2 = t2In.UnitizeOrDefault(e2.CrossTangent.UnitizeOrDefault((p1 - p2).UnitizeOrDefault(-Vec3.XAxis)));
+
+        double dotN = System.Math.Clamp(Vec3.Dot(n1, n2), -1.0, 1.0);
+        double w1 = System.Math.Clamp(System.Math.Sqrt(System.Math.Max(0.0, 0.5 * (1.0 + dotN))), MinCircularWeight, MaxCircularWeight);
+        double theta = System.Math.Clamp(System.Math.Acos(dotN), 1e-4, System.Math.PI - 1e-4);
+
+        // Compute tangent intersection Q along t1, t2 for the reference circular-arc core and safe shoulder clamping.
+        Vec3 d = p2 - p1;
+        double chord = System.Math.Max(d.Length, 1e-6);
+        double eDot = Vec3.Dot(t1, t2);
+        double denom = 1.0 - eDot * eDot;
+        Vec3 q;
+        bool hasIntersect = false;
+        double tanDist1 = 0.0;
+        double tanDist2 = 0.0;
+        if (denom > 1e-8)
+        {
+            double dt1 = Vec3.Dot(d, t1);
+            double dt2 = Vec3.Dot(d, t2);
+            double a = (dt1 - eDot * dt2) / denom;
+            double b = (eDot * dt1 - dt2) / denom;
+            if (a > 1e-8 && b > 1e-8 && a < chord * 50.0 && b < chord * 50.0)
+            {
+                q = 0.5 * ((p1 + t1 * a) + (p2 + t2 * b));
+                hasIntersect = true;
+                tanDist1 = a;
+                tanDist2 = b;
+            }
+            else
+            {
+                q = st.TheoreticalCorner.IsFinite ? st.TheoreticalCorner : 0.5 * (p1 + p2);
+            }
+        }
+        else
+        {
+            q = st.TheoreticalCorner.IsFinite ? st.TheoreticalCorner : 0.5 * (p1 + p2);
+        }
+
+        // Keep reference arc and boundary curvature lifts strictly inside planar Connect end plane when active.
+        Vec3 n1Lift = n1;
+        Vec3 n2Lift = n2;
+        Vec3 g2Lift1 = n1;
+        Vec3 g2Lift2 = n2;
+        if (planarNormal is Vec3 m)
+        {
+            if (EdgeAligner.TryComputePlanarLiftVector(m, t1, n1, out var lift1))
+            {
+                g2Lift1 = lift1;
+                n1Lift = lift1.UnitizeOrDefault(n1);
+            }
+            if (EdgeAligner.TryComputePlanarLiftVector(m, t2, n2, out var lift2))
+            {
+                g2Lift2 = lift2;
+                n2Lift = lift2.UnitizeOrDefault(n2);
+            }
+            q -= m * Vec3.Dot(q - p1, m);
+        }
+
+        double effR = chord / System.Math.Max(2.0 * System.Math.Sin(0.5 * theta), 1e-4);
+        double arcLen = effR * theta;
+
+        double ff = System.Math.Clamp(formFactor, 0.1, 2.0);
+        double clampedLead = System.Math.Clamp(lead, 0.2, 5.0);
+
+        double biasScale1 = 1.0;
+        double biasScale2 = 1.0;
+        if (hasIntersect && System.Math.Abs(tanDist1 - tanDist2) / (tanDist1 + tanDist2) > 1e-4)
+        {
+            double legSum = tanDist1 + tanDist2;
+            biasScale1 = 2.0 * tanDist1 / legSum;
+            biasScale2 = 2.0 * tanDist2 / legSum;
+        }
+
+        // Place exact G0 / G1 / G2 boundary CVs on each constrained side.
+        var cvs = new Vec3[vCount];
+        var isFixed = new bool[vCount];
+
+        cvs[0] = p1;
+        isFixed[0] = true;
+        cvs[last] = p2;
+        isFixed[last] = true;
+
+        double g1 = ComputeSingleGreville(1, vDeg, vKnots);
+        double g2 = ComputeSingleGreville(2, vDeg, vKnots);
+        double g2Ratio = g1 > 1e-12 ? (0.85 * g2 / g1) : 1.70;
+
+        // Higher FormFactor shortens G2 shoulders and flattens the arc core (larger MeasuredMinRadius);
+        // lower FormFactor lengthens G2 shoulders and sharpens the arc core (smaller MeasuredMinRadius).
+        double shoulderScale = 1.25 * System.Math.Pow(ff, -0.25);
+
+        double s1 = System.Math.Sqrt(clampedLead);
+        double s2 = 1.0 / s1;
+
+        double ComputeSafeArm(double rawArm1, bool hasTanCap, double tanCap, out double outArm1)
+        {
+            double maxArm1 = hasTanCap ? tanCap * 0.42 : chord * 0.24;
+            double maxArm2 = hasTanCap ? tanCap * 0.78 : chord * 0.42;
+            double a1 = System.Math.Min(rawArm1, maxArm1);
+            double a2 = a1 * g2Ratio;
+            if (a2 > maxArm2 && a2 > 1e-12)
+            {
+                double shrink = maxArm2 / a2;
+                a1 *= shrink;
+                a2 = maxArm2;
+            }
+
+            double minA1 = 1e-5 * chord;
+            if (a1 < minA1) a1 = minA1;
+            if (a2 < a1 * 1.15) a2 = a1 * 1.15;
+            outArm1 = a1;
+            return a2;
+        }
+
+        double inset1 = 0.0;
+        double inset2 = 0.0;
+
+        if (c1 >= 2 && e1.HasSurface && System.Math.Abs(b22) > 1e-12)
+        {
+            double baseArc1 = arcLen * biasScale1;
+            double arm1_2 = ComputeSafeArm(
+                baseArc1 * g1 * shoulderScale * s1,
+                hasIntersect, tanDist1, out double arm1_1);
+
+            cvs[1] = p1 + t1 * arm1_1;
+            double svSpeed1 = System.Math.Abs(b11) * arm1_1;
+            double kappa1 = e1.NormalCurvatureAlong(t1);
+            double hN2_1 = (kappa1 * svSpeed1 * svSpeed1) / b22;
+            cvs[2] = p1 + t1 * arm1_2 + g2Lift1 * hN2_1;
+            isFixed[1] = true;
+            isFixed[2] = true;
+
+            double maxInset1 = hasIntersect ? tanDist1 * 0.55 : chord * 0.22;
+            inset1 = System.Math.Min(0.48 * arm1_1, maxInset1);
+        }
+
+        if (c2 >= 2 && e2.HasSurface && System.Math.Abs(b22) > 1e-12)
+        {
+            double baseArc2 = arcLen * biasScale2;
+            double arm2_2 = ComputeSafeArm(
+                baseArc2 * g1 * shoulderScale * s2,
+                hasIntersect, tanDist2, out double arm2_1);
+
+            cvs[last - 1] = p2 + t2 * arm2_1;
+            double svSpeed2 = System.Math.Abs(b11) * arm2_1;
+            double kappa2 = e2.NormalCurvatureAlong(t2);
+            double hN2_2 = (kappa2 * svSpeed2 * svSpeed2) / b22;
+            cvs[last - 2] = p2 + t2 * arm2_2 + g2Lift2 * hN2_2;
+            isFixed[last - 1] = true;
+            isFixed[last - 2] = true;
+
+            double maxInset2 = hasIntersect ? tanDist2 * 0.55 : chord * 0.22;
+            inset2 = System.Math.Min(0.48 * arm2_1, maxInset2);
+        }
+
+        // Construct the inset degree-5 circular-arc core target curve A(v) tangent to t1, t2 along the
+        // G2 lead-in shoulders so the transition from boundary curvature to the flat-top circular plateau
+        // is strictly monotone with zero shoulder overshoot.
+        Vec3 pc1 = p1 + t1 * inset1;
+        Vec3 pc2 = p2 + t2 * inset2;
+        double coreChord = System.Math.Max(Vec3.Distance(pc1, pc2), 1e-6);
+        double coreEffR = coreChord / System.Math.Max(2.0 * System.Math.Sin(0.5 * theta), 1e-4);
+        double coreArcLen = coreEffR * theta;
+
+        double wScale = ff >= 1.0
+            ? 1.0 / (1.0 + 0.18 * (ff - 1.0))
+            : System.Math.Pow(ff, -0.35);
+        double wEff = System.Math.Clamp(w1 * wScale, 0.05, 6.0);
+
+        double baseLeg1 = coreArcLen * 0.2;
+        double baseLeg2 = baseLeg1;
+        double kStep = (coreArcLen * coreArcLen) / System.Math.Max(20.0 * coreEffR, 1e-6);
+        double kStep1 = kStep;
+        double kStep2 = kStep;
+
+        double coreTan1 = hasIntersect ? System.Math.Max(tanDist1 - inset1, 1e-6) : 0.0;
+        double coreTan2 = hasIntersect ? System.Math.Max(tanDist2 - inset2, 1e-6) : 0.0;
+        if (hasIntersect && System.Math.Abs(coreTan1 - coreTan2) / (coreTan1 + coreTan2) > 1e-4)
+        {
+            double cLegSum = coreTan1 + coreTan2;
+            double cScale1 = 2.0 * coreTan1 / cLegSum;
+            double cScale2 = 2.0 * coreTan2 / cLegSum;
+            baseLeg1 = System.Math.Min(coreTan1 * 0.65, coreArcLen * 0.2 * cScale1);
+            baseLeg2 = System.Math.Min(coreTan2 * 0.65, coreArcLen * 0.2 * cScale2);
+            kStep1 = kStep * cScale2;
+            kStep2 = kStep * cScale1;
+        }
+
+        Vec3 tb0 = pc1;
+        Vec3 tb5 = pc2;
+        Vec3 tb1 = pc1 + t1 * baseLeg1;
+        Vec3 tb4 = pc2 + t2 * baseLeg2;
+        Vec3 tb2 = tb1 * 2.0 - tb0 + n1Lift * kStep1;
+        Vec3 tb3 = tb4 * 2.0 - tb5 + n2Lift * kStep2;
+
+        Vec3 apex = (0.5 * (pc1 + pc2) + q * wEff) / (1.0 + wEff);
+        Vec3 curMid = (tb0 + tb1 * 5.0 + tb2 * 10.0 + tb3 * 10.0 + tb4 * 5.0 + tb5) * (1.0 / 32.0);
+        Vec3 delta = (apex - curMid) * 1.6;
+        tb2 += delta;
+        tb3 += delta;
+
+        // Collect all free interior V-CV indices.
+        var freeIndices = new List<int>(vCount);
+        Span<int> idxToFree = vCount <= 32 ? stackalloc int[vCount] : new int[vCount];
+        idxToFree.Fill(-1);
+        for (int j = 0; j < vCount; j++)
+        {
+            if (!isFixed[j])
+            {
+                idxToFree[j] = freeIndices.Count;
+                freeIndices.Add(j);
+            }
+        }
+
+        int mFree = freeIndices.Count;
+        if (mFree == 0)
+            return cvs;
+
+        // Solve free interior V-CVs in P1-relative coordinates via SPD least squares matching A(v)
+        // plus light 2nd-difference control-polygon fairing so the polygon stays convex and smooth.
+        // Because all fixed CVs and A(v) lie in planarNormal, the affine SPD solution stays strictly planar.
+        var ata = new double[mFree, mFree];
+        var atb = new double[mFree, 3];
+
+        const int sampleCount = 25;
+        double vMinSample = c1 >= 2 ? 0.20 : 0.05;
+        double vMaxSample = c2 >= 2 ? 0.80 : 0.95;
+        double sampleWeight = 1.0 / sampleCount;
+
+        int vStride = vDeg + 1;
+        Span<double> basis = vStride <= 32 ? stackalloc double[vStride] : new double[vStride];
+
+        for (int s = 0; s < sampleCount; s++)
+        {
+            double v = vMinSample + (vMaxSample - vMinSample) * s / (sampleCount - 1);
+            Vec3 targetRel = EvaluateDegree5BezierPoint(tb0, tb1, tb2, tb3, tb4, tb5, v) - p1;
+
+            int span = BSplineBasis.FindSpan(vCount, vDeg, vKnots, v);
+            BSplineBasis.EvaluateBasisDerivativesInto(span, v, vDeg, vKnots, 0, basis);
+            int jStart = span - vDeg;
+
+            Vec3 rhs = targetRel;
+            for (int r = 0; r <= vDeg; r++)
+            {
+                int j = jStart + r;
+                if (isFixed[j])
+                    rhs -= (cvs[j] - p1) * basis[r];
+            }
+
+            for (int ra = 0; ra <= vDeg; ra++)
+            {
+                int ja = jStart + ra;
+                int row = idxToFree[ja];
+                if (row < 0) continue;
+
+                double wNa = sampleWeight * basis[ra];
+                atb[row, 0] += wNa * rhs.X;
+                atb[row, 1] += wNa * rhs.Y;
+                atb[row, 2] += wNa * rhs.Z;
+
+                for (int rb = 0; rb <= vDeg; rb++)
+                {
+                    int jb = jStart + rb;
+                    int col = idxToFree[jb];
+                    if (col >= 0)
+                        ata[row, col] += wNa * basis[rb];
+                }
+            }
+        }
+
+        // Light 2nd-difference control-polygon fairing (D2 = [1, -2, 1]).
+        const double fairWeight = 4e-3;
+        Span<int> d2Idx = stackalloc int[3];
+        Span<double> d2Coeff = stackalloc double[3] { 1.0, -2.0, 1.0 };
+
+        for (int j = 1; j < vCount - 1; j++)
+        {
+            d2Idx[0] = j - 1;
+            d2Idx[1] = j;
+            d2Idx[2] = j + 1;
+
+            Vec3 fixedRhs = Vec3.Zero;
+            for (int t = 0; t < 3; t++)
+            {
+                int idx = d2Idx[t];
+                if (isFixed[idx])
+                    fixedRhs -= (cvs[idx] - p1) * d2Coeff[t];
+            }
+
+            for (int ta = 0; ta < 3; ta++)
+            {
+                int row = idxToFree[d2Idx[ta]];
+                if (row < 0) continue;
+
+                double wCa = fairWeight * d2Coeff[ta];
+                atb[row, 0] += wCa * fixedRhs.X;
+                atb[row, 1] += wCa * fixedRhs.Y;
+                atb[row, 2] += wCa * fixedRhs.Z;
+
+                for (int tb = 0; tb < 3; tb++)
+                {
+                    int col = idxToFree[d2Idx[tb]];
+                    if (col >= 0)
+                        ata[row, col] += wCa * d2Coeff[tb];
+                }
+            }
+        }
+
+        for (int r = 0; r < mFree; r++)
+            ata[r, r] += 1e-12;
+
+        double[,] solved = DenseLinearSolver.SolveMultiRhs(ata, atb);
+        for (int k = 0; k < mFree; k++)
+        {
+            int j = freeIndices[k];
+            cvs[j] = p1 + new Vec3(solved[k, 0], solved[k, 1], solved[k, 2]);
+        }
+
+        return cvs;
+    }
+
+    private static Vec3 EvaluateDegree5BezierPoint(
+        Vec3 b0, Vec3 b1, Vec3 b2, Vec3 b3, Vec3 b4, Vec3 b5,
+        double t)
+    {
+        double u = 1.0 - t;
+        double u2 = u * u;
+        double u3 = u2 * u;
+        double u4 = u3 * u;
+        double u5 = u4 * u;
+        double t2 = t * t;
+        double t3 = t2 * t;
+        double t4 = t3 * t;
+        double t5 = t4 * t;
+
+        return b0 * u5
+            + b1 * (5.0 * u4 * t)
+            + b2 * (10.0 * u3 * t2)
+            + b3 * (10.0 * u2 * t3)
+            + b4 * (5.0 * u * t4)
+            + b5 * t5;
+    }
+
+    private static double EvaluateBSplineCurveRadiusAt(Vec3[] cvs, int degree, double[] knots, double t)
+    {
+        var curve = new BSplineCurveData
+        {
+            Degree = degree,
+            Knots = knots,
+            ControlPoints = cvs,
+            Weights = null
+        };
+        BSplineBasis.EvaluateCurve(curve, t, out _, out var d1, out var d2, out _);
+        double speedSq = d1.LengthSquared;
+        if (speedSq <= 1e-14)
+            return double.PositiveInfinity;
+
+        double kappa = Vec3.Cross(d1, d2).Length / (speedSq * System.Math.Sqrt(speedSq));
+        return kappa > 1e-12 ? 1.0 / kappa : double.PositiveInfinity;
+    }
+
     private static double EvaluateDegree5BezierMidpointRadius(Vec3[] b)
     {
         // At t = 0.5 for degree-5 Bezier:
@@ -1205,10 +3350,159 @@ public static class FilletSectionSolver
             InterPatchMetrics = source.InterPatchMetrics,
             MeasuredMinRadius = source.MeasuredMinRadius,
             MeasuredMinRadiusU = source.MeasuredMinRadiusU,
+            MeasuredCenterRadius = source.MeasuredCenterRadius,
             EffectiveFormFactor = effectiveFormFactor,
+            CenterRadiusAchieved = source.CenterRadiusAchieved,
+            ReachableMinCenterRadius = source.ReachableMinCenterRadius,
+            ReachableMaxCenterRadius = source.ReachableMaxCenterRadius,
             MinRadiusAdjusted = adjusted,
             MinRadiusAchieved = achieved
         };
+    }
+
+    /// <summary>
+    /// Solves Radius + Specify = Both (simultaneous Tangent Offset contact rails + target Center Radius)
+    /// for G1 Tangent, G2 Curvature, G2 Curvature/Arc, and G3 Curvature by bisecting Form Factor
+    /// over its safe monotone range to match <see cref="FilletParameters.CenterRadius"/>.
+    /// </summary>
+    private static FilletSolveResult SolveBothSpecify(
+        IReadOnlyList<FilletRailStation> stations,
+        FilletParameters parameters,
+        IReadOnlyList<MultiPatchStation>? mergedStations,
+        IReadOnlyList<(EdgeBoundaryInput Side1, EdgeBoundaryInput Side2)>? perPatchInputs,
+        double positionTolerance,
+        Vec3? side1AdjStart,
+        Vec3? side1AdjEnd,
+        Vec3? side2AdjStart,
+        Vec3? side2AdjEnd)
+    {
+        double targetCenterR = System.Math.Max(parameters.CenterRadius, MinPositiveSize);
+        bool isG2Arc = parameters.SectionType == FilletSectionType.G2CurvatureArc;
+        double ffMin = isG2Arc ? 0.02 : 0.10;
+        double ffMax = isG2Arc ? 8.00 : 2.00;
+        int midIdx = stations.Count / 2;
+
+        double EvalAtFF(double ff) => EstimateCenterRadius(stations, parameters with { FormFactor = ff }, midIdx);
+
+        double rAtMin = EvalAtFF(ffMin);
+        double rAtMax = EvalAtFF(ffMax);
+        double reachMin = System.Math.Min(rAtMin, rAtMax);
+        double reachMax = System.Math.Max(rAtMin, rAtMax);
+        bool increasing = rAtMax >= rAtMin;
+
+        double solvedFF;
+        bool achieved;
+
+        if (!double.IsFinite(rAtMin) || !double.IsFinite(rAtMax))
+        {
+            solvedFF = System.Math.Clamp(parameters.FormFactor, 0.1, 2.0);
+            achieved = false;
+        }
+        else if (targetCenterR <= reachMin)
+        {
+            solvedFF = increasing ? ffMin : ffMax;
+            achieved = System.Math.Abs(reachMin - targetCenterR) <= System.Math.Max(1e-3, targetCenterR * 0.01);
+        }
+        else if (targetCenterR >= reachMax)
+        {
+            solvedFF = increasing ? ffMax : ffMin;
+            achieved = System.Math.Abs(reachMax - targetCenterR) <= System.Math.Max(1e-3, targetCenterR * 0.01);
+        }
+        else
+        {
+            double lo = ffMin;
+            double hi = ffMax;
+            for (int iter = 0; iter < 22 && (hi - lo) > 1e-4; iter++)
+            {
+                double mid = 0.5 * (lo + hi);
+                double rMid = EvalAtFF(mid);
+                if (!double.IsFinite(rMid))
+                    break;
+
+                if (System.Math.Abs(rMid - targetCenterR) <= System.Math.Max(1e-4, targetCenterR * 2e-4))
+                {
+                    lo = hi = mid;
+                    break;
+                }
+
+                bool goHigher = increasing ? (rMid < targetCenterR) : (rMid > targetCenterR);
+                if (goHigher)
+                    lo = mid;
+                else
+                    hi = mid;
+            }
+            solvedFF = 0.5 * (lo + hi);
+            achieved = true;
+        }
+
+        var solved = SolveForFormFactor(
+            stations, parameters, solvedFF, mergedStations, perPatchInputs, positionTolerance,
+            side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd);
+
+        double measuredCenterR = solved.MeasuredCenterRadius > 0.0 && double.IsFinite(solved.MeasuredCenterRadius)
+            ? solved.MeasuredCenterRadius
+            : MeasureSectionCenterRadiusAcrossPatches(solved.PatchSurfaces ?? new[] { solved.Surface });
+
+        return new FilletSolveResult
+        {
+            Surface = solved.Surface,
+            PatchSurfaces = solved.PatchSurfaces,
+            EffectiveUDegree = solved.EffectiveUDegree,
+            EffectiveUSpans = solved.EffectiveUSpans,
+            EffectiveVDegree = solved.EffectiveVDegree,
+            EffectiveVSpans = solved.EffectiveVSpans,
+            Side1Metrics = solved.Side1Metrics,
+            Side2Metrics = solved.Side2Metrics,
+            InterPatchMetrics = solved.InterPatchMetrics,
+            MeasuredMinRadius = solved.MeasuredMinRadius,
+            MeasuredMinRadiusU = solved.MeasuredMinRadiusU,
+            MeasuredCenterRadius = measuredCenterR,
+            EffectiveFormFactor = solvedFF,
+            CenterRadiusAchieved = achieved,
+            ReachableMinCenterRadius = reachMin,
+            ReachableMaxCenterRadius = reachMax,
+            MinRadiusAdjusted = false,
+            MinRadiusAchieved = true
+        };
+    }
+
+    private static double MeasureSectionCenterRadiusAcrossPatches(IReadOnlyList<BSplineSurfaceData> patches)
+    {
+        if (patches.Count == 0)
+            return double.PositiveInfinity;
+
+        var midPatch = patches[patches.Count / 2];
+        double uMin = midPatch.UKnots[midPatch.UDegree];
+        double uMax = midPatch.UKnots[midPatch.UCount];
+        double uMid = 0.5 * (uMin + uMax);
+        double vMid = ResolveSectionCenterV(midPatch);
+        return EvaluateSectionRadiusAt(midPatch, uMid, vMid);
+    }
+
+    private static double ResolveSectionCenterV(BSplineSurfaceData surface)
+    {
+        double vMin = surface.VKnots[surface.VDegree];
+        double vMax = surface.VKnots[surface.VCount];
+
+        // For 3-span triple-knot G2 Curvature/Arc VKnots = [0x(p+1), v1x(m), v2x(m), 1x(p+1)],
+        // evaluate at the midpoint of the middle circular-arc span [v1, v2].
+        if (surface.VSpans == 3)
+        {
+            var breaks = new List<double>(2);
+            for (int i = surface.VDegree + 1; i < surface.VCount; i++)
+            {
+                double k = surface.VKnots[i];
+                if (k > vMin + 1e-9 && k < vMax - 1e-9 &&
+                    (breaks.Count == 0 || System.Math.Abs(k - breaks[^1]) > 1e-9))
+                {
+                    breaks.Add(k);
+                }
+            }
+            if (breaks.Count == 2)
+                return 0.5 * (breaks[0] + breaks[1]);
+        }
+
+        return 0.5 * (vMin + vMax);
     }
 
     private static bool MeetsG0G1(BoundaryContinuityMetrics m1, BoundaryContinuityMetrics m2, double g0Tol)

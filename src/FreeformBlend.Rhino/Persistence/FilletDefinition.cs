@@ -173,6 +173,7 @@ public sealed class FilletDefinition
         d.Set("CurvatureSides", (int)p.CurvatureSides);
         d.Set("SpecifyMode", (int)p.SpecifyMode);
         d.Set("Size", p.Size);
+        d.Set("CenterRadius", p.CenterRadius);
         d.Set("FormFactor", p.FormFactor);
         d.Set("Bias", p.Bias);
         d.Set("Lead", p.Lead);
@@ -276,10 +277,11 @@ public sealed class FilletDefinition
             Parameters = new FilletParameters
             {
                 ConstructionType = (FilletConstructionType)System.Math.Clamp(d.GetInteger("ConstructionType", (int)FilletConstructionType.Radius), 0, 2),
-                SectionType = (FilletSectionType)System.Math.Clamp(d.GetInteger("SectionType", (int)FilletSectionType.G2Curvature), 0, 4),
+                SectionType = SanitizeSectionType(d.GetInteger("SectionType", (int)FilletSectionType.G2Curvature)),
                 CurvatureSides = (FilletCurvatureSides)System.Math.Clamp(d.GetInteger("CurvatureSides", (int)FilletCurvatureSides.Both), 0, 2),
-                SpecifyMode = (FilletSpecifyMode)System.Math.Clamp(d.GetInteger("SpecifyMode", (int)FilletSpecifyMode.TangentOffset), 0, 4),
+                SpecifyMode = (FilletSpecifyMode)System.Math.Clamp(d.GetInteger("SpecifyMode", (int)FilletSpecifyMode.TangentOffset), 0, 5),
                 Size = ClampFinite(d.GetDouble("Size", 5.0), 1e-3, 1e6, 5.0),
+                CenterRadius = ClampFinite(d.GetDouble("CenterRadius", 3.5), 1e-3, 1e6, 3.5),
                 FormFactor = ClampFinite(d.GetDouble("FormFactor", 1.0), 0.1, 2.0, 1.0),
                 Bias = ClampFinite(d.GetDouble("Bias", 1.0), 0.2, 5.0, 1.0),
                 Lead = ClampFinite(d.GetDouble("Lead", 1.0), 0.2, 5.0, 1.0),
@@ -484,6 +486,11 @@ public sealed class FilletDefinition
         }
         return list;
     }
+
+    private static FilletSectionType SanitizeSectionType(int raw) =>
+        Enum.IsDefined(typeof(FilletSectionType), raw)
+            ? (FilletSectionType)raw
+            : FilletSectionType.G2Curvature;
 
     private static EdgeAlignMode SanitizeEdgeAlignMode(int raw) => (EdgeAlignMode)raw switch
     {

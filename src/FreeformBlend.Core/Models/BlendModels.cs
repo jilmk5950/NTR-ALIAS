@@ -370,9 +370,23 @@ public sealed class BSplineSurfaceData
 
     public int UCount => ControlPoints.GetLength(0);
     public int VCount => ControlPoints.GetLength(1);
-    public int USpans => UCount - UDegree;
-    public int VSpans => VCount - VDegree;
+    public int USpans => CountDistinctSpans(UKnots, UDegree, UCount);
+    public int VSpans => CountDistinctSpans(VKnots, VDegree, VCount);
     public bool IsSingleSpan => USpans == 1 && VSpans == 1;
+
+    private static int CountDistinctSpans(double[]? knots, int degree, int count)
+    {
+        if (knots is null || knots.Length < count + degree + 1 || count <= degree)
+            return System.Math.Max(1, count - degree);
+
+        int spans = 0;
+        for (int i = degree; i < count; i++)
+        {
+            if (knots[i + 1] - knots[i] > 1e-12)
+                spans++;
+        }
+        return System.Math.Max(1, spans);
+    }
 }
 
 /// <summary>

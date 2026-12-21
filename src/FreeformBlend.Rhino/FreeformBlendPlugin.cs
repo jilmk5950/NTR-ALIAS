@@ -557,10 +557,11 @@ public sealed class FreeformBlendPlugin : PlugIn
         def.Parameters = p with
         {
             ConstructionType = (FilletConstructionType)System.Math.Clamp(Settings.GetInteger("FilletPref.ConstructionType", (int)p.ConstructionType), 0, 2),
-            SectionType = (FilletSectionType)System.Math.Clamp(Settings.GetInteger("FilletPref.SectionType", (int)p.SectionType), 0, 4),
+            SectionType = SanitizeFilletSectionType(Settings.GetInteger("FilletPref.SectionType", (int)p.SectionType)),
             CurvatureSides = (FilletCurvatureSides)System.Math.Clamp(Settings.GetInteger("FilletPref.CurvatureSides", (int)p.CurvatureSides), 0, 2),
-            SpecifyMode = (FilletSpecifyMode)System.Math.Clamp(Settings.GetInteger("FilletPref.SpecifyMode", (int)p.SpecifyMode), 0, 4),
+            SpecifyMode = (FilletSpecifyMode)System.Math.Clamp(Settings.GetInteger("FilletPref.SpecifyMode", (int)p.SpecifyMode), 0, 5),
             Size = System.Math.Clamp(Settings.GetDouble("FilletPref.Size", p.Size), 1e-3, 1e6),
+            CenterRadius = System.Math.Clamp(Settings.GetDouble("FilletPref.CenterRadius", p.CenterRadius), 1e-3, 1e6),
             FormFactor = System.Math.Clamp(Settings.GetDouble("FilletPref.FormFactor", p.FormFactor), 0.1, 2.0),
             Bias = System.Math.Clamp(Settings.GetDouble("FilletPref.Bias", p.Bias), 0.2, 5.0),
             Lead = System.Math.Clamp(Settings.GetDouble("FilletPref.Lead", p.Lead), 0.2, 5.0),
@@ -616,6 +617,7 @@ public sealed class FreeformBlendPlugin : PlugIn
         Settings.SetInteger("FilletPref.CurvatureSides", (int)p.CurvatureSides);
         Settings.SetInteger("FilletPref.SpecifyMode", (int)p.SpecifyMode);
         Settings.SetDouble("FilletPref.Size", System.Math.Clamp(p.Size, 1e-3, 1e6));
+        Settings.SetDouble("FilletPref.CenterRadius", System.Math.Clamp(p.CenterRadius, 1e-3, 1e6));
         Settings.SetDouble("FilletPref.FormFactor", System.Math.Clamp(p.FormFactor, 0.1, 2.0));
         Settings.SetDouble("FilletPref.Bias", System.Math.Clamp(p.Bias, 0.2, 5.0));
         Settings.SetDouble("FilletPref.Lead", System.Math.Clamp(p.Lead, 0.2, 5.0));
@@ -731,6 +733,11 @@ public sealed class FreeformBlendPlugin : PlugIn
         var defaults = new CurveFilletDefinition();
         SaveCurveFilletUserPreferences(defaults, markToolOptionsSaved: false);
     }
+
+    private static FilletSectionType SanitizeFilletSectionType(int raw) =>
+        Enum.IsDefined(typeof(FilletSectionType), raw)
+            ? (FilletSectionType)raw
+            : FilletSectionType.G2Curvature;
 
     private static EdgeAlignMode SanitizeFilletFlowMode(int raw) => (EdgeAlignMode)raw switch
     {

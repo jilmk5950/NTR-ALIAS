@@ -2695,7 +2695,7 @@ public static class SingleSpanBlendSolver
         }
     }
 
-    private static void ReMatchSideContinuity(
+    internal static void ReMatchSideContinuity(
         Vec3[,] controlPoints,
         EdgeBoundaryInput side,
         int uDegree,

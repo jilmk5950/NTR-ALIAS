@@ -1735,9 +1735,12 @@ public static class FilletRailSolver
         double minR = System.Math.Max(targetCenterRadius * (hasBias ? 0.12 : 0.25), tol * 10.0);
         double maxR = targetCenterRadius * (hasBias ? 6.0 : 3.5);
 
-        double heuristicFactor = parameters.SectionType == FilletSectionType.G1Tangent
-            ? (0.55 + 0.45 * ff)
-            : (0.68 + 0.32 * ff);
+        double heuristicFactor = parameters.SectionType switch
+        {
+            FilletSectionType.G1Tangent => 0.55 + 0.45 * ff,
+            FilletSectionType.G2CurvatureArc => 0.62 + 0.13 * ff,
+            _ => 0.68 + 0.32 * ff
+        };
 
         double seedR = prevEffectiveRadius.HasValue && double.IsFinite(prevEffectiveRadius.Value)
             ? System.Math.Clamp(prevEffectiveRadius.Value, minR, maxR)
@@ -1779,7 +1782,7 @@ public static class FilletRailSolver
             }
         }
 
-        double convTol = System.Math.Max(tol * 0.5, targetCenterRadius * 2e-3);
+        double convTol = System.Math.Max(tol * 0.1, targetCenterRadius * 1e-4);
         RawStation best = seedSt;
         double bestErr = System.Math.Abs(seedMidR - targetCenterRadius);
         if (bestErr <= convTol)
@@ -1840,7 +1843,7 @@ public static class FilletRailSolver
 
         if (bracketed)
         {
-            for (int iter = 0; iter < 10 && (rHi - rLo) > System.Math.Max(tol * 0.1, targetCenterRadius * 1e-4); iter++)
+            for (int iter = 0; iter < 14 && (rHi - rLo) > System.Math.Max(tol * 0.05, targetCenterRadius * 2e-5); iter++)
             {
                 double rMid = 0.5 * (rLo + rHi);
                 if (!TryEvalAtRadius(rMid, best.U1, best.V1, best.U2, best.V2, out RawStation cand, out double midR))

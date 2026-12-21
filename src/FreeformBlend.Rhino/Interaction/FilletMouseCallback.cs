@@ -770,7 +770,8 @@ public sealed class FilletMouseCallback : MouseCallback
             FilletSectionType.G0Chamfer => FilletSectionType.G1Circular,
             FilletSectionType.G1Circular => FilletSectionType.G1Tangent,
             FilletSectionType.G1Tangent => FilletSectionType.G2Curvature,
-            FilletSectionType.G2Curvature => FilletSectionType.G3Curvature,
+            FilletSectionType.G2Curvature => FilletSectionType.G2CurvatureArc,
+            FilletSectionType.G2CurvatureArc => FilletSectionType.G3Curvature,
             _ => FilletSectionType.G0Chamfer
         };
 

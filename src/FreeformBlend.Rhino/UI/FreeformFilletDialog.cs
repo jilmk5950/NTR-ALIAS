@@ -31,13 +31,27 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
     private Action? _pendingStepperAction;
     private readonly List<FilletSpecifyMode> _currentSpecifyModes = new();
     private double _sizeSliderMax = 50.0;
+    private double _bothCenterSliderMax = 50.0;
+    private FilletSpecifyMode _lastActiveSpecify = FilletSpecifyMode.TangentOffset;
+    private double _lastMeasuredCenterRadius = double.NaN;
 
     // --- Tab 1: Fillet ---
     // 1. Construction & Section Type
     private readonly DropDown _constructionType = ControlWindowPrimitives.CreateCompactDropDown(
         "Radius", "Arc / Chord", "Existing Theoretical");
+    // Explicit dropdown ordering matches Alias 2026 UI while preserving wire enum values (G2CurvatureArc = 5).
+    private static readonly FilletSectionType[] SectionTypes =
+    [
+        FilletSectionType.G0Chamfer,
+        FilletSectionType.G1Circular,
+        FilletSectionType.G1Tangent,
+        FilletSectionType.G2Curvature,
+        FilletSectionType.G2CurvatureArc,
+        FilletSectionType.G3Curvature
+    ];
+
     private readonly DropDown _sectionType = ControlWindowPrimitives.CreateCompactDropDown(
-        "G0 Chamfer", "G1 Circular", "G1 Tangent", "G2 Curvature", "G3 Curvature");
+        "G0 Chamfer", "G1 Circular", "G1 Tangent", "G2 Curvature", "G2 Curvature/Arc", "G3 Curvature");
 
     private readonly Panel _curvatureSidesPanel = new();
     private readonly DropDown _curvatureSides = ControlWindowPrimitives.CreateCompactDropDown(
@@ -45,9 +59,26 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
 
     private readonly DropDown _specifyMode = ControlWindowPrimitives.CreateCompactDropDown("Tangent Offset");
 
+    private readonly Panel _singleSizePanel = new();
+    private readonly Label _sizeLabel = ControlWindowPrimitives.MakeLeftLabel("Tan. Offset", 68);
     private readonly Slider _sizeSlider = ControlWindowPrimitives.CreateSmoothSlider(1, 1000, 100);
     private readonly NumericStepper _sizeNum = ControlWindowPrimitives.CreateStepper(
         0.01, 100000.0, 0.5, 3, 66, "Primary fillet size (Radius / Tangent Offset / Center Radius / Chord / Tangent Length)");
+
+    // Dual size rows for Radius + Specify == Both (G1 Tangent / G2 Curvature / G2 Curvature/Arc / G3 Curvature)
+    private readonly Panel _bothSizePanel = new();
+    private readonly Slider _bothOffsetSlider = ControlWindowPrimitives.CreateSmoothSlider(1, 1000, 100);
+    private readonly NumericStepper _bothOffsetNum = ControlWindowPrimitives.CreateStepper(
+        0.01, 100000.0, 0.5, 3, 66, "Tangent Offset distance determining contact rails");
+    private readonly Slider _bothCenterRadSlider = ControlWindowPrimitives.CreateSmoothSlider(1, 1000, 100);
+    private readonly NumericStepper _bothCenterRadNum = ControlWindowPrimitives.CreateStepper(
+        0.01, 100000.0, 0.5, 3, 66, "Target cross-section curvature radius at fillet center");
+    private readonly Label _effFormFactorLabel = new()
+    {
+        Font = ControlWindowPrimitives.DiagFont,
+        TextColor = ControlWindowPrimitives.MutedTextColor,
+        Text = "Eff. FF: 1.00"
+    };
 
     private readonly Panel _formFactorPanel = new();
     private readonly Slider _formFactorSlider = ControlWindowPrimitives.CreateSmoothSlider(10, 200, 20);
@@ -219,7 +250,7 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
 
         _allSteppers =
         [
-            _sizeNum, _formFactorNum, _biasNum, _leadNum, _minRadiusNum, _crownNum, _crownShapeNum, _crownPosNum,
+            _sizeNum, _bothOffsetNum, _bothCenterRadNum, _formFactorNum, _biasNum, _leadNum, _minRadiusNum, _crownNum, _crownShapeNum, _crownPosNum,
             _stationUNum, _stationSizeNum, _rangeStartNum, _rangeEndNum,
             _uDegNum, _uSpansNum, _vDegNum, _vSpansNum, _shortEdgeTolNum,
             _combCountNum, _combDensityNum, _combScaleNum, _combPosNum, _dragSensNum
@@ -326,15 +357,41 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
         stack.Items.Add(_curvatureSidesPanel);
 
         stack.Items.Add(ControlWindowPrimitives.MakeLabeledRow("Specify", _specifyMode, 74));
-        stack.Items.Add(ControlWindowPrimitives.MakeSliderRow("Size", _sizeSlider, _sizeNum, 58));
 
-        _formFactorPanel.Content = ControlWindowPrimitives.MakeSliderRow("Form Fact.", _formFactorSlider, _formFactorNum, 58);
+        _singleSizePanel.Content = new TableLayout
+        {
+            Spacing = new Size(4, 0),
+            Rows =
+            {
+                new TableRow(
+                    new TableCell(_sizeLabel, false),
+                    new TableCell(_sizeSlider, true),
+                    new TableCell(_sizeNum, false))
+            }
+        };
+        stack.Items.Add(_singleSizePanel);
+
+        _bothSizePanel.Content = new StackLayout
+        {
+            Orientation = Orientation.Vertical,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Spacing = 3,
+            Items =
+            {
+                ControlWindowPrimitives.MakeSliderRow("Tan. Offset", _bothOffsetSlider, _bothOffsetNum, 68),
+                ControlWindowPrimitives.MakeSliderRow("Center Rad.", _bothCenterRadSlider, _bothCenterRadNum, 68),
+                _effFormFactorLabel
+            }
+        };
+        stack.Items.Add(_bothSizePanel);
+
+        _formFactorPanel.Content = ControlWindowPrimitives.MakeSliderRow("Form Fact.", _formFactorSlider, _formFactorNum, 68);
         stack.Items.Add(_formFactorPanel);
 
-        _biasPanel.Content = ControlWindowPrimitives.MakeSliderRow("Bias", _biasSlider, _biasNum, 58);
+        _biasPanel.Content = ControlWindowPrimitives.MakeSliderRow("Bias", _biasSlider, _biasNum, 68);
         stack.Items.Add(_biasPanel);
 
-        _leadPanel.Content = ControlWindowPrimitives.MakeSliderRow("Lead", _leadSlider, _leadNum, 58);
+        _leadPanel.Content = ControlWindowPrimitives.MakeSliderRow("Lead", _leadSlider, _leadNum, 68);
         stack.Items.Add(_leadPanel);
 
         _minRadiusPanel.Content = new StackLayout
@@ -599,6 +656,7 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
         {
             if (_suppressEvents) return;
             RefreshSpecifyDropDown(preserveSelection: true);
+            OnSpecifyModeSwitched();
             UpdateConditionalVisibility();
             EmitChanged();
         };
@@ -607,12 +665,25 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
         {
             if (_suppressEvents) return;
             RefreshSpecifyDropDown(preserveSelection: true);
+            OnSpecifyModeSwitched();
+            UpdateExplicitVDegreeBounds();
             UpdateConditionalVisibility();
             EmitChanged();
         };
 
-        _curvatureSides.SelectedIndexChanged += (_, _) => EmitChanged();
-        _specifyMode.SelectedIndexChanged += (_, _) => EmitChanged();
+        _curvatureSides.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            UpdateExplicitVDegreeBounds();
+            EmitChanged();
+        };
+        _specifyMode.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            OnSpecifyModeSwitched();
+            UpdateConditionalVisibility();
+            EmitChanged();
+        };
 
         // Adaptive Size slider <-> stepper
         _sizeSlider.ValueChanged += (_, _) =>
@@ -629,7 +700,47 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
         {
             if (_suppressEvents) return;
             _suppressEvents = true;
-            SyncSizeSliderFromValue(_sizeNum.Value);
+            SyncAdaptiveSlider(_sizeSlider, _sizeNum.Value, ref _sizeSliderMax);
+            _suppressEvents = false;
+            EmitStepperChanged();
+        };
+
+        // Both-mode Tangent Offset slider <-> stepper
+        _bothOffsetSlider.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            double val = System.Math.Max(0.01, (_bothOffsetSlider.Value / 1000.0) * _sizeSliderMax);
+            _bothOffsetNum.Value = System.Math.Clamp(val, _bothOffsetNum.MinValue, _bothOffsetNum.MaxValue);
+            _suppressEvents = false;
+            EmitSliderDragging();
+        };
+        _bothOffsetSlider.MouseUp += (_, _) => _sliderSettleGuard.CompleteNow();
+        _bothOffsetNum.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            SyncAdaptiveSlider(_bothOffsetSlider, _bothOffsetNum.Value, ref _sizeSliderMax);
+            _suppressEvents = false;
+            EmitStepperChanged();
+        };
+
+        // Both-mode Center Radius slider <-> stepper
+        _bothCenterRadSlider.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            double val = System.Math.Max(0.01, (_bothCenterRadSlider.Value / 1000.0) * _bothCenterSliderMax);
+            _bothCenterRadNum.Value = System.Math.Clamp(val, _bothCenterRadNum.MinValue, _bothCenterRadNum.MaxValue);
+            _suppressEvents = false;
+            EmitSliderDragging();
+        };
+        _bothCenterRadSlider.MouseUp += (_, _) => _sliderSettleGuard.CompleteNow();
+        _bothCenterRadNum.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            SyncAdaptiveSlider(_bothCenterRadSlider, _bothCenterRadNum.Value, ref _bothCenterSliderMax);
             _suppressEvents = false;
             EmitStepperChanged();
         };
@@ -649,6 +760,7 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
         {
             if (_suppressEvents) return;
             UpdateCrownLimits();
+            UpdateExplicitVDegreeBounds();
             UpdateConditionalVisibility();
             EmitChanged();
         };
@@ -662,12 +774,13 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
             if (_suppressEvents) return;
             if (_variableFilletsCheck.Checked == true && _definition.Parameters.VariableStations is not { Count: >= 2 })
             {
+                double initSize = _bothSizePanel.Visible ? _bothOffsetNum.Value : _sizeNum.Value;
                 _definition.Parameters = _definition.Parameters with
                 {
                     VariableStations = new List<VariableFilletStation>
                     {
-                        new(0.0, _sizeNum.Value),
-                        new(1.0, _sizeNum.Value)
+                        new(0.0, initSize),
+                        new(1.0, initSize)
                     }
                 };
                 RefreshStationControls(selectedIndex: 0);
@@ -702,13 +815,19 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
         _explicitControlCheck.CheckedChanged += (_, _) =>
         {
             if (_suppressEvents) return;
+            UpdateExplicitVDegreeBounds();
             UpdateConditionalVisibility();
             EmitChanged();
         };
         _uDegNum.ValueChanged += (_, _) => EmitStepperChanged();
         _uSpansNum.ValueChanged += (_, _) => EmitStepperChanged();
         _vDegNum.ValueChanged += (_, _) => EmitStepperChanged();
-        _vSpansNum.ValueChanged += (_, _) => EmitStepperChanged();
+        _vSpansNum.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            UpdateExplicitVDegreeBounds();
+            EmitStepperChanged();
+        };
 
         _outputType.SelectedIndexChanged += (_, _) => EmitChanged();
         _bezierCheck.CheckedChanged += (_, _) => EmitChanged();
@@ -771,13 +890,21 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
         var p = _definition.Parameters;
 
         _constructionType.SelectedIndex = System.Math.Clamp((int)p.ConstructionType, 0, 2);
-        _sectionType.SelectedIndex = System.Math.Clamp((int)p.SectionType, 0, 4);
+        _sectionType.SelectedIndex = SectionTypeToIndex(p.SectionType);
         _curvatureSides.SelectedIndex = System.Math.Clamp((int)p.CurvatureSides, 0, 2);
 
-        RefreshSpecifyDropDown(preserveSelection: false, targetSpecify: p.ResolveEffectiveSpecify());
+        var effectiveSpecify = p.ResolveEffectiveSpecify();
+        RefreshSpecifyDropDown(preserveSelection: false, targetSpecify: effectiveSpecify);
+        _lastActiveSpecify = effectiveSpecify;
 
         _sizeNum.Value = System.Math.Clamp(p.Size, _sizeNum.MinValue, _sizeNum.MaxValue);
-        SyncSizeSliderFromValue(_sizeNum.Value);
+        SyncAdaptiveSlider(_sizeSlider, _sizeNum.Value, ref _sizeSliderMax);
+
+        _bothOffsetNum.Value = System.Math.Clamp(p.Size, _bothOffsetNum.MinValue, _bothOffsetNum.MaxValue);
+        SyncAdaptiveSlider(_bothOffsetSlider, _bothOffsetNum.Value, ref _sizeSliderMax);
+
+        _bothCenterRadNum.Value = System.Math.Clamp(p.CenterRadius, _bothCenterRadNum.MinValue, _bothCenterRadNum.MaxValue);
+        SyncAdaptiveSlider(_bothCenterRadSlider, _bothCenterRadNum.Value, ref _bothCenterSliderMax);
 
         SetLinearSliderAndStepper(_formFactorSlider, _formFactorNum, p.FormFactor, 100.0);
         SetLogSliderAndStepper(_biasSlider, _biasNum, p.Bias);
@@ -805,8 +932,10 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
         _explicitControlCheck.Checked = p.ExplicitControl;
         _uDegNum.Value = System.Math.Clamp(p.UDegree, 1, 9);
         _uSpansNum.Value = System.Math.Clamp(p.USpans, 1, 32);
-        _vDegNum.Value = System.Math.Clamp(p.VDegree, 2, 9);
         _vSpansNum.Value = System.Math.Clamp(p.VSpans, 1, 8);
+        int minVDeg = System.Math.Clamp(p.MinimumVDegree(), 1, 9);
+        _vDegNum.MinValue = minVDeg;
+        _vDegNum.Value = System.Math.Clamp(p.VDegree, minVDeg, 9);
 
         _outputType.SelectedIndex = System.Math.Clamp((int)p.OutputType, 0, 1);
         _bezierCheck.Checked = p.BezierSurfaces;
@@ -849,9 +978,12 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
             _statusLabel.Text = "Surface Fillet solve failed";
             _diagnosticsLabel.Text = error ?? "Unable to solve Surface Fillet.";
             _minRadiusStatusLabel.Text = "Min R: —";
+            _effFormFactorLabel.Text = "Eff. FF: —";
+            _lastMeasuredCenterRadius = double.NaN;
             return;
         }
 
+        _lastMeasuredCenterRadius = res.MeasuredCenterRadius;
         string patchTag = res.PatchSurfaces is { Count: > 1 } patches
             ? $"{patches.Count} patches"
             : $"U({res.EffectiveUDegree}/{res.EffectiveUSpans}sp) V({res.EffectiveVDegree}/{res.EffectiveVSpans}sp)";
@@ -859,11 +991,24 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
         _statusLabel.Text = $"{patchTag}{ratTag} · MinR={res.MeasuredMinRadius:F3}";
 
         var p = _definition.Parameters;
+        string centerRText = double.IsFinite(res.MeasuredCenterRadius) && res.MeasuredCenterRadius > 0.0 && res.MeasuredCenterRadius < 1e7
+            ? $"{res.MeasuredCenterRadius:F3}"
+            : "∞";
+        _effFormFactorLabel.Text = res.CenterRadiusAchieved
+            ? $"Eff. FF: {res.EffectiveFormFactor:F2} (Center R: {centerRText} ✓)"
+            : $"Eff. FF: {res.EffectiveFormFactor:F2} (Clamped · Range [{res.ReachableMinCenterRadius:F2}..{res.ReachableMaxCenterRadius:F2}])";
+
         var (c1, c2) = p.ResolveSideContinuities();
         string s1Line = FormatSideDiag("S1", c1, res.Side1Metrics, _definition.G2Metric, modelAbsoluteTolerance);
         string s2Line = FormatSideDiag("S2", c2, res.Side2Metrics, _definition.G2Metric, modelAbsoluteTolerance);
 
-        if (p.SupportsMinimumRadius && p.UseMinimumRadius)
+        if (p.IsBothSpecifyActive && !res.CenterRadiusAchieved)
+        {
+            string warn = $"Center R {p.CenterRadius:F3} out of range [{res.ReachableMinCenterRadius:F3}..{res.ReachableMaxCenterRadius:F3}]";
+            _minRadiusStatusLabel.Text = $"Measured Min R: {res.MeasuredMinRadius:F3} (at U={res.MeasuredMinRadiusU:F2})";
+            _diagnosticsLabel.Text = $"{s1Line}\n{s2Line}\n{warn}";
+        }
+        else if (p.SupportsMinimumRadius && p.UseMinimumRadius)
         {
             string minState = res.MinRadiusAchieved
                 ? (res.MinRadiusAdjusted
@@ -905,7 +1050,7 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
     private void RefreshSpecifyDropDown(bool preserveSelection, FilletSpecifyMode? targetSpecify = null)
     {
         var construction = (FilletConstructionType)System.Math.Clamp(_constructionType.SelectedIndex, 0, 2);
-        var section = (FilletSectionType)System.Math.Clamp(_sectionType.SelectedIndex, 0, 4);
+        var section = IndexToSectionType(_sectionType.SelectedIndex);
 
         FilletSpecifyMode desired = targetSpecify ??
             (preserveSelection && _specifyMode.SelectedIndex >= 0 && _specifyMode.SelectedIndex < _currentSpecifyModes.Count
@@ -928,6 +1073,7 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
             {
                 _currentSpecifyModes.Add(FilletSpecifyMode.TangentOffset);
                 _currentSpecifyModes.Add(FilletSpecifyMode.CenterRadius);
+                _currentSpecifyModes.Add(FilletSpecifyMode.Both);
             }
         }
         else
@@ -945,7 +1091,27 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
         int idx = _currentSpecifyModes.IndexOf(desired);
         _specifyMode.SelectedIndex = idx >= 0 ? idx : 0;
         _specifyMode.Enabled = _currentSpecifyModes.Count > 1;
+        UpdateSizeLabel();
         _suppressEvents = prevSuppress;
+    }
+
+    private void UpdateSizeLabel()
+    {
+        var mode = (_specifyMode.SelectedIndex >= 0 && _specifyMode.SelectedIndex < _currentSpecifyModes.Count)
+            ? _currentSpecifyModes[_specifyMode.SelectedIndex]
+            : FilletSpecifyMode.TangentOffset;
+
+        (_sizeLabel.Text, string tip) = mode switch
+        {
+            FilletSpecifyMode.Radius => ("Radius", "Circular rolling-ball fillet radius"),
+            FilletSpecifyMode.CenterRadius => ("Center Rad.", "Target cross-section radius of curvature at fillet center (v = 0.5)"),
+            FilletSpecifyMode.ChordalLength => ("Chord Len.", "Straight-line chord width between contact rails"),
+            FilletSpecifyMode.TangentLength => ("Tan. Length", "Distance along each parent tangent from theoretical corner"),
+            _ => ("Tan. Offset", "Rolling-ball tangent offset distance")
+        };
+
+        _sizeLabel.ToolTip = tip;
+        _sizeNum.ToolTip = tip;
     }
 
     private static string FormatSpecifyName(FilletSpecifyMode mode) => mode switch
@@ -953,21 +1119,120 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
         FilletSpecifyMode.Radius => "Radius",
         FilletSpecifyMode.TangentOffset => "Tangent Offset",
         FilletSpecifyMode.CenterRadius => "Center Radius",
+        FilletSpecifyMode.Both => "Both",
         FilletSpecifyMode.ChordalLength => "Chordal Length",
         FilletSpecifyMode.TangentLength => "Tangent Length",
         _ => "Tangent Offset"
     };
 
+    private FilletSpecifyMode GetSelectedSpecifyMode() =>
+        (_specifyMode.SelectedIndex >= 0 && _specifyMode.SelectedIndex < _currentSpecifyModes.Count)
+            ? _currentSpecifyModes[_specifyMode.SelectedIndex]
+            : FilletSpecifyMode.TangentOffset;
+
+    private void OnSpecifyModeSwitched()
+    {
+        var newMode = GetSelectedSpecifyMode();
+        var prevMode = _lastActiveSpecify;
+        _lastActiveSpecify = newMode;
+
+        bool prevSuppress = _suppressEvents;
+        _suppressEvents = true;
+
+        if (newMode == FilletSpecifyMode.Both && prevMode != FilletSpecifyMode.Both)
+        {
+            if (prevMode == FilletSpecifyMode.CenterRadius)
+            {
+                double targetCenter = System.Math.Clamp(_sizeNum.Value, _bothCenterRadNum.MinValue, _bothCenterRadNum.MaxValue);
+                _bothCenterRadNum.Value = targetCenter;
+                SyncAdaptiveSlider(_bothCenterRadSlider, targetCenter, ref _bothCenterSliderMax);
+
+                double nextOffset = _bothOffsetNum.Value > targetCenter * 1.05
+                    ? _bothOffsetNum.Value
+                    : System.Math.Clamp(targetCenter * 1.35, _bothOffsetNum.MinValue, _bothOffsetNum.MaxValue);
+                _bothOffsetNum.Value = nextOffset;
+                SyncAdaptiveSlider(_bothOffsetSlider, nextOffset, ref _sizeSliderMax);
+            }
+            else
+            {
+                double offsetVal = System.Math.Clamp(_sizeNum.Value, _bothOffsetNum.MinValue, _bothOffsetNum.MaxValue);
+                _bothOffsetNum.Value = offsetVal;
+                SyncAdaptiveSlider(_bothOffsetSlider, offsetVal, ref _sizeSliderMax);
+
+                // Seed Center Radius cleanly from last measured center radius if available, else ~0.72 * offset.
+                double seedCenter = double.IsFinite(_lastMeasuredCenterRadius) && _lastMeasuredCenterRadius > 1e-3 && _lastMeasuredCenterRadius < offsetVal * 1.5
+                    ? _lastMeasuredCenterRadius
+                    : offsetVal * 0.72;
+                seedCenter = System.Math.Clamp(seedCenter, _bothCenterRadNum.MinValue, _bothCenterRadNum.MaxValue);
+                _bothCenterRadNum.Value = seedCenter;
+                SyncAdaptiveSlider(_bothCenterRadSlider, seedCenter, ref _bothCenterSliderMax);
+            }
+        }
+        else if (prevMode == FilletSpecifyMode.Both && newMode != FilletSpecifyMode.Both)
+        {
+            double carryVal = newMode == FilletSpecifyMode.CenterRadius
+                ? _bothCenterRadNum.Value
+                : _bothOffsetNum.Value;
+            _sizeNum.Value = System.Math.Clamp(carryVal, _sizeNum.MinValue, _sizeNum.MaxValue);
+            SyncAdaptiveSlider(_sizeSlider, _sizeNum.Value, ref _sizeSliderMax);
+        }
+
+        UpdateSizeLabel();
+        _suppressEvents = prevSuppress;
+    }
+
+    private static int SectionTypeToIndex(FilletSectionType section)
+    {
+        int idx = Array.IndexOf(SectionTypes, section);
+        return idx >= 0 ? idx : Array.IndexOf(SectionTypes, FilletSectionType.G2Curvature);
+    }
+
+    private static FilletSectionType IndexToSectionType(int index) =>
+        SectionTypes[System.Math.Clamp(index, 0, SectionTypes.Length - 1)];
+
+    private void UpdateExplicitVDegreeBounds()
+    {
+        var section = IndexToSectionType(_sectionType.SelectedIndex);
+        var curvSides = (FilletCurvatureSides)System.Math.Clamp(_curvatureSides.SelectedIndex, 0, 2);
+        var crownMode = (CrownMode)System.Math.Clamp(_crownMode.SelectedIndex, 0, 2);
+        bool explicitOn = _explicitControlCheck.Checked == true;
+        int vSpans = (int)System.Math.Clamp(System.Math.Round(_vSpansNum.Value), 1, 8);
+
+        var probe = new FilletParameters
+        {
+            SectionType = section,
+            CurvatureSides = curvSides,
+            CrownMode = crownMode,
+            ExplicitControl = explicitOn,
+            VSpans = vSpans
+        };
+
+        int minVDeg = System.Math.Clamp(probe.MinimumVDegree(), 1, 9);
+        bool prev = _suppressEvents;
+        _suppressEvents = true;
+        _vDegNum.MinValue = minVDeg;
+        if (_vDegNum.Value < minVDeg)
+            _vDegNum.Value = minVDeg;
+        _suppressEvents = prev;
+    }
+
     private void UpdateConditionalVisibility()
     {
         var construction = (FilletConstructionType)System.Math.Clamp(_constructionType.SelectedIndex, 0, 2);
-        var section = (FilletSectionType)System.Math.Clamp(_sectionType.SelectedIndex, 0, 4);
-        bool supportsFormFactor = section is FilletSectionType.G1Tangent or FilletSectionType.G2Curvature or FilletSectionType.G3Curvature;
-        bool supportsLead = (new FilletParameters { SectionType = section }).SupportsLead;
-        bool supportsMinRadius = construction != FilletConstructionType.Radius && supportsFormFactor;
+        var section = IndexToSectionType(_sectionType.SelectedIndex);
+        var specify = GetSelectedSpecifyMode();
+        var probe = new FilletParameters { ConstructionType = construction, SectionType = section, SpecifyMode = specify };
+        bool supportsFormFactor = probe.SupportsFormFactor;
+        bool supportsLead = probe.SupportsLead;
+        bool supportsMinRadius = probe.SupportsMinimumRadius;
+        bool isBothMode = probe.IsBothSpecifyActive;
 
-        _curvatureSidesPanel.Visible = section is FilletSectionType.G2Curvature or FilletSectionType.G3Curvature;
-        _formFactorPanel.Visible = supportsFormFactor;
+        _curvatureSidesPanel.Visible = section is FilletSectionType.G2Curvature
+            or FilletSectionType.G2CurvatureArc
+            or FilletSectionType.G3Curvature;
+        _singleSizePanel.Visible = !isBothMode;
+        _bothSizePanel.Visible = isBothMode;
+        _formFactorPanel.Visible = supportsFormFactor && !isBothMode;
         _biasPanel.Visible = true;
         _leadPanel.Visible = supportsLead;
         _minRadiusPanel.Visible = supportsMinRadius;
@@ -980,7 +1245,12 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
         _variablePanel.Visible = varOn;
         _sizeSlider.Enabled = !varOn;
         _sizeNum.Enabled = !varOn;
+        _bothOffsetSlider.Enabled = !varOn;
+        _bothOffsetNum.Enabled = !varOn;
+        _bothCenterRadSlider.Enabled = true;
+        _bothCenterRadNum.Enabled = true;
 
+        UpdateSizeLabel();
         _rangePanel.Visible = _modifyRangeCheck.Checked == true;
         _explicitPanel.Visible = _explicitControlCheck.Checked == true;
         _trimSidesPanel.Visible = _trimType.SelectedIndex > 0;
@@ -1111,11 +1381,11 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
         };
     }
 
-    private void SyncSizeSliderFromValue(double value)
+    private static void SyncAdaptiveSlider(Slider slider, double value, ref double sliderMax)
     {
-        _sizeSliderMax = System.Math.Max(20.0, System.Math.Max(_sizeSliderMax, value * 2.0));
-        int pos = (int)System.Math.Clamp(System.Math.Round((value / _sizeSliderMax) * 1000.0), _sizeSlider.MinValue, _sizeSlider.MaxValue);
-        _sizeSlider.Value = pos;
+        sliderMax = System.Math.Max(20.0, System.Math.Max(sliderMax, value * 2.0));
+        int pos = (int)System.Math.Clamp(System.Math.Round((value / sliderMax) * 1000.0), slider.MinValue, slider.MaxValue);
+        slider.Value = pos;
     }
 
     private void BindLinearSliderAndStepper(Slider slider, NumericStepper stepper, double scale)
@@ -1320,7 +1590,7 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
     private void SyncDefinitionFromControls()
     {
         var construction = (FilletConstructionType)System.Math.Clamp(_constructionType.SelectedIndex, 0, 2);
-        var section = (FilletSectionType)System.Math.Clamp(_sectionType.SelectedIndex, 0, 4);
+        var section = IndexToSectionType(_sectionType.SelectedIndex);
         var curvSides = (FilletCurvatureSides)System.Math.Clamp(_curvatureSides.SelectedIndex, 0, 2);
         FilletSpecifyMode specify = (_specifyMode.SelectedIndex >= 0 && _specifyMode.SelectedIndex < _currentSpecifyModes.Count)
             ? _currentSpecifyModes[_specifyMode.SelectedIndex]
@@ -1346,13 +1616,18 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
         _definition.DragSensitivity = System.Math.Clamp(_dragSensNum.Value, 0.0, 100.0);
         _definition.AutoUpdateHistory = _createHistoryCheck.Checked == true;
 
+        bool isBothMode = construction == FilletConstructionType.Radius
+            && specify == FilletSpecifyMode.Both
+            && (new FilletParameters { ConstructionType = construction, SectionType = section, SpecifyMode = specify }).IsBothSpecifyActive;
+
         _definition.Parameters = _definition.Parameters with
         {
             ConstructionType = construction,
             SectionType = section,
             CurvatureSides = curvSides,
             SpecifyMode = specify,
-            Size = System.Math.Clamp(_sizeNum.Value, 0.01, 100000.0),
+            Size = System.Math.Clamp(isBothMode ? _bothOffsetNum.Value : _sizeNum.Value, 0.01, 100000.0),
+            CenterRadius = System.Math.Clamp(_bothCenterRadNum.Value, 0.01, 100000.0),
             FormFactor = System.Math.Clamp(_formFactorNum.Value, 0.10, 2.00),
             Bias = System.Math.Clamp(_biasNum.Value, 0.20, 5.00),
             Lead = System.Math.Clamp(_leadNum.Value, 0.20, 5.00),
@@ -1373,7 +1648,7 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
             ExplicitControl = _explicitControlCheck.Checked == true,
             UDegree = (int)System.Math.Clamp(System.Math.Round(_uDegNum.Value), 1, 9),
             USpans = (int)System.Math.Clamp(System.Math.Round(_uSpansNum.Value), 1, 32),
-            VDegree = (int)System.Math.Clamp(System.Math.Round(_vDegNum.Value), 2, 9),
+            VDegree = (int)System.Math.Clamp(System.Math.Round(_vDegNum.Value), System.Math.Clamp((int)System.Math.Round(_vDegNum.MinValue), 1, 9), 9),
             VSpans = (int)System.Math.Clamp(System.Math.Round(_vSpansNum.Value), 1, 8),
             OutputType = (BlendOutputType)System.Math.Clamp(_outputType.SelectedIndex, 0, 1),
             BezierSurfaces = _bezierCheck.Checked == true,
