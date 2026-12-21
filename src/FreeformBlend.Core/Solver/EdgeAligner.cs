@@ -140,6 +140,101 @@ public static class EdgeAligner
         return System.Math.Clamp(System.Math.Atan2(sinT, cosT), -MaxTiltRadians, MaxTiltRadians);
     }
 
+    /// <summary>
+    /// Computes the canonical unit normal of the Connect end plane containing both endpoint positions
+    /// (P1 and P2) and aligned with the consistently oriented mean surface normal (falling back to the
+    /// sum of outward cross tangents for near-180° U-turn configurations).
+    /// Strictly symmetric in (sampleA, sampleB) up to sign.
+    /// </summary>
+    public static bool TryComputeConnectPlaneNormal(
+        EdgeSample sampleA,
+        EdgeSample sampleB,
+        out Vec3 planeNormal)
+    {
+        planeNormal = default;
+        Vec3 chord = sampleB.Position - sampleA.Position;
+        if (!chord.TryUnitize(out var cHat))
+            return false;
+
+        if (sampleA.HasSurface && sampleB.HasSurface)
+        {
+            Vec3 nA = sampleA.SurfaceNormal.UnitizeOrDefault(Vec3.ZAxis);
+            Vec3 nB = sampleB.SurfaceNormal.UnitizeOrDefault(Vec3.ZAxis);
+
+            // Orient both surface normals consistently across the gap/corner (symmetric in A and B).
+            double dA = Vec3.Dot(nA, cHat);
+            double dB = Vec3.Dot(nB, -cHat);
+            if (System.Math.Abs(dA) > 0.15 && System.Math.Abs(dB) > 0.15)
+            {
+                if (dA * dB < 0.0)
+                    nB = -nB;
+            }
+            else if (Vec3.Dot(nA, nB) < 0.0)
+            {
+                nB = -nB;
+            }
+
+            Vec3 crossNorm = Vec3.Cross(cHat, nA + nB);
+            double lenNorm = crossNorm.Length;
+            if (lenNorm > 0.15)
+            {
+                planeNormal = crossNorm / lenNorm;
+                return true;
+            }
+
+            // Near-180° U-turn fallback where surface normals cancel or align with chord.
+            Vec3 crossTan = Vec3.Cross(cHat, sampleA.CrossTangent + sampleB.CrossTangent);
+            if (crossTan.TryUnitize(out planeNormal))
+                return true;
+
+            if (lenNorm > 1e-6)
+            {
+                planeNormal = crossNorm / lenNorm;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (sampleA.HasSurface)
+            return Vec3.Cross(cHat, sampleA.SurfaceNormal).TryUnitize(out planeNormal);
+
+        if (sampleB.HasSurface)
+            return Vec3.Cross(cHat, sampleB.SurfaceNormal).TryUnitize(out planeNormal);
+
+        return false;
+    }
+
+    /// <summary>
+    /// Computes an in-plane curvature lift vector per unit parent-surface normal height for planar Connect ends:
+    /// lies strictly inside the plane defined by <paramref name="planeNormal"/>, is orthogonal to
+    /// <paramref name="departureDir"/>, and satisfies <c>Dot(lift, surfaceNormal) == 1</c> so G2/G3 normal
+    /// height stays machine-exact while keeping every CV strictly coplanar.
+    /// </summary>
+    public static bool TryComputePlanarLiftVector(
+        Vec3 planeNormal,
+        Vec3 departureDir,
+        Vec3 surfaceNormal,
+        out Vec3 liftPerUnitNormalHeight)
+    {
+        liftPerUnitNormalHeight = default;
+
+        // Only apply planar lift when departureDir actually lies in the Connect plane (not clamped by MaxTiltRadians).
+        if (System.Math.Abs(Vec3.Dot(planeNormal, departureDir)) > 1e-3)
+            return false;
+
+        Vec3 uPlane = Vec3.Cross(planeNormal, departureDir);
+        if (!uPlane.TryUnitize(out uPlane))
+            return false;
+
+        double denom = Vec3.Dot(uPlane, surfaceNormal);
+        if (System.Math.Abs(denom) < 0.25)
+            return false;
+
+        liftPerUnitNormalHeight = uPlane / denom;
+        return true;
+    }
+
     private static double ComputeEndTiltAngle(
         EdgeSample sample,
         EdgeSample oppositeSample,
@@ -163,6 +258,11 @@ public static class EdgeAligner
                 break;
 
             case EdgeAlignMode.ConnectEnds:
+                if (TryComputeConnectPlaneNormal(sample, oppositeSample, out var connectPlaneN) &&
+                    TryPlaneIntersectionDirection(connectPlaneN, sample.SurfaceNormal, sample.CrossTangent, out rawDir))
+                {
+                    break;
+                }
                 if (!(oppositeSample.Position - sample.Position).TryUnitize(out rawDir))
                     return 0.0;
                 break;

@@ -14,10 +14,13 @@ public static class RhinoSurfaceBuilder
     {
         int uOrder = data.UDegree + 1;
         int vOrder = data.VDegree + 1;
+        bool isRational = data.IsRational && data.Weights is not null
+            && data.Weights.GetLength(0) == data.UCount
+            && data.Weights.GetLength(1) == data.VCount;
 
         var surface = NurbsSurface.Create(
             dimension: 3,
-            isRational: false,
+            isRational: isRational,
             order0: uOrder,
             order1: vOrder,
             controlPointCount0: data.UCount,
@@ -33,12 +36,24 @@ public static class RhinoSurfaceBuilder
         for (int j = 0; j < surface.KnotsV.Count; j++)
             surface.KnotsV[j] = data.VKnots[j + 1];
 
+        var weights = data.Weights;
         for (int i = 0; i < data.UCount; i++)
         {
             for (int j = 0; j < data.VCount; j++)
             {
                 var cp = data.ControlPoints[i, j];
-                surface.Points.SetControlPoint(i, j, new ControlPoint(cp.X, cp.Y, cp.Z));
+                if (isRational && weights is not null)
+                {
+                    double w = weights[i, j];
+                    if (!double.IsFinite(w) || w <= 1e-12)
+                        w = 1.0;
+                    // Pass Euclidean Point3d + weight so RhinoCommon multiplies to homogeneous (x*w, y*w, z*w, w).
+                    surface.Points.SetPoint(i, j, new Point3d(cp.X, cp.Y, cp.Z), w);
+                }
+                else
+                {
+                    surface.Points.SetControlPoint(i, j, new ControlPoint(cp.X, cp.Y, cp.Z));
+                }
             }
         }
 

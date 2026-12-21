@@ -416,6 +416,13 @@ public static class SingleSpanBlendSolver
             }
         }
 
+        Vec3? startConnectPlane = parameters.StartAlign == EdgeAlignMode.ConnectEnds
+            && EdgeAligner.TryComputeConnectPlaneNormal(side1.Samples[0], side2.Samples[0], out var startPlaneN)
+            ? startPlaneN : null;
+        Vec3? endConnectPlane = parameters.EndAlign == EdgeAlignMode.ConnectEnds
+            && EdgeAligner.TryComputeConnectPlaneNormal(side1.Samples[^1], side2.Samples[^1], out var endPlaneN)
+            ? endPlaneN : null;
+
         // Step 1B: General differential-geometry boundary rows for non-exact side(s).
         if (!exact1 || !exact2)
         {
@@ -431,13 +438,15 @@ public static class SingleSpanBlendSolver
                 shape1, shape2, tanCrownRatio,
                 useFormFactorRatio, hullWeights,
                 precomputedDir1, precomputedDir2,
-                exactRow0Side1, exactRow0Side2);
+                exactRow0Side1, exactRow0Side2,
+                startConnectPlane, endConnectPlane);
         }
 
         // Step 2: Solve free interior V-rows directly on the CV net (bending-energy fairing + Alias Crown).
         SolveFreeControlNetRows(
             controlPoints, fixedRows, grevilleV, vDegree, vKnots,
-            side1.Samples, side2.Samples, parameters);
+            side1.Samples, side2.Samples, parameters,
+            startConnectPlane, endConnectPlane);
 
         // Snapshot pre-offset CV net so interactive Custom (VSR) CV dragging has zero cumulative drift.
         Vec3[,]? baseControlPoints = null;
@@ -592,7 +601,8 @@ public static class SingleSpanBlendSolver
         EdgeSample e2, Vec3 dir2, int c2,
         int vCount,
         double[] hullWeights,
-        double b11, double b21, double b22, double b32, double b33)
+        double b11, double b21, double b22, double b32, double b33,
+        Vec3? planarNormal = null)
     {
         int last = vCount - 1;
         double chordLen = System.Math.Max(Vec3.Distance(e1.Position, e2.Position), 1e-6);
@@ -628,9 +638,9 @@ public static class SingleSpanBlendSolver
             double EvalInnerDist(double a)
             {
                 ComputeFormFactorSideSlice(e1, dir1, c1, a, hullWeights, isSide2: false, vCount, b11, b21, b22, b32, b33,
-                    out var q10, out var q11, out var q12, out var q13);
+                    out var q10, out var q11, out var q12, out var q13, planarNormal);
                 ComputeFormFactorSideSlice(e2, dir2, c2, a, hullWeights, isSide2: true, vCount, b11, b21, b22, b32, b33,
-                    out var q20, out var q21, out var q22, out var q23);
+                    out var q20, out var q21, out var q22, out var q23, planarNormal);
 
                 Vec3 inner1 = c1 switch { 0 => q10, 1 => q11, 2 => q12, _ => q13 };
                 Vec3 inner2 = c2 switch { 0 => q20, 1 => q21, 2 => q22, _ => q23 };
@@ -802,7 +812,8 @@ public static class SingleSpanBlendSolver
         bool isSide2,
         int vCount,
         double b11, double b21, double b22, double b32, double b33,
-        out Vec3 q0, out Vec3 q1, out Vec3 q2, out Vec3 q3)
+        out Vec3 q0, out Vec3 q1, out Vec3 q2, out Vec3 q3,
+        Vec3? planarNormal = null)
     {
         q0 = e.Position;
         q1 = q0;
@@ -823,16 +834,22 @@ public static class SingleSpanBlendSolver
         if (continuity < 2 || System.Math.Abs(b22) < 1e-12)
             return;
 
+        Vec3 liftVec = (planarNormal.HasValue &&
+            EdgeAligner.TryComputePlanarLiftVector(planarNormal.Value, dir, e.SurfaceNormal, out var planarLift))
+            ? planarLift
+            : e.SurfaceNormal;
+
         double svSpeed = System.Math.Abs(b11) * len1;
         double kappa = e.NormalCurvatureAlong(dir);
         double hN2 = (kappa * svSpeed * svSpeed) / b22;
 
+        Vec3 offN2 = liftVec * hN2;
         double targetHull1 = w1 * a;
-        double step12Sq = targetHull1 * targetHull1 - hN2 * hN2;
+        double step12Sq = targetHull1 * targetHull1 - offN2.LengthSquared;
         double tanStep12 = System.Math.Sqrt(System.Math.Max(step12Sq, 0.25 * targetHull1 * targetHull1));
         double tanDist2 = len1 + tanStep12;
 
-        q2 = q0 + dir * tanDist2 + e.SurfaceNormal * hN2;
+        q2 = q0 + dir * tanDist2 + offN2;
 
         if (continuity < 3 || System.Math.Abs(b33) < 1e-12)
             return;
@@ -840,13 +857,13 @@ public static class SingleSpanBlendSolver
         double svDotSvv = svSpeed * (b21 * len1 + b22 * tanDist2);
         double hN3 = ((e.CrossCurvatureRate * svSpeed * svSpeed * svSpeed + 3.0 * kappa * svDotSvv) - b32 * hN2) / b33;
 
+        Vec3 offN3 = liftVec * hN3;
         double targetHull2 = w2 * a;
-        double dh23 = hN3 - hN2;
-        double step23Sq = targetHull2 * targetHull2 - dh23 * dh23;
+        double step23Sq = targetHull2 * targetHull2 - (offN3 - offN2).LengthSquared;
         double tanStep23 = System.Math.Sqrt(System.Math.Max(step23Sq, 0.25 * targetHull2 * targetHull2));
         double tanDist3 = tanDist2 + tanStep23;
 
-        q3 = q0 + dir * tanDist3 + e.SurfaceNormal * hN3;
+        q3 = q0 + dir * tanDist3 + offN3;
     }
 
     /// <summary>
@@ -1596,7 +1613,9 @@ public static class SingleSpanBlendSolver
         Vec3[]? precomputedDir1,
         Vec3[]? precomputedDir2,
         Vec3[]? exactRow0Side1 = null,
-        Vec3[]? exactRow0Side2 = null)
+        Vec3[]? exactRow0Side2 = null,
+        Vec3? startConnectPlane = null,
+        Vec3? endConnectPlane = null)
     {
         int sampleCount = side1.Samples.Length;
         int uCount = controlPoints.GetLength(0);
@@ -1621,6 +1640,7 @@ public static class SingleSpanBlendSolver
             uParams[s] = e1.NormalizedU;
 
             double chordLen = System.Math.Max((e2.Position - e1.Position).Length, 1e-6);
+            Vec3? slicePlane = s == 0 ? startConnectPlane : (s == sampleCount - 1 ? endConnectPlane : null);
 
             if (useFormFactorRatio)
             {
@@ -1628,7 +1648,8 @@ public static class SingleSpanBlendSolver
                     e1, dir1[s], c1,
                     e2, dir2[s], c2,
                     vCount, hullWeights,
-                    b11, b21, b22, b32, b33);
+                    b11, b21, b22, b32, b33,
+                    slicePlane);
 
                 double mult1 = isCustomVsr
                     ? EvalQuadraticStationScale(e1.NormalizedU, parameters.CustomSide1StartScale, parameters.CustomSide1MidScale, parameters.CustomSide1EndScale)
@@ -1640,7 +1661,7 @@ public static class SingleSpanBlendSolver
                 if (solveSide1)
                 {
                     ComputeFormFactorSideSlice(e1, dir1[s], c1, sliceA * mult1, hullWeights, isSide2: false, vCount, b11, b21, b22, b32, b33,
-                        out var q0, out var q1, out var q2, out var q3);
+                        out var q0, out var q1, out var q2, out var q3, slicePlane);
                     rowSamples[0][s] = q0;
                     if (c1 >= 1) rowSamples[1][s] = q1;
                     if (c1 >= 2 && hasB22) rowSamples[2][s] = q2;
@@ -1650,7 +1671,7 @@ public static class SingleSpanBlendSolver
                 if (solveSide2)
                 {
                     ComputeFormFactorSideSlice(e2, dir2[s], c2, sliceA * mult2, hullWeights, isSide2: true, vCount, b11, b21, b22, b32, b33,
-                        out var q0, out var q1, out var q2, out var q3);
+                        out var q0, out var q1, out var q2, out var q3, slicePlane);
                     rowSamples[last][s] = q0;
                     if (c2 >= 1) rowSamples[last - 1][s] = q1;
                     if (c2 >= 2 && hasB22) rowSamples[last - 2][s] = q2;
@@ -1665,7 +1686,7 @@ public static class SingleSpanBlendSolver
                         e1, dir1[s], c1, chordLen, shape1, crownTanBoost,
                         grevilleV[1], vCount > 2 ? grevilleV[2] : 0.0, vCount > 3 ? grevilleV[3] : 0.0,
                         b11, b21, b22, b32, b33,
-                        out var q0, out var q1, out var q2, out var q3);
+                        out var q0, out var q1, out var q2, out var q3, slicePlane);
 
                     rowSamples[0][s] = q0;
                     if (c1 >= 1) rowSamples[1][s] = q1;
@@ -1681,7 +1702,7 @@ public static class SingleSpanBlendSolver
                         vCount > 2 ? 1.0 - grevilleV[last - 2] : 0.0,
                         vCount > 3 ? 1.0 - grevilleV[last - 3] : 0.0,
                         b11, b21, b22, b32, b33,
-                        out var q0, out var q1, out var q2, out var q3);
+                        out var q0, out var q1, out var q2, out var q3, slicePlane);
 
                     rowSamples[last][s] = q0;
                     if (c2 >= 1) rowSamples[last - 1][s] = q1;
@@ -1768,6 +1789,12 @@ public static class SingleSpanBlendSolver
                 Vec3 rawDirI = InterpolateUnitDirection(uParams, sideDirs, uG, side.Samples);
                 Vec3 dirI = rawDirI.ProjectOntoPlane(nI).UnitizeOrDefault(rawDirI);
 
+                Vec3? endPlane = i == 0 ? startConnectPlane : (i == uCount - 1 ? endConnectPlane : null);
+                Vec3 liftI = (endPlane.HasValue &&
+                    EdgeAligner.TryComputePlanarLiftVector(endPlane.Value, dirI, nI, out var planarLiftI))
+                    ? planarLiftI
+                    : nI;
+
                 Vec3 p0 = controlPoints[i, idx0];
                 controlPoints[i, idx1] = p0 + dirI * InterpolateScalarTable(uParams, dist1, uG);
                 fixedRows[idx1] = true;
@@ -1775,14 +1802,14 @@ public static class SingleSpanBlendSolver
                 if (dist2 != null && idx2 > 0 && idx2 < last)
                 {
                     controlPoints[i, idx2] = p0 + dirI * InterpolateScalarTable(uParams, dist2, uG)
-                        + nI * InterpolateScalarTable(uParams, normH2!, uG);
+                        + liftI * InterpolateScalarTable(uParams, normH2!, uG);
                     fixedRows[idx2] = true;
                 }
 
                 if (dist3 != null && idx3 > 0 && idx3 < last)
                 {
                     controlPoints[i, idx3] = p0 + dirI * InterpolateScalarTable(uParams, dist3, uG)
-                        + nI * InterpolateScalarTable(uParams, normH3!, uG);
+                        + liftI * InterpolateScalarTable(uParams, normH3!, uG);
                     fixedRows[idx3] = true;
                 }
             }
@@ -1790,7 +1817,9 @@ public static class SingleSpanBlendSolver
             ReMatchSideContinuity(
                 controlPoints, side, uDegree, uKnots,
                 isSide2: isSide2, effC, b11, b21, b22, b31, b32, b33,
-                normalFairingWeight: normalAutoFairing);
+                normalFairingWeight: normalAutoFairing,
+                startPlaneNormal: startConnectPlane,
+                endPlaneNormal: endConnectPlane);
         }
 
         if (solveSide1)
@@ -1826,7 +1855,9 @@ public static class SingleSpanBlendSolver
                     ReMatchSideContinuity(
                         controlPoints, side1, uDegree, uKnots,
                         isSide2: false, effC1, b11, b21, b22, b31, b32, b33,
-                        normalFairingWeight: normalAutoFairing);
+                        normalFairingWeight: normalAutoFairing,
+                        startPlaneNormal: startConnectPlane,
+                        endPlaneNormal: endConnectPlane);
                 }
             }
         }
@@ -1864,7 +1895,9 @@ public static class SingleSpanBlendSolver
                     ReMatchSideContinuity(
                         controlPoints, side2, uDegree, uKnots,
                         isSide2: true, effC2, b11, b21, b22, b31, b32, b33,
-                        normalFairingWeight: normalAutoFairing);
+                        normalFairingWeight: normalAutoFairing,
+                        startPlaneNormal: startConnectPlane,
+                        endPlaneNormal: endConnectPlane);
                 }
             }
         }
@@ -1879,7 +1912,8 @@ public static class SingleSpanBlendSolver
         double crownTanBoost,
         double g1, double g2, double g3,
         double b11, double b21, double b22, double b32, double b33,
-        out Vec3 q0, out Vec3 q1, out Vec3 q2, out Vec3 q3)
+        out Vec3 q0, out Vec3 q1, out Vec3 q2, out Vec3 q3,
+        Vec3? planarNormal = null)
     {
         q0 = e.Position;
         q1 = q0;
@@ -1895,6 +1929,11 @@ public static class SingleSpanBlendSolver
         if (continuity < 2 || System.Math.Abs(b22) < 1e-12)
             return;
 
+        Vec3 liftVec = (planarNormal.HasValue &&
+            EdgeAligner.TryComputePlanarLiftVector(planarNormal.Value, dir, e.SurfaceNormal, out var planarLift))
+            ? planarLift
+            : e.SurfaceNormal;
+
         double tanDist2 = g2 * chordLen * shapeFactor * (continuity >= 3 ? 1.0 : (1.0 + 0.35 * crownTanBoost));
         if (tanDist2 < len1 * 1.1) tanDist2 = len1 * 1.1;
 
@@ -1902,7 +1941,7 @@ public static class SingleSpanBlendSolver
         double kappa = e.NormalCurvatureAlong(dir);
         double hN2 = (kappa * svSpeed * svSpeed) / b22;
 
-        q2 = q0 + dir * tanDist2 + e.SurfaceNormal * hN2;
+        q2 = q0 + dir * tanDist2 + liftVec * hN2;
 
         if (continuity < 3 || System.Math.Abs(b33) < 1e-12)
             return;
@@ -1914,7 +1953,7 @@ public static class SingleSpanBlendSolver
         double svDotSvv = svSpeed * (b21 * len1 + b22 * tanDist2);
         double hN3 = ((e.CrossCurvatureRate * svSpeed * svSpeed * svSpeed + 3.0 * kappa * svDotSvv) - b32 * hN2) / b33;
 
-        q3 = q0 + dir * tanDist3 + e.SurfaceNormal * hN3;
+        q3 = q0 + dir * tanDist3 + liftVec * hN3;
     }
 
     private static void SolveFreeControlNetRows(
@@ -1925,7 +1964,9 @@ public static class SingleSpanBlendSolver
         double[] vKnots,
         EdgeSample[] side1Samples,
         EdgeSample[] side2Samples,
-        BlendParameters parameters)
+        BlendParameters parameters,
+        Vec3? startConnectPlane = null,
+        Vec3? endConnectPlane = null)
     {
         int uCount = controlPoints.GetLength(0);
         int vCount = controlPoints.GetLength(1);
@@ -2041,8 +2082,14 @@ public static class SingleSpanBlendSolver
                 continue;
 
             Vec3 crownDir = crownDirs[i];
+            Vec3? colPlane = i == 0 ? startConnectPlane : (i == uCount - 1 ? endConnectPlane : null);
+            if (colPlane.HasValue)
+                crownDir = crownDir.ProjectOntoPlane(colPlane.Value).UnitizeOrDefault(crownDir);
+
             Vec3 uniformNormalLift = crownDir * (height * normFactor);
             Vec3 freeSpanVec = (controlPoints[i, rightAnchorIdx] - controlPoints[i, leftAnchorIdx]).ProjectOntoPlane(crownDir);
+            if (colPlane.HasValue)
+                freeSpanVec = freeSpanVec.ProjectOntoPlane(colPlane.Value);
 
             foreach (int j in freeIndices)
                 controlPoints[i, j] += freeSpanVec * rowLocalDelta[j] + uniformNormalLift;
@@ -2601,7 +2648,9 @@ public static class SingleSpanBlendSolver
         double b11, double b21, double b22,
         double b31, double b32, double b33,
         double normalFairingWeight = 0.0,
-        bool allowLowDegree3DRelaxation = false)
+        bool allowLowDegree3DRelaxation = false,
+        Vec3? startPlaneNormal = null,
+        Vec3? endPlaneNormal = null)
     {
         int uCount = controlPoints.GetLength(0);
         int vCount = controlPoints.GetLength(1);
@@ -2635,8 +2684,8 @@ public static class SingleSpanBlendSolver
         Vec3[] row1 = ExtractRow(idx1);
         var zeroTargetH = new double[sampleCount];
         row1 = allowLowDegree3DRelaxation
-            ? ProjectRowNormalConstraint3D(row1, row0, side.Samples, zeroTargetH, uDegree, uKnots, enforceOutward: true)
-            : ProjectRowNormalConstraint(row1, row0, side.Samples, zeroTargetH, uDegree, uKnots, enforceOutward: true, normalFairingWeight: normalFairingWeight);
+            ? ProjectRowNormalConstraint3D(row1, row0, side.Samples, zeroTargetH, uDegree, uKnots, enforceOutward: true, startPlaneNormal, endPlaneNormal)
+            : ProjectRowNormalConstraint(row1, row0, side.Samples, zeroTargetH, uDegree, uKnots, enforceOutward: true, normalFairingWeight: normalFairingWeight, startPlaneNormal, endPlaneNormal);
         StoreRow(idx1, row1);
 
         if (cSide < 2 || System.Math.Abs(b22) < 1e-12 || idx2 <= 0 || idx2 >= lastV)
@@ -2660,8 +2709,8 @@ public static class SingleSpanBlendSolver
         }
 
         row2 = allowLowDegree3DRelaxation
-            ? ProjectRowNormalConstraint3D(row2, row0, side.Samples, hN2Samples, uDegree, uKnots, enforceOutward: false)
-            : ProjectRowNormalConstraint(row2, row0, side.Samples, hN2Samples, uDegree, uKnots, enforceOutward: false, normalFairingWeight: normalFairingWeight);
+            ? ProjectRowNormalConstraint3D(row2, row0, side.Samples, hN2Samples, uDegree, uKnots, enforceOutward: false, startPlaneNormal, endPlaneNormal)
+            : ProjectRowNormalConstraint(row2, row0, side.Samples, hN2Samples, uDegree, uKnots, enforceOutward: false, normalFairingWeight: normalFairingWeight, startPlaneNormal, endPlaneNormal);
         StoreRow(idx2, row2);
 
         if (cSide < 3 || System.Math.Abs(b33) < 1e-12 || idx3 <= 0 || idx3 >= lastV)
@@ -2691,9 +2740,48 @@ public static class SingleSpanBlendSolver
         }
 
         row3 = allowLowDegree3DRelaxation
-            ? ProjectRowNormalConstraint3D(row3, row0, side.Samples, hN3Samples, uDegree, uKnots, enforceOutward: false)
-            : ProjectRowNormalConstraint(row3, row0, side.Samples, hN3Samples, uDegree, uKnots, enforceOutward: false, normalFairingWeight: normalFairingWeight);
+            ? ProjectRowNormalConstraint3D(row3, row0, side.Samples, hN3Samples, uDegree, uKnots, enforceOutward: false, startPlaneNormal, endPlaneNormal)
+            : ProjectRowNormalConstraint(row3, row0, side.Samples, hN3Samples, uDegree, uKnots, enforceOutward: false, normalFairingWeight: normalFairingWeight, startPlaneNormal, endPlaneNormal);
         StoreRow(idx3, row3);
+    }
+
+    private static Vec3 PinBoundaryRowEndpoint(Vec3 p, Vec3 p0, EdgeSample e, double hTarget, bool outward, Vec3? planeNormal)
+    {
+        if (!e.HasSurface)
+            return p;
+
+        Vec3 rel = p - p0;
+        if (planeNormal.HasValue)
+        {
+            Vec3 m = planeNormal.Value;
+            Vec3 dir = Vec3.Cross(m, e.SurfaceNormal);
+            if (dir.TryUnitize(out dir))
+            {
+                if (Vec3.Dot(dir, e.CrossTangent) < 0.0)
+                    dir = -dir;
+
+                // Keep endpoint strictly inside the Connect plane when not clamped by MaxTiltRadians.
+                if (Vec3.Dot(dir, e.CrossTangent) >= System.Math.Cos(75.0 * System.Math.PI / 180.0) - 1e-4 &&
+                    EdgeAligner.TryComputePlanarLiftVector(m, dir, e.SurfaceNormal, out var planarLift))
+                {
+                    double tanAlong = Vec3.Dot(rel, dir);
+                    if (outward && tanAlong < 1e-3)
+                        tanAlong = 1e-3;
+                    return p0 + dir * tanAlong + planarLift * hTarget;
+                }
+            }
+        }
+
+        Vec3 tan = rel - e.SurfaceNormal * Vec3.Dot(rel, e.SurfaceNormal);
+        if (outward)
+        {
+            double edgeComp = Vec3.Dot(tan, e.EdgeTangent);
+            double crossComp = Vec3.Dot(tan, e.CrossTangent);
+            double minOutward = System.Math.Max(1e-3, System.Math.Abs(edgeComp) * 0.267949); // cot(75 deg)
+            if (crossComp < minOutward)
+                tan = e.EdgeTangent * edgeComp + e.CrossTangent * minOutward;
+        }
+        return p0 + tan + e.SurfaceNormal * hTarget;
     }
 
     /// <summary>
@@ -2711,35 +2799,17 @@ public static class SingleSpanBlendSolver
         int uDegree,
         double[] uKnots,
         bool enforceOutward,
-        double normalFairingWeight = 0.0)
+        double normalFairingWeight = 0.0,
+        Vec3? startPlaneNormal = null,
+        Vec3? endPlaneNormal = null)
     {
         int n = rowDragged.Length;
         var res = (Vec3[])rowDragged.Clone();
         if (n < 2)
             return res;
 
-        // Pin Start (i=0) and End (i=n-1) directly to their exact normal height above row0,
-        // preserving tangential edge offset smoothly up to 75 deg instead of jumping sideways by 90 deg.
-        static Vec3 PinEndpoint(Vec3 p, Vec3 p0, EdgeSample e, double hTarget, bool outward)
-        {
-            if (!e.HasSurface)
-                return p;
-
-            Vec3 rel = p - p0;
-            Vec3 tan = rel - e.SurfaceNormal * Vec3.Dot(rel, e.SurfaceNormal);
-            if (outward)
-            {
-                double edgeComp = Vec3.Dot(tan, e.EdgeTangent);
-                double crossComp = Vec3.Dot(tan, e.CrossTangent);
-                double minOutward = System.Math.Max(1e-3, System.Math.Abs(edgeComp) * 0.267949); // cot(75 deg)
-                if (crossComp < minOutward)
-                    tan = e.EdgeTangent * edgeComp + e.CrossTangent * minOutward;
-            }
-            return p0 + tan + e.SurfaceNormal * hTarget;
-        }
-
-        res[0] = PinEndpoint(rowDragged[0], row0[0], samples[0], targetNormalH[0], enforceOutward);
-        res[n - 1] = PinEndpoint(rowDragged[n - 1], row0[n - 1], samples[^1], targetNormalH[^1], enforceOutward);
+        res[0] = PinBoundaryRowEndpoint(rowDragged[0], row0[0], samples[0], targetNormalH[0], enforceOutward, startPlaneNormal);
+        res[n - 1] = PinBoundaryRowEndpoint(rowDragged[n - 1], row0[n - 1], samples[^1], targetNormalH[^1], enforceOutward, endPlaneNormal);
 
         int m = n - 2; // Interior free CVs: i = 1 .. n - 2
         if (m <= 0)
@@ -2861,33 +2931,17 @@ public static class SingleSpanBlendSolver
         double[] targetNormalH,
         int uDegree,
         double[] uKnots,
-        bool enforceOutward)
+        bool enforceOutward,
+        Vec3? startPlaneNormal = null,
+        Vec3? endPlaneNormal = null)
     {
         int n = rowDragged.Length;
         var res = (Vec3[])rowDragged.Clone();
         if (n < 2)
             return res;
 
-        static Vec3 PinEndpoint(Vec3 p, Vec3 p0, EdgeSample e, double hTarget, bool outward)
-        {
-            if (!e.HasSurface)
-                return p;
-
-            Vec3 rel = p - p0;
-            Vec3 tan = rel - e.SurfaceNormal * Vec3.Dot(rel, e.SurfaceNormal);
-            if (outward)
-            {
-                double edgeComp = Vec3.Dot(tan, e.EdgeTangent);
-                double crossComp = Vec3.Dot(tan, e.CrossTangent);
-                double minOutward = System.Math.Max(1e-3, System.Math.Abs(edgeComp) * 0.267949);
-                if (crossComp < minOutward)
-                    tan = e.EdgeTangent * edgeComp + e.CrossTangent * minOutward;
-            }
-            return p0 + tan + e.SurfaceNormal * hTarget;
-        }
-
-        res[0] = PinEndpoint(rowDragged[0], row0[0], samples[0], targetNormalH[0], enforceOutward);
-        res[n - 1] = PinEndpoint(rowDragged[n - 1], row0[n - 1], samples[^1], targetNormalH[^1], enforceOutward);
+        res[0] = PinBoundaryRowEndpoint(rowDragged[0], row0[0], samples[0], targetNormalH[0], enforceOutward, startPlaneNormal);
+        res[n - 1] = PinBoundaryRowEndpoint(rowDragged[n - 1], row0[n - 1], samples[^1], targetNormalH[^1], enforceOutward, endPlaneNormal);
 
         int m = n - 2;
         if (m <= 0)

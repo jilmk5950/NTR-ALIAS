@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
 using FreeformBlend.Core.Align;
+using FreeformBlend.Core.Fillet;
 using FreeformBlend.Core.Models;
 using FreeformBlend.Core.Solver;
 using FreeformBlend.Core.Square;
@@ -37,6 +38,7 @@ public sealed class FreeformBlendPlugin : PlugIn
         BlendHistoryManager.RegisterHandler(new CurveAlignHistoryHandler());
         BlendHistoryManager.RegisterHandler(new SymmetryAlignHistoryHandler());
         BlendHistoryManager.RegisterHandler(new SquareHistoryHandler());
+        BlendHistoryManager.RegisterHandler(new FilletHistoryHandler());
         BlendHistoryManager.Start();
         return LoadReturnCode.Success;
     }
@@ -523,4 +525,127 @@ public sealed class FreeformBlendPlugin : PlugIn
         var defaults = new SquareDefinition();
         SaveSquareUserPreferences(defaults, markToolOptionsSaved: false);
     }
+
+    /// <summary>
+    /// Applies persisted Surface Fillet Control Options and tool defaults to a newly created FilletDefinition.
+    /// </summary>
+    public void ApplyFilletUserPreferences(FilletDefinition def)
+    {
+        def.AutoUpdateHistory = Settings.GetBool("FilletPref.AutoUpdateHistory", def.AutoUpdateHistory);
+        def.ShowControlPolygon = Settings.GetBool("FilletPref.ShowControlPolygon", def.ShowControlPolygon);
+        def.ShowContinuityLabels = Settings.GetBool("FilletPref.ShowContinuityLabels", def.ShowContinuityLabels);
+        def.ShowCurvatureComb = Settings.GetBool("FilletPref.ShowCurvatureComb", def.ShowCurvatureComb);
+        def.CombCount = System.Math.Clamp(Settings.GetInteger("FilletPref.CombCount", def.CombCount), 1, 15);
+        def.CombDensity = System.Math.Clamp(Settings.GetInteger("FilletPref.CombDensity", def.CombDensity), 8, 128);
+        def.CombScale = System.Math.Clamp(Settings.GetDouble("FilletPref.CombScale", def.CombScale), 0.05, 20.0);
+        def.G2Metric = (G2MetricMode)System.Math.Clamp(Settings.GetInteger("FilletPref.G2Metric", (int)def.G2Metric), 0, 1);
+        def.DragUpdate = (DragUpdateMode)System.Math.Clamp(Settings.GetInteger("FilletPref.DragUpdate", (int)def.DragUpdate), 0, 2);
+        def.DragSensitivity = System.Math.Clamp(Settings.GetDouble("FilletPref.DragSensitivity", def.DragSensitivity), 0.0, 100.0);
+
+        if (!Settings.GetBool("FilletPref.HasSavedOptions", false))
+            return;
+
+        def.TrimType = (FilletTrimType)System.Math.Clamp(Settings.GetInteger("FilletPref.TrimType", (int)def.TrimType), 0, 2);
+        def.TrimSide1 = Settings.GetBool("FilletPref.TrimSide1", def.TrimSide1);
+        def.TrimSide2 = Settings.GetBool("FilletPref.TrimSide2", def.TrimSide2);
+
+        var p = def.Parameters;
+        var crownMode = (CrownMode)System.Math.Clamp(Settings.GetInteger("FilletPref.CrownMode", (int)p.CrownMode), 0, 2);
+        double maxCrown = crownMode == CrownMode.Proportional ? 0.50 : 50.0;
+
+        def.Parameters = p with
+        {
+            ConstructionType = (FilletConstructionType)System.Math.Clamp(Settings.GetInteger("FilletPref.ConstructionType", (int)p.ConstructionType), 0, 2),
+            SectionType = (FilletSectionType)System.Math.Clamp(Settings.GetInteger("FilletPref.SectionType", (int)p.SectionType), 0, 4),
+            CurvatureSides = (FilletCurvatureSides)System.Math.Clamp(Settings.GetInteger("FilletPref.CurvatureSides", (int)p.CurvatureSides), 0, 2),
+            SpecifyMode = (FilletSpecifyMode)System.Math.Clamp(Settings.GetInteger("FilletPref.SpecifyMode", (int)p.SpecifyMode), 0, 4),
+            Size = System.Math.Clamp(Settings.GetDouble("FilletPref.Size", p.Size), 1e-3, 1e6),
+            FormFactor = System.Math.Clamp(Settings.GetDouble("FilletPref.FormFactor", p.FormFactor), 0.1, 2.0),
+            UseMinimumRadius = Settings.GetBool("FilletPref.UseMinimumRadius", p.UseMinimumRadius),
+            MinimumRadius = System.Math.Clamp(Settings.GetDouble("FilletPref.MinimumRadius", p.MinimumRadius), 1e-3, 1e6),
+            CrownMode = crownMode,
+            Crown = System.Math.Clamp(Settings.GetDouble("FilletPref.Crown", p.Crown), 0.0, maxCrown),
+            FlipCrown = Settings.GetBool("FilletPref.FlipCrown", p.FlipCrown),
+            CrownShape = System.Math.Clamp(Settings.GetDouble("FilletPref.CrownShape", p.CrownShape), 0.2, 2.0),
+            CrownPosition = System.Math.Clamp(Settings.GetDouble("FilletPref.CrownPosition", p.CrownPosition), -1.0, 1.0),
+            StartFlow = SanitizeFilletFlowMode(Settings.GetInteger("FilletPref.StartFlow", (int)p.StartFlow)),
+            EndFlow = SanitizeFilletFlowMode(Settings.GetInteger("FilletPref.EndFlow", (int)p.EndFlow)),
+            InteriorFlow = (InteriorFlowMode)System.Math.Clamp(Settings.GetInteger("FilletPref.InteriorFlow", (int)p.InteriorFlow), 0, 4),
+            ExplicitControl = Settings.GetBool("FilletPref.ExplicitControl", p.ExplicitControl),
+            OutputType = (BlendOutputType)System.Math.Clamp(Settings.GetInteger("FilletPref.OutputType", (int)p.OutputType), 0, 1),
+            BezierSurfaces = Settings.GetBool("FilletPref.BezierSurfaces", p.BezierSurfaces),
+            ShortEdgeTolerance = System.Math.Clamp(Settings.GetDouble("FilletPref.ShortEdgeTolerance", p.ShortEdgeTolerance), 0.0001, 100.0)
+        };
+    }
+
+    /// <summary>
+    /// Persists only Surface Fillet Control Options preferences (used when committing Query Edit sessions).
+    /// </summary>
+    public void SaveFilletControlOptionsPreferences(FilletDefinition def)
+    {
+        Settings.SetBool("FilletPref.AutoUpdateHistory", def.AutoUpdateHistory);
+        Settings.SetBool("FilletPref.ShowControlPolygon", def.ShowControlPolygon);
+        Settings.SetBool("FilletPref.ShowContinuityLabels", def.ShowContinuityLabels);
+        Settings.SetBool("FilletPref.ShowCurvatureComb", def.ShowCurvatureComb);
+        Settings.SetInteger("FilletPref.CombCount", System.Math.Clamp(def.CombCount, 1, 15));
+        Settings.SetInteger("FilletPref.CombDensity", System.Math.Clamp(def.CombDensity, 8, 128));
+        Settings.SetDouble("FilletPref.CombScale", System.Math.Clamp(def.CombScale, 0.05, 20.0));
+        Settings.SetInteger("FilletPref.G2Metric", (int)def.G2Metric);
+        Settings.SetInteger("FilletPref.DragUpdate", (int)def.DragUpdate);
+        Settings.SetDouble("FilletPref.DragSensitivity", System.Math.Clamp(def.DragSensitivity, 0.0, 100.0));
+    }
+
+    /// <summary>
+    /// Persists reusable Surface Fillet tool options and Control Options preferences across sessions.
+    /// </summary>
+    public void SaveFilletUserPreferences(FilletDefinition def, bool markToolOptionsSaved = true)
+    {
+        Settings.SetBool("FilletPref.HasSavedOptions", markToolOptionsSaved);
+        SaveFilletControlOptionsPreferences(def);
+
+        Settings.SetInteger("FilletPref.TrimType", (int)def.TrimType);
+        Settings.SetBool("FilletPref.TrimSide1", def.TrimSide1);
+        Settings.SetBool("FilletPref.TrimSide2", def.TrimSide2);
+
+        var p = def.Parameters;
+        Settings.SetInteger("FilletPref.ConstructionType", (int)p.ConstructionType);
+        Settings.SetInteger("FilletPref.SectionType", (int)p.SectionType);
+        Settings.SetInteger("FilletPref.CurvatureSides", (int)p.CurvatureSides);
+        Settings.SetInteger("FilletPref.SpecifyMode", (int)p.SpecifyMode);
+        Settings.SetDouble("FilletPref.Size", System.Math.Clamp(p.Size, 1e-3, 1e6));
+        Settings.SetDouble("FilletPref.FormFactor", System.Math.Clamp(p.FormFactor, 0.1, 2.0));
+        Settings.SetBool("FilletPref.UseMinimumRadius", p.UseMinimumRadius);
+        Settings.SetDouble("FilletPref.MinimumRadius", System.Math.Clamp(p.MinimumRadius, 1e-3, 1e6));
+        Settings.SetInteger("FilletPref.CrownMode", (int)p.CrownMode);
+        Settings.SetDouble("FilletPref.Crown", p.Crown);
+        Settings.SetBool("FilletPref.FlipCrown", p.FlipCrown);
+        Settings.SetDouble("FilletPref.CrownShape", System.Math.Clamp(p.CrownShape, 0.2, 2.0));
+        Settings.SetDouble("FilletPref.CrownPosition", System.Math.Clamp(p.CrownPosition, -1.0, 1.0));
+        Settings.SetInteger("FilletPref.StartFlow", (int)p.StartFlow);
+        Settings.SetInteger("FilletPref.EndFlow", (int)p.EndFlow);
+        Settings.SetInteger("FilletPref.InteriorFlow", (int)p.InteriorFlow);
+        Settings.SetBool("FilletPref.ExplicitControl", p.ExplicitControl);
+        Settings.SetInteger("FilletPref.OutputType", (int)p.OutputType);
+        Settings.SetBool("FilletPref.BezierSurfaces", p.BezierSurfaces);
+        Settings.SetDouble("FilletPref.ShortEdgeTolerance", System.Math.Clamp(p.ShortEdgeTolerance, 0.0001, 100.0));
+    }
+
+    /// <summary>
+    /// Restores all persisted Surface Fillet preferences to factory defaults.
+    /// </summary>
+    public void ResetFilletUserPreferences()
+    {
+        var defaults = new FilletDefinition();
+        SaveFilletUserPreferences(defaults, markToolOptionsSaved: false);
+    }
+
+    private static EdgeAlignMode SanitizeFilletFlowMode(int raw) => (EdgeAlignMode)raw switch
+    {
+        EdgeAlignMode.Default => EdgeAlignMode.Default,
+        EdgeAlignMode.Edge => EdgeAlignMode.Edge,
+        EdgeAlignMode.ConnectEnds => EdgeAlignMode.ConnectEnds,
+        EdgeAlignMode.Extend => EdgeAlignMode.Extend,
+        EdgeAlignMode.Perpendicular => EdgeAlignMode.Perpendicular,
+        _ => EdgeAlignMode.Default
+    };
 }

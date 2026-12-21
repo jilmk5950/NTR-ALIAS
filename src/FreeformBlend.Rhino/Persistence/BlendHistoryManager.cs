@@ -351,6 +351,25 @@ public static class BlendHistoryManager
     }
 
     /// <summary>
+    /// Executes <paramref name="action"/> while suppressing parent-dirty tracking so managed
+    /// post-replay COS/trim updates never trigger recursive history cascades.
+    /// </summary>
+    public static void RunWithoutDirtyTracking(Action action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        bool prev = _isUpdating;
+        _isUpdating = true;
+        try
+        {
+            action();
+        }
+        finally
+        {
+            _isUpdating = prev;
+        }
+    }
+
+    /// <summary>
     /// Marks <paramref name="objectId"/> as already updated natively by Rhino's ReplayHistory during this turn
     /// so the idle cascade watcher will not redundantly re-solve it.
     /// </summary>
