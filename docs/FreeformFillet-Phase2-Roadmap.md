@@ -1,7 +1,11 @@
 # FreeformFillet Phase 2（高阶扩展）需求与待办文档
 
-> **文档状态**：已确认路线图（S1 启动中）  
-> **Phase 1 基线 Commit**：`5de43b7` (`feat(fillet): add Alias-style FreeformFillet command and planar Connect flow control`)  
+> **文档状态**：Phase 2 已收尾（S1 / S2 / S3 全部完成并通过 Rhino 9 实测验收；S4 暂缓留待后续）  
+> **Phase 1 基线 Commit**：`5de43b7` (`feat(fillet): add Alias-style FreeformFillet command and planar Connect flow control`，377/377 单测)  
+> **Phase 2 里程碑 Commits**：
+> - S1：`d334e86` (`feat(fillet): add Phase 2 roadmap and S1 asymmetric Bias & Lead controls`，402/402 单测)
+> - S2：`1cc7971` (`feat(fillet): add S2 3-span G2 Curvature/Arc and Specify Both mode`，424/424 单测)
+> - S3：`f7caed4` (`feat(fillet): add S3 closed loop, variable U-drag, MinR highlight, and polysurface auto-trim`，429/429 单测)  
 > **参考规范**：Autodesk Alias 2026 — Surfaces > Surface Fillet
 
 ---
@@ -25,7 +29,7 @@ Phase 1 已完整落地 Alias 风格两面组自由倒角（`FreeformFillet` / `
 
 ## 2. Phase 2 确认路线图与高阶扩展需求清单
 
-### 2.1 S1 [P0 — 启动中] 非对称控制 `Bias`（接触线比例）与 `Lead`（非对称肩部/切矢比例）
+### 2.1 S1 [P0 — 已完成 · `d334e86`] 非对称控制 `Bias`（接触线比例）与 `Lead`（非对称肩部/切矢比例）
 - **Alias 对应功能**：Surface Fillet 的非对称接触宽度比例（`Bias`）与非对称肩部饱满度/切矢比例（`Lead`），用于在两侧父面曲率差异较大或造型需要偏置视觉重心时，精细调整接触线位置与过渡肩部形态。
 - **核心需求**：
   1. **参数模型扩展**：在 `FilletParameters` 中新增 `Bias`（默认 `1.0`，范围 `[0.20, 5.00]`）与 `Lead`（默认 `1.0`，范围 `[0.20, 5.00]`），以及 `SupportsLead` 属性（仅对 `G1Tangent`、`G2Curvature`、`G3Curvature` 生效；`Bias` 对所有构造与断面模式生效）。
@@ -48,7 +52,11 @@ Phase 1 已完整落地 Alias 风格两面组自由倒角（`FreeformFillet` / `
   - `Lead != 1.0` 在 `G1Tangent / G2Curvature / G3Curvature`（含平面 `Connect`）下保持 G1/G2/G3 连续性达标且无控制点反转。
   - 滑块中点精确对应 `1.00`，支持多位数键盘输入、`Defaults` 一键重置及 `FreeformFilletEdit` / History 完整持久化回放。
 
-### 2.2 S2 [P0] `G2 Curvature/Arc`（非有理圆弧核心 + G2 渐变肩部混合断面）
+### 2.2 S2 [P0 — 已完成 · `1cc7971`] `G2 Curvature/Arc`（3-span 非有理圆弧核心 + G2 肩部）与 `Specify = Both`
+- **实际落地补充**：
+  - 默认输出 **3-span 纯非有理 `V(5/3sp)`**（`VCount = 12`，内部三重节点 `[0×6, v1×3, v2×3, 1×6]`；单侧 G2 自动采用 2-span `V(5/2sp)`；勾选 `Explicit Control` 设为 `V Spans = 1` 时回退至 `V(7/1sp)`）。
+  - 中心圆弧段采用闭式端点+中点曲率匹配 5 阶非有理圆弧（$\lambda = 0.2\phi$，解析 $\mu$，曲率波动 $< 0.01\%$），并通过精确 $6\times 6$ 基矩阵逆映射至中段控制点 `B[3..8]`，与边界重匹配完全解耦；异向弯曲父面引入曲率平衡肩部角度拆分 $D_1(r, \alpha_1^*) = D_2(r, \alpha_2^*)$，全局 `MinR` 误差 $< 0.5\%$。
+  - **额外扩展**：在 `Construction = Radius` 下为 **`G1 Tangent`、`G2 Curvature`、`G2 Curvature/Arc`、`G3 Curvature`** 四种断面统一支持 **`Specify = Both`**（`FilletSpecifyMode.Both = 5`，同时锁定 `Tan. Offset` 与 `Center Rad.`，面板隐藏 `Form Fact.` 并实时反求展示 `Eff. FF` 与可达半径区间）；其余断面默认仍保持 V 向单跨 Bezier 结构。
 - **Alias 对应功能**：Alias Surface Fillet 中兼顾“圆弧等半径视觉核心”与“双侧 G2 曲率平滑过渡肩部”的混合断面能力，直接受益于 Phase 1 将 `G1 Circular` 升级为**非有理 5 阶 B 样条**的统一架构。
 - **核心需求**：
   1. **纯非有理混合断面数学构造**：在 `FilletSectionType`（或对应断面模式）中新增 `G2 Curvature/Arc` 选项，全程保持纯非有理多项式 B 样条表达（不引入有理权重），默认采用适配合理阶数（如 5 阶或 7 阶单跨/可控跨度）以兼顾圆弧区平坦曲率与边界 G2 自由度。
@@ -65,7 +73,12 @@ Phase 1 已完整落地 Alias 风格两面组自由倒角（`FreeformFillet` / `
   - 双侧 G0/G1/G2 连续性误差达标，生成曲面为纯非有理 NURBS（所有控制点权重均为 `1.0`）。
   - 与 `Bias / Lead`、`Variable Fillets`、平面 `Connect` 及 History 重放完全兼容。
 
-### 2.3 S3 [P1] 闭合循环倒角、交互增强与 Polysurface 深度强化
+### 2.3 S3 [P1 — 已完成 · `f7caed4`] 闭合循环倒角、交互增强与 Polysurface 深度强化
+- **实际落地补充**：
+  - **Closed / Periodic Loop**：在 `BSplineBasis.FitClosedC2Curve` 中通过通用线性消元（$Q_{m-1}=Q_0,\ Q_{m-2}=2Q_0-Q_1,\ Q_{m-3}=Q_2+\alpha(Q_1-Q_0),\ \alpha=2b_{21}/b_{22}$）实现任意阶数/跨数机器精度 $C^0+C^1+C^2$ 无缝闭合；自动识别闭合环轨并采用 `ChordPeriodic` 插值，闭合态自动隐藏 Start/End Flow 3D 徽章与 `Modify Range` 箭头并在状态栏标注 `· Closed Loop`。
+  - **Variable Fillets 连续 U 拖拽**：`BuildVariableStationAnchors` 改为沿脊线连续弧长插值（消除 49 站离散跳动），支持 `Ctrl` 0.15x 精细微调、跨站自动重排与持续跟手。
+  - **Curvature Comb MinR 高亮**：输出全局最小半径 3D 极值点与法向，视口绘制极值圆点、向外矢量及分级标签（金色正常 / 琥珀橙 `Auto FF` / 红色 `< Target ✗`）。
+  - **Polysurface 局部面 Auto Trim + 多步 History**：按父级 `ObjectId` 原子分组局部裁剪目标子面并 `Brep.JoinBreps` 重组（拓扑异常安全回退 COS），完整接入非破坏实时预览、`PreTrimParentSnapshot` 还原与 3 层防递归 History 重放。
 - **核心需求**：
   1. **闭合循环倒角（Closed / Periodic Loop）**：
      - 在 `FilletSurfaceSetResolver` 与 `FilletRailSolver` 中自动识别封闭循环输入面链与闭合轨道，生成 U 向周期闭合（Periodic）连续倒角曲面，彻底消除首尾接缝处的 G1/G2 折痕。
@@ -92,7 +105,7 @@ Phase 1 已完整落地 Alias 风格两面组自由倒角（`FreeformFillet` / `
   - 视口曲率梳准确高亮全局最小半径位置及数值，与 `MeasuredMinRadius` / `MeasuredMinRadiusU` 一致。
   - Polysurface 局部面 Auto Trim 后生成有效闭合/开放 Brep（无坏面与裂边），父级修改后多步 History 稳定重放且不触发递归循环。
 
-### 2.4 S4（原 S5）[P2 可选] Custom（VSR 风格）手动 CV 精修
+### 2.4 S4（原 S5）[P2 可选 — 暂缓 / 留待后续] Custom（VSR 风格）手动 CV 精修
 - **参考复用**：直接复用本仓库 `FreeformBlend` 与 `FreeformSurfaceAlign` 已验证落地的 `CustomCvOffsets`（`CvOffsetEntry`）手动 CV 偏移架构与实时全局重匹配机制（Live Global G1/G2 Re-Match）。
 - **核心需求**：
   1. 在 `FreeformFilletDialog` 中新增 Custom 手动精修开关，允许用户在参数求解结果基础上直接拖拽内部自由控制点（支持 UVN / 法向 / 切平面约束微调）。
@@ -124,10 +137,18 @@ Phase 1 已完整落地 Alias 风格两面组自由倒角（`FreeformFillet` / `
 4. **单元测试与注释规范**：所有 Core 求解器新增逻辑必须在 `tests/FreeformBlend.Core.Tests/FilletSolverTests.cs` 中补充数学与回归测试；源码注释与 Git 提交信息保持规范英文。
 
 ### 4.2 Release 构建与回归验证清单
-- [ ] **核心单测通过**：执行 `dotnet test FreeformBlend.sln -c Release --no-build`，全部测试通过（以 Phase 1 基线 **377/377** 为下限持续递增），包含默认值零回归用例与各 Phase 2 阶段新增数学验收用例。
-- [ ] **Release 零警告构建**：执行 `dotnet build FreeformBlend.sln -c Release` 达到 **0 Warnings / 0 Errors**，成功产出最新 `FreeformBlend.rhp`。
-- [ ] **Phase 1 既有功能无回归**：在 Rhino 9 中使用 `docs/FreeformFillet-TestScene.3dm` 抽检确认：
-  - `G0 Chamfer`（含 Crown）、非有理 5 阶 `G1 Circular`、`G1 Tangent`、`G2/G3 Curvature` 正常生成；
-  - 统一 Flow Control（5 种端点模式 + 内部流向 + 3D Start/End 徽章点击）、边界直达 `Edge Align` 与严格平面 `Connect` 无回归；
-  - 多面 G1 链接缝精确分割、COS / Auto-Trim 与 3 层防递归 Construction History 重放稳定无死循环。
-- [ ] **历史 `.3dm` 兼容回放**：打开 Phase 1 保存的测试文件并执行 `FreeformFilletEdit` 及父面微调，验证新旧参数无缝反序列化与实时更新。
+- [x] **核心单测通过**：执行 `dotnet test FreeformBlend.sln -c Release --no-build`，**429 / 429** 全量通过（相对 Phase 1 基线 `377/377` 新增 52 个 Phase 2 数学与回归验收用例）。
+- [x] **Release 零警告构建**：执行 `dotnet build FreeformBlend.sln -c Release` 达到 **0 Warnings / 0 Errors**，成功产出最新 `FreeformBlend.rhp`。
+- [x] **Phase 1 & Phase 2 Rhino 9 实测验收**：S1 / S2（含 3-span `G2 Curvature/Arc` 与 4 断面 `Specify = Both`）/ S3（闭合循环、连续 U 拖拽、MinR 高亮、Polysurface 局部面 Auto Trim + 多步 History）均已在 Rhino 9 中实测通过并分别入库。
+- [x] **历史 `.3dm` 兼容回放**：所有新增枚举值（如 `G2CurvatureArc = 5`、`Both = 5`）采用末尾追加策略，新增字典字段与用户偏好键均配安全默认值，向后兼容旧版文件。
+
+---
+
+## 5. Phase 2 收尾总结与关键技术要点备忘
+
+1. **纯非有理 B 样条统一架构**：全断面统一输出权重为 `1.0` 的纯非有理多项式 B 样条（`G0 Chamfer` `V(1/1sp)`、`G1 Circular` `V(5/1sp)`、`G1 Tangent` `V(3/1sp)`、`G2 Curvature` `V(5/1sp)`、`G2 Curvature/Arc` `V(5/3sp)`、`G3 Curvature` `V(7/1sp)`），彻底规避有理曲面在 Flow Control、曲率重匹配与后续 A 级面编辑中的兼容性问题。
+2. **3-Span `G2 Curvature/Arc` 精确锁半径策略**：利用内部三重节点将 `B[3..8]` 中心圆弧段与 `B[0..2]` / `B[9..11]` 边界 G2 肩部完全解耦，结合闭式 5 阶圆弧参数（$\lambda = 0.2\phi$）与曲率平衡肩部角度拆分，兼顾平顶圆弧核精度（$<0.5\%$）与双侧 G2 连续性。
+3. **`Specify = Both` 双目标反求机制**：在不破坏单跨/多跨 V 拓扑的前提下，保持 `Tan. Offset` 固定接触轨并在断面层二分反求 `EffectiveFormFactor` 锁定目标 `Center Radius`，超限时钳位并反馈可达区间。
+4. **多跨 Clamped B 样条精确 $C^2$ 闭环拟合**：不能套用单跨 Bezier 的固定系数 `-4`，必须通过 `BSplineBasis.EvaluateStartDerivativeCoefficients` 动态计算 $\alpha = 2b_{21}/b_{22}$ 做线性消元，适用于任意阶数与跨数的周期闭合曲面。
+5. **Polysurface 原子分组局部修剪与 3 层防递归 History**：以父级 `ObjectId` 分组一次处理同属一个 Polysurface 的双侧子面，避免双次 Replace 导致的面索引漂移或断裂，结合 `PreTrimParentSnapshot` 与 3 层防递归守卫保证多步级联 History 稳定。
+6. **后续可选扩展入口**：如未来需要 VSR 风格手工 CV 精修，可直接按第 2.4 节复用 `FreeformBlend` 的 `CustomCvOffsets`（`CvOffsetEntry`）+ Live Global G1/G2 Re-Match 架构接入，无需重构核心求解管线。
