@@ -99,6 +99,16 @@ public sealed record FilletParameters
     /// <summary>Alias Form Factor in [0.1, 2.0] (1.0 = equal hull spacing; lower = sharper, higher = flatter).</summary>
     public double FormFactor { get; init; } = 1.0;
 
+    /// <summary>
+    /// Ratio of Side 1 vs Side 2 contact offset in [0.20, 5.00] (1.0 = symmetric; &gt;1 = wider Side 1, &lt;1 = wider Side 2).
+    /// </summary>
+    public double Bias { get; init; } = 1.0;
+
+    /// <summary>
+    /// Asymmetric shoulder/hull fullness ratio in [0.20, 5.00] (1.0 = symmetric; &gt;1 = fuller Side 1, &lt;1 = fuller Side 2).
+    /// </summary>
+    public double Lead { get; init; } = 1.0;
+
     // Use Minimum Radius safety protection (ArcChord / ExistingTheoretical modes)
     public bool UseMinimumRadius { get; init; } = false;
     public double MinimumRadius { get; init; } = 2.0;
@@ -168,6 +178,11 @@ public sealed record FilletParameters
     /// </summary>
     public bool SupportsFormFactor =>
         SectionType is FilletSectionType.G1Tangent or FilletSectionType.G2Curvature or FilletSectionType.G3Curvature;
+
+    /// <summary>
+    /// Returns true when asymmetric Lead hull weighting applies to the current section type (G1 Tangent, G2, G3).
+    /// </summary>
+    public bool SupportsLead => SupportsFormFactor;
 
     /// <summary>
     /// Returns true when Use Minimum Radius protection applies (width-driven construction + Form Factor section).

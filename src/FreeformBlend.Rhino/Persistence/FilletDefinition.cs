@@ -174,6 +174,8 @@ public sealed class FilletDefinition
         d.Set("SpecifyMode", (int)p.SpecifyMode);
         d.Set("Size", p.Size);
         d.Set("FormFactor", p.FormFactor);
+        d.Set("Bias", p.Bias);
+        d.Set("Lead", p.Lead);
 
         d.Set("UseMinimumRadius", p.UseMinimumRadius);
         d.Set("MinimumRadius", p.MinimumRadius);
@@ -279,6 +281,8 @@ public sealed class FilletDefinition
                 SpecifyMode = (FilletSpecifyMode)System.Math.Clamp(d.GetInteger("SpecifyMode", (int)FilletSpecifyMode.TangentOffset), 0, 4),
                 Size = ClampFinite(d.GetDouble("Size", 5.0), 1e-3, 1e6, 5.0),
                 FormFactor = ClampFinite(d.GetDouble("FormFactor", 1.0), 0.1, 2.0, 1.0),
+                Bias = ClampFinite(d.GetDouble("Bias", 1.0), 0.2, 5.0, 1.0),
+                Lead = ClampFinite(d.GetDouble("Lead", 1.0), 0.2, 5.0, 1.0),
                 UseMinimumRadius = d.GetBool("UseMinimumRadius", false),
                 MinimumRadius = ClampFinite(d.GetDouble("MinimumRadius", 2.0), 1e-3, 1e6, 2.0),
                 CrownMode = crownMode,

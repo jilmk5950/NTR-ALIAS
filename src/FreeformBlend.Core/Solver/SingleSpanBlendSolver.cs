@@ -90,6 +90,7 @@ public static class SingleSpanBlendSolver
         bool isNominal = System.Math.Abs(parameters.UnifiedFormFactor - 1.0) < 1e-6
             && System.Math.Abs(parameters.FormFactor1 - 1.0) < 1e-6
             && System.Math.Abs(parameters.FormFactor2 - 1.0) < 1e-6
+            && System.Math.Abs(parameters.LeadRatio - 1.0) < 1e-6
             && parameters.CrownMode == CrownMode.Off;
 
         BlendParameters evalParams = isNominal
@@ -99,6 +100,7 @@ public static class SingleSpanBlendSolver
                 UnifiedFormFactor = 1.0,
                 FormFactor1 = 1.0,
                 FormFactor2 = 1.0,
+                LeadRatio = 1.0,
                 CrownMode = CrownMode.Off
             };
 
@@ -295,7 +297,7 @@ public static class SingleSpanBlendSolver
             out double b11, out double b21, out double b22,
             out double b31, out double b32, out double b33);
 
-        double[] hullWeights = ComputeFormFactorHullWeights(vCount - 1, aliasFormFactor);
+        double[] hullWeights = ComputeFormFactorHullWeights(vCount - 1, aliasFormFactor, parameters.LeadRatio);
 
         double shape1 = System.Math.Clamp(parameters.FormFactor1, 0.05, 5.0);
         double shape2 = parameters.SymmetricFormFactor
@@ -562,28 +564,73 @@ public static class SingleSpanBlendSolver
 
     /// <summary>
     /// Computes Alias Form Factor linear hull-length ratios w[0..hullCount-1]:
-    ///   - Boundary hulls w[0] = w[hullCount-1] = 1.0
-    ///   - Central hull(s) = formFactor (0.1 .. 2.0)
-    ///   - Intermediate hulls linearly interpolated between 1.0 and formFactor.
+    ///   - Symmetric (leadRatio == 1.0): boundary hulls w[0] = w[hullCount-1] = 1.0, central hull(s) = formFactor,
+    ///     intermediate hulls linearly interpolated between 1.0 and formFactor.
+    ///   - Asymmetric (leadRatio != 1.0, clamped to [0.20, 5.00]): Side 1 boundary hull = sqrt(leadRatio),
+    ///     Side 2 boundary hull = 1 / sqrt(leadRatio) so w[0] / w[^1] == leadRatio, with each half linearly
+    ///     interpolated toward formFactor at the central hull(s).
     /// </summary>
-    public static double[] ComputeFormFactorHullWeights(int hullCount, double formFactor)
+    public static double[] ComputeFormFactorHullWeights(int hullCount, double formFactor, double leadRatio = 1.0)
     {
         if (hullCount <= 0)
             return Array.Empty<double>();
 
         var w = new double[hullCount];
-        int maxDist = (hullCount - 1) / 2;
-        if (maxDist == 0)
+        if (System.Math.Abs(leadRatio - 1.0) < 1e-6)
         {
-            for (int k = 0; k < hullCount; k++) w[k] = 1.0;
+            int symMaxDist = (hullCount - 1) / 2;
+            if (symMaxDist == 0)
+            {
+                for (int k = 0; k < hullCount; k++) w[k] = 1.0;
+                return w;
+            }
+
+            for (int k = 0; k < hullCount; k++)
+            {
+                int distFromBoundary = System.Math.Min(k, hullCount - 1 - k);
+                double t = (double)distFromBoundary / symMaxDist;
+                w[k] = 1.0 + t * (formFactor - 1.0);
+            }
+
             return w;
         }
 
+        if (hullCount == 1)
+        {
+            w[0] = 1.0;
+            return w;
+        }
+
+        double clampedLead = System.Math.Clamp(leadRatio, 0.20, 5.00);
+        double s1 = System.Math.Sqrt(clampedLead);
+        double s2 = 1.0 / s1;
+
+        if (hullCount == 2)
+        {
+            w[0] = s1;
+            w[1] = s2;
+            return w;
+        }
+
+        int maxDist = (hullCount - 1) / 2;
+        int rightStart = hullCount - 1 - maxDist;
         for (int k = 0; k < hullCount; k++)
         {
-            int distFromBoundary = System.Math.Min(k, hullCount - 1 - k);
-            double t = (double)distFromBoundary / maxDist;
-            w[k] = 1.0 + t * (formFactor - 1.0);
+            if (k < maxDist)
+            {
+                double t = (double)k / maxDist;
+                w[k] = s1 + t * (formFactor - s1);
+            }
+            else if (k > rightStart)
+            {
+                int dist2 = hullCount - 1 - k;
+                double t = (double)dist2 / maxDist;
+                w[k] = s2 + t * (formFactor - s2);
+            }
+            else
+            {
+                w[k] = formFactor;
+            }
         }
 
         return w;
@@ -1106,13 +1153,20 @@ public static class SingleSpanBlendSolver
         Vec3[]? r2_2 = st2.Row2 is null ? null : (elev2 ? BSplineBasis.ElevateBezierDegree(st2.Row2, uDegree) : st2.Row2);
         Vec3[]? r3_2 = st2.Row3 is null ? null : (elev2 ? BSplineBasis.ElevateBezierDegree(st2.Row3, uDegree) : st2.Row3);
 
+        double w0_s1 = hullWeights[0];
         double w1_s1 = hullCount > 1 ? hullWeights[1] : 1.0;
         double w2_s1 = hullCount > 2 ? hullWeights[2] : 1.0;
+        double r1_s1 = w0_s1 > 1e-9 ? w1_s1 / w0_s1 : w1_s1;
+        double r2_s1 = w0_s1 > 1e-9 ? w2_s1 / w0_s1 : w2_s1;
+
+        double w0_s2 = hullWeights[hullCount - 1];
         double w1_s2 = hullCount > 1 ? hullWeights[hullCount - 2] : 1.0;
         double w2_s2 = hullCount > 2 ? hullWeights[hullCount - 3] : 1.0;
+        double r1_s2 = w0_s2 > 1e-9 ? w1_s2 / w0_s2 : w1_s2;
+        double r2_s2 = w0_s2 > 1e-9 ? w2_s2 / w0_s2 : w2_s2;
 
         // Solve per-column target lambdas directly on each CV column's actual 3D control points
-        // using strictly symmetric boundary hull lengths (a1 == a2 == aCol) plus safe non-crossing upper caps.
+        // using boundary hull lengths (w0_s1 * aCol, w0_s2 * aCol) plus safe non-crossing upper caps.
         var perColLam1 = new double[uCount];
         var perColLam2 = new double[uCount];
         double sumLam1 = 0.0;
@@ -1126,18 +1180,18 @@ public static class SingleSpanBlendSolver
             double step2 = System.Math.Max(Vec3.Distance(r0_2[i], r1_2[i]), 1e-6);
 
             SolveExactCvColumnHullLength(
-                r0_1[i], r1_1[i], r2_1?[i], r3_1?[i], st1, c1, w1_s1, w2_s1,
-                r0_2[i], r1_2[i], r2_2?[i], r3_2?[i], st2, c2, w1_s2, w2_s2,
+                r0_1[i], r1_1[i], r2_1?[i], r3_1?[i], st1, c1, w0_s1, r1_s1, r2_s1,
+                r0_2[i], r1_2[i], r2_2?[i], r3_2?[i], st2, c2, w0_s2, r1_s2, r2_s2,
                 vCount, hullWeights, b11, b21, b22, b31, b32, b33,
                 out double aCol, out double capACol);
 
-            perColLam1[i] = System.Math.Clamp(aCol / step1, 1e-4, 1e4);
-            perColLam2[i] = System.Math.Clamp(aCol / step2, 1e-4, 1e4);
+            perColLam1[i] = System.Math.Clamp((aCol * w0_s1) / step1, 1e-4, 1e4);
+            perColLam2[i] = System.Math.Clamp((aCol * w0_s2) / step2, 1e-4, 1e4);
             sumLam1 += perColLam1[i];
             sumLam2 += perColLam2[i];
 
-            minCapLam1 = System.Math.Min(minCapLam1, System.Math.Clamp((0.92 * capACol) / step1, 1e-4, 1e4));
-            minCapLam2 = System.Math.Min(minCapLam2, System.Math.Clamp((0.92 * capACol) / step2, 1e-4, 1e4));
+            minCapLam1 = System.Math.Min(minCapLam1, System.Math.Clamp((0.92 * capACol * w0_s1) / step1, 1e-4, 1e4));
+            minCapLam2 = System.Math.Min(minCapLam2, System.Math.Clamp((0.92 * capACol * w0_s2) / step2, 1e-4, 1e4));
         }
 
         // Base constant-lambda guarantees machine-zero G0/G1/G2/G3 AND prevents end-column overshoot on tapered S-bends.
@@ -1155,14 +1209,14 @@ public static class SingleSpanBlendSolver
             double l1 = usePerCol1 ? perColLam1[i] : baseLam1;
             double l2 = usePerCol2 ? perColLam2[i] : baseLam2;
 
-            EvalExactCvColumnPoints(r0_1[i], r1_1[i], r2_1?[i], r3_1?[i], st1, c1, l1, w1_s1, w2_s1,
+            EvalExactCvColumnPoints(r0_1[i], r1_1[i], r2_1?[i], r3_1?[i], st1, c1, l1, r1_s1, r2_s1,
                 b11, b21, b22, b31, b32, b33, out var s10, out var s11, out var s12, out var s13);
             controlPoints[i, 0] = s10;
             if (c1 >= 1) controlPoints[i, 1] = s11;
             if (c1 >= 2) controlPoints[i, 2] = s12;
             if (c1 >= 3) controlPoints[i, 3] = s13;
 
-            EvalExactCvColumnPoints(r0_2[i], r1_2[i], r2_2?[i], r3_2?[i], st2, c2, l2, w1_s2, w2_s2,
+            EvalExactCvColumnPoints(r0_2[i], r1_2[i], r2_2?[i], r3_2?[i], st2, c2, l2, r1_s2, r2_s2,
                 b11, b21, b22, b31, b32, b33, out var s20, out var s21, out var s22, out var s23);
             controlPoints[i, last] = s20;
             if (c2 >= 1) controlPoints[i, last - 1] = s21;
@@ -1215,8 +1269,8 @@ public static class SingleSpanBlendSolver
     }
 
     private static void SolveExactCvColumnHullLength(
-        Vec3 a0_1, Vec3 a1_1, Vec3? a2_1, Vec3? a3_1, UntrimmedIsoStrip st1, int c1, double w1_1, double w2_1,
-        Vec3 a0_2, Vec3 a1_2, Vec3? a2_2, Vec3? a3_2, UntrimmedIsoStrip st2, int c2, double w1_2, double w2_2,
+        Vec3 a0_1, Vec3 a1_1, Vec3? a2_1, Vec3? a3_1, UntrimmedIsoStrip st1, int c1, double w0_1, double r1_1, double r2_1,
+        Vec3 a0_2, Vec3 a1_2, Vec3? a2_2, Vec3? a3_2, UntrimmedIsoStrip st2, int c2, double w0_2, double r1_2, double r2_2,
         int vCount, double[] hullWeights,
         double b11, double b21, double b22,
         double b31, double b32, double b33,
@@ -1266,11 +1320,11 @@ public static class SingleSpanBlendSolver
         {
             double EvalColDist(double a)
             {
-                double l1 = a / step1;
-                double l2 = a / step2;
-                EvalExactCvColumnPoints(a0_1, a1_1, a2_1, a3_1, st1, c1, l1, w1_1, w2_1,
+                double l1 = (a * w0_1) / step1;
+                double l2 = (a * w0_2) / step2;
+                EvalExactCvColumnPoints(a0_1, a1_1, a2_1, a3_1, st1, c1, l1, r1_1, r2_1,
                     b11, b21, b22, b31, b32, b33, out var p10, out var p11, out var p12, out var p13);
-                EvalExactCvColumnPoints(a0_2, a1_2, a2_2, a3_2, st2, c2, l2, w1_2, w2_2,
+                EvalExactCvColumnPoints(a0_2, a1_2, a2_2, a3_2, st2, c2, l2, r1_2, r2_2,
                     b11, b21, b22, b31, b32, b33, out var p20, out var p21, out var p22, out var p23);
 
                 Vec3 in1 = c1 switch { 0 => p10, 1 => p11, 2 => p12, _ => p13 };
@@ -1376,8 +1430,11 @@ public static class SingleSpanBlendSolver
             return;
 
         int hullCount = vCount - 1;
+        double w0 = isSide2 ? hullWeights[hullCount - 1] : hullWeights[0];
         double w1 = hullCount > 1 ? (isSide2 ? hullWeights[hullCount - 2] : hullWeights[1]) : 1.0;
         double w2 = hullCount > 2 ? (isSide2 ? hullWeights[hullCount - 3] : hullWeights[2]) : 1.0;
+        double hullRatio1 = w0 > 1e-9 ? w1 / w0 : w1;
+        double hullRatio2 = w0 > 1e-9 ? w2 / w0 : w2;
 
         double a11 = strip.CrossC11;
         double a21 = strip.CrossC21;
@@ -1391,8 +1448,8 @@ public static class SingleSpanBlendSolver
             double stepStart = System.Math.Max(Vec3.Distance(strip.Row0[0], strip.Row1[0]), 1e-6);
             double stepEnd = System.Math.Max(Vec3.Distance(strip.Row0[^1], strip.Row1[^1]), 1e-6);
 
-            double targetStart = useFormFactorRatio ? ffHullStart : grevilleStep1 * chordStart * shapeFactor;
-            double targetEnd = useFormFactorRatio ? ffHullEnd : grevilleStep1 * chordEnd * shapeFactor;
+            double targetStart = useFormFactorRatio ? ffHullStart * w0 : grevilleStep1 * chordStart * shapeFactor;
+            double targetEnd = useFormFactorRatio ? ffHullEnd * w0 : grevilleStep1 * chordEnd * shapeFactor;
 
             double lambda0 = System.Math.Clamp(targetStart / stepStart, 1e-4, 1e4);
             double lambda1 = System.Math.Clamp(targetEnd / stepEnd, 1e-4, 1e4);
@@ -1440,7 +1497,7 @@ public static class SingleSpanBlendSolver
                 double mu2 = mu * mu;
 
                 double nuA11 = useFormFactorRatio
-                    ? -sSign * (b21 + (1.0 + w1) * b22) * lam
+                    ? -sSign * (b21 + (1.0 + hullRatio1) * b22) * lam
                     : -sSign * (shapeBoostStep * lam * b22);
                 double nu = nuA11 / a11;
 
@@ -1459,7 +1516,7 @@ public static class SingleSpanBlendSolver
                     Vec3 aww = d1 * a21 + d2 * a22;
                     Vec3 awww = d1 * strip.CrossC31 + d2 * strip.CrossC32 + d3 * strip.CrossC33;
                     double gammaA11 = useFormFactorRatio
-                        ? -sSign * (b31 + b32 * (1.0 + w1) + b33 * (1.0 + w1 + w2)) * lam
+                        ? -sSign * (b31 + b32 * (1.0 + hullRatio1) + b33 * (1.0 + hullRatio1 + hullRatio2)) * lam
                         : 0.0;
                     Vec3 bvvv = -awww * (sSign * mu2 * mu) - aww * (sSign * 3.0 * mu * nu) + d1 * gammaA11;
                     Vec3 q1m0 = (a0u - a1u) * (sSign * lam);
@@ -1501,9 +1558,9 @@ public static class SingleSpanBlendSolver
         {
             // Compute ideal lambda at Start, Mid, and End and cap by the tightest end so neither
             // Start nor End overshoots its local corner on tapered / stepped 3D surfaces!
-            double lamStart = ffHullStart / constStepStart;
-            double lamMid = ffHullMid / meanParentStep;
-            double lamEnd = ffHullEnd / constStepEnd;
+            double lamStart = (ffHullStart * w0) / constStepStart;
+            double lamMid = (ffHullMid * w0) / meanParentStep;
+            double lamEnd = (ffHullEnd * w0) / constStepEnd;
             double minEndLam = System.Math.Min(lamStart, lamEnd);
             double chosen = System.Math.Min(lamMid, minEndLam * 1.05);
             lambda = System.Math.Clamp(chosen, 1e-4, 1e4);
@@ -1525,7 +1582,7 @@ public static class SingleSpanBlendSolver
         double mu2Const = muConst * muConst;
 
         double nuA11Const = useFormFactorRatio
-            ? -sSign * (b21 + (1.0 + w1) * b22) * lambda
+            ? -sSign * (b21 + (1.0 + hullRatio1) * b22) * lambda
             : -sSign * ((continuity >= 3 ? 0.0 : 0.35 * crownTanBoost) * lambda * b22);
         double nuConst = nuA11Const / a11;
 
@@ -1549,7 +1606,7 @@ public static class SingleSpanBlendSolver
         double a33 = strip.CrossC33;
 
         double gammaA11Const = useFormFactorRatio
-            ? -sSign * (b31 + b32 * (1.0 + w1) + b33 * (1.0 + w1 + w2)) * lambda
+            ? -sSign * (b31 + b32 * (1.0 + hullRatio1) + b33 * (1.0 + hullRatio1 + hullRatio2)) * lambda
             : 0.0;
 
         for (int i = 0; i < uCount; i++)

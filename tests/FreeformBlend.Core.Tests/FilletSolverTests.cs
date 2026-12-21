@@ -861,4 +861,324 @@ public sealed class FilletSolverTests
         Assert.True(EdgeAligner.TryComputeConnectPlaneNormal(aU, bU, out var mU));
         Assert.True(System.Math.Abs(Vec3.Dot(mU, Vec3.XAxis)) > 1.0 - 1e-12);
     }
+
+    /// <summary>
+    /// Builds asymmetric (biased) 90° corner stations where Side 1 sits at distance <paramref name="d1"/>
+    /// and Side 2 sits at distance <paramref name="d2"/> from the theoretical corner along the X-axis.
+    /// </summary>
+    private static List<FilletRailStation> BuildBiased90CornerStations(
+        double length,
+        double d1,
+        double d2,
+        double side1StartX = 0.0,
+        double side2StartX = 0.0,
+        int stationCount = 25)
+    {
+        Vec3 n1 = Vec3.YAxis;
+        Vec3 n2 = Vec3.ZAxis;
+        Vec3 t1 = -Vec3.ZAxis;
+        Vec3 t2 = -Vec3.YAxis;
+
+        var stations = new List<FilletRailStation>(stationCount);
+        for (int i = 0; i < stationCount; i++)
+        {
+            double u = (double)i / (stationCount - 1);
+            double x1 = side1StartX + u * (length - side1StartX);
+            double x2 = side2StartX + u * (length - side2StartX);
+
+            Vec3 p1 = new(x1, 0.0, d1);
+            Vec3 p2 = new(x2, d2, 0.0);
+            Vec3 corner = new(0.5 * (x1 + x2), 0.0, 0.0);
+            double effR = 0.5 * (d1 + d2);
+            Vec3 center = new(0.5 * (x1 + x2), d2, d1);
+
+            var s1 = new EdgeSample(
+                NormalizedU: u,
+                Position: p1,
+                EdgeTangent: Vec3.XAxis,
+                CrossTangent: t1,
+                SurfaceNormal: n1,
+                KappaEE: 0.0,
+                KappaEC: 0.0,
+                KappaCC: 0.0,
+                HasSurface: true);
+
+            var s2 = new EdgeSample(
+                NormalizedU: u,
+                Position: p2,
+                EdgeTangent: Vec3.XAxis,
+                CrossTangent: t2,
+                SurfaceNormal: n2,
+                KappaEE: 0.0,
+                KappaEC: 0.0,
+                KappaCC: 0.0,
+                HasSurface: true);
+
+            stations.Add(new FilletRailStation(
+                NormalizedU: u,
+                SpinePoint: corner,
+                CenterPoint: center,
+                TheoreticalCorner: corner,
+                TargetSize: effR,
+                EffectiveRadius: effR,
+                OpeningAngleRad: 0.5 * System.Math.PI,
+                Side1Sample: s1,
+                Side2Sample: s2));
+        }
+
+        return stations;
+    }
+
+    [Fact]
+    public void ComputeFormFactorHullWeights_LeadRatio_MatchesSymmetricAtOneAndPreservesRatioAndCenter()
+    {
+        // Verify FilletParameters default Bias/Lead contract and SupportsLead gating.
+        var defaults = new FilletParameters();
+        Assert.Equal(1.0, defaults.Bias);
+        Assert.Equal(1.0, defaults.Lead);
+        Assert.True((defaults with { SectionType = FilletSectionType.G1Tangent }).SupportsLead);
+        Assert.True((defaults with { SectionType = FilletSectionType.G2Curvature }).SupportsLead);
+        Assert.True((defaults with { SectionType = FilletSectionType.G3Curvature }).SupportsLead);
+        Assert.False((defaults with { SectionType = FilletSectionType.G0Chamfer }).SupportsLead);
+        Assert.False((defaults with { SectionType = FilletSectionType.G1Circular }).SupportsLead);
+
+        double[] formFactors = { 0.4, 1.0, 1.6 };
+        for (int hullCount = 1; hullCount <= 7; hullCount++)
+        {
+            foreach (double ff in formFactors)
+            {
+                double[] symDefault = SingleSpanBlendSolver.ComputeFormFactorHullWeights(hullCount, ff);
+                double[] symExplicit = SingleSpanBlendSolver.ComputeFormFactorHullWeights(hullCount, ff, 1.0);
+                Assert.Equal(symDefault, symExplicit);
+
+                double[] lead2 = SingleSpanBlendSolver.ComputeFormFactorHullWeights(hullCount, ff, 2.0);
+                Assert.Equal(hullCount, lead2.Length);
+
+                if (hullCount == 1)
+                {
+                    Assert.Equal(1.0, lead2[0], precision: 12);
+                    continue;
+                }
+
+                Assert.Equal(2.0, lead2[0] / lead2[^1], precision: 10);
+                Assert.Equal(System.Math.Sqrt(2.0), lead2[0], precision: 12);
+                Assert.Equal(1.0 / System.Math.Sqrt(2.0), lead2[^1], precision: 12);
+
+                if (hullCount >= 3)
+                {
+                    int maxDist = (hullCount - 1) / 2;
+                    for (int k = maxDist; k <= hullCount - 1 - maxDist; k++)
+                        Assert.Equal(ff, lead2[k], precision: 12);
+                }
+            }
+        }
+
+        // Verify clamping to [0.20, 5.00].
+        double[] clampedLow = SingleSpanBlendSolver.ComputeFormFactorHullWeights(5, 1.0, 0.05);
+        double[] clampedHigh = SingleSpanBlendSolver.ComputeFormFactorHullWeights(5, 1.0, 10.0);
+        Assert.Equal(0.20, clampedLow[0] / clampedLow[^1], precision: 10);
+        Assert.Equal(5.00, clampedHigh[0] / clampedHigh[^1], precision: 10);
+    }
+
+    [Theory]
+    [InlineData(FilletSectionType.G1Tangent)]
+    [InlineData(FilletSectionType.G2Curvature)]
+    [InlineData(FilletSectionType.G3Curvature)]
+    public void Lead_ShiftsSide1AndSide2BoundaryHullsWhilePreservingContinuity(FilletSectionType sectionType)
+    {
+        var stations = BuildPlanarCornerStations(
+            length: 20.0,
+            _ => 6.0,
+            openingAngleDeg: 90.0,
+            side1KappaCC: -0.05,
+            side2KappaCC: -0.04);
+
+        var leadHigh = FilletSectionSolver.Solve(stations, new FilletParameters
+        {
+            SectionType = sectionType,
+            FormFactor = 1.0,
+            Lead = 2.0,
+            ExplicitControl = false
+        });
+
+        var leadLow = FilletSectionSolver.Solve(stations, new FilletParameters
+        {
+            SectionType = sectionType,
+            FormFactor = 1.0,
+            Lead = 0.5,
+            ExplicitControl = false
+        });
+
+        static (double Side1Hull, double Side2Hull) MeasureMidBoundaryHulls(BSplineSurfaceData s)
+        {
+            int midU = s.UCount / 2;
+            int lastV = s.VCount - 1;
+            double h1 = Vec3.Distance(s.ControlPoints[midU, 1], s.ControlPoints[midU, 0]);
+            double h2 = Vec3.Distance(s.ControlPoints[midU, lastV - 1], s.ControlPoints[midU, lastV]);
+            return (h1, h2);
+        }
+
+        var (highH1, highH2) = MeasureMidBoundaryHulls(leadHigh.Surface);
+        var (lowH1, lowH2) = MeasureMidBoundaryHulls(leadLow.Surface);
+
+        Assert.True(highH1 > highH2 * 1.5, $"{sectionType} Lead=2.0 expected Side1 hull > Side2 hull: {highH1} vs {highH2}");
+        Assert.True(lowH2 > lowH1 * 1.5, $"{sectionType} Lead=0.5 expected Side2 hull > Side1 hull: {lowH2} vs {lowH1}");
+
+        foreach (var res in new[] { leadHigh, leadLow })
+        {
+            Assert.True(res.Side1Metrics.MaxPositionError < 1e-4, $"{sectionType} G0 S1={res.Side1Metrics.MaxPositionError}");
+            Assert.True(res.Side2Metrics.MaxPositionError < 1e-4, $"{sectionType} G0 S2={res.Side2Metrics.MaxPositionError}");
+            Assert.True(res.Side1Metrics.MaxTangentAngleDeg < 0.05, $"{sectionType} G1 S1={res.Side1Metrics.MaxTangentAngleDeg}");
+            Assert.True(res.Side2Metrics.MaxTangentAngleDeg < 0.05, $"{sectionType} G1 S2={res.Side2Metrics.MaxTangentAngleDeg}");
+
+            if (sectionType >= FilletSectionType.G2Curvature)
+            {
+                Assert.True(res.Side1Metrics.MaxCurvatureAliasError < 0.02, $"{sectionType} G2 S1={res.Side1Metrics.MaxCurvatureAliasError}");
+                Assert.True(res.Side2Metrics.MaxCurvatureAliasError < 0.02, $"{sectionType} G2 S2={res.Side2Metrics.MaxCurvatureAliasError}");
+            }
+
+            if (sectionType == FilletSectionType.G3Curvature)
+            {
+                Assert.True(res.Side1Metrics.MaxCurvatureRateError < 1e-2, $"G3 S1={res.Side1Metrics.MaxCurvatureRateError}");
+                Assert.True(res.Side2Metrics.MaxCurvatureRateError < 1e-2, $"G3 S2={res.Side2Metrics.MaxCurvatureRateError}");
+            }
+        }
+    }
+
+    [Fact]
+    public void Lead_G2Curvature_WithStaggeredConnectEnds_StaysStrictlyPlanarWithExactContinuity()
+    {
+        var stations = BuildStaggered90CornerStations(wallKappaCC: 0.02);
+        Assert.True(EdgeAligner.TryComputeConnectPlaneNormal(stations[0].Side1Sample, stations[0].Side2Sample, out var startPlane));
+        Assert.True(EdgeAligner.TryComputeConnectPlaneNormal(stations[^1].Side1Sample, stations[^1].Side2Sample, out var endPlane));
+
+        var res = FilletSectionSolver.Solve(stations, new FilletParameters
+        {
+            SectionType = FilletSectionType.G2Curvature,
+            StartFlow = EdgeAlignMode.ConnectEnds,
+            EndFlow = EdgeAlignMode.ConnectEnds,
+            FormFactor = 1.0,
+            Lead = 2.0
+        });
+
+        double startDev = MaxEndColumnPlaneDeviation(res.Surface, 0, stations[0].Side1Sample.Position, startPlane);
+        double endDev = MaxEndColumnPlaneDeviation(res.Surface, res.Surface.UCount - 1, stations[^1].Side1Sample.Position, endPlane);
+
+        Assert.True(startDev < 1e-10, $"G2 Lead=2.0 Connect Start CVs deviated from Connect plane by {startDev}");
+        Assert.True(endDev < 1e-10, $"G2 Lead=2.0 Connect End CVs deviated from Connect plane by {endDev}");
+        Assert.True(res.Side1Metrics.MaxPositionError < 1e-4);
+        Assert.True(res.Side2Metrics.MaxPositionError < 1e-4);
+        Assert.True(res.Side1Metrics.MaxTangentAngleDeg < 0.05);
+        Assert.True(res.Side2Metrics.MaxTangentAngleDeg < 0.05);
+        Assert.True(res.Side1Metrics.MaxCurvatureAliasError < 0.02);
+
+        int midU = res.Surface.UCount / 2;
+        int lastV = res.Surface.VCount - 1;
+        double h1 = Vec3.Distance(res.Surface.ControlPoints[midU, 1], res.Surface.ControlPoints[midU, 0]);
+        double h2 = Vec3.Distance(res.Surface.ControlPoints[midU, lastV - 1], res.Surface.ControlPoints[midU, lastV]);
+        Assert.True(h1 > h2 * 1.5, $"Expected Side1 boundary hull > Side2 boundary hull at Lead=2.0: {h1} vs {h2}");
+    }
+
+    [Theory]
+    [InlineData(10.0, 5.0)]
+    [InlineData(25.0, 5.0)]
+    public void G1Circular_AsymmetricBiasedStations_ProducesSmoothNonInvertedDegree5Arc(double d1, double d2)
+    {
+        var stations = BuildBiased90CornerStations(length: 20.0, d1: d1, d2: d2);
+
+        var res = FilletSectionSolver.Solve(stations, new FilletParameters
+        {
+            ConstructionType = FilletConstructionType.Radius,
+            SectionType = FilletSectionType.G1Circular,
+            Bias = d1 / d2,
+            ExplicitControl = false
+        });
+
+        Assert.False(res.Surface.IsRational);
+        Assert.Equal(5, res.EffectiveVDegree);
+        Assert.Equal(1, res.EffectiveVSpans);
+        Assert.True(res.Side1Metrics.MaxPositionError < 1e-6, $"G0 S1={res.Side1Metrics.MaxPositionError}");
+        Assert.True(res.Side2Metrics.MaxPositionError < 1e-6, $"G0 S2={res.Side2Metrics.MaxPositionError}");
+        Assert.True(res.Side1Metrics.MaxTangentAngleDeg < 0.05, $"G1 S1={res.Side1Metrics.MaxTangentAngleDeg}");
+        Assert.True(res.Side2Metrics.MaxTangentAngleDeg < 0.05, $"G1 S2={res.Side2Metrics.MaxTangentAngleDeg}");
+
+        int midU = res.Surface.UCount / 2;
+        var cps = res.Surface.ControlPoints;
+        Vec3 chord = cps[midU, 5] - cps[midU, 0];
+
+        // Every hull step must advance monotonically along the chord (no CV inversion or loop).
+        for (int j = 0; j < 5; j++)
+        {
+            Vec3 hull = cps[midU, j + 1] - cps[midU, j];
+            Assert.True(Vec3.Dot(hull, chord) > 0.0, $"CV hull {j} inverted along chord at Bias={d1 / d2}.");
+        }
+
+        // Consecutive hull segments must turn consistently in the same convex direction around +X.
+        for (int j = 0; j < 4; j++)
+        {
+            Vec3 vA = cps[midU, j + 1] - cps[midU, j];
+            Vec3 vB = cps[midU, j + 2] - cps[midU, j + 1];
+            double turn = Vec3.Dot(Vec3.Cross(vA, vB), Vec3.XAxis);
+            Assert.True(turn > 0.0, $"Non-convex hull turn at segment {j} for Bias={d1 / d2}: turn={turn}");
+        }
+
+        // Longer Side 1 leg must produce a longer Side 1 boundary hull than Side 2.
+        double leg1 = Vec3.Distance(cps[midU, 1], cps[midU, 0]);
+        double leg2 = Vec3.Distance(cps[midU, 4], cps[midU, 5]);
+        Assert.True(leg1 > leg2 * 1.4, $"Expected longer Side 1 hull for d1={d1} > d2={d2}: leg1={leg1}, leg2={leg2}");
+
+        // Verify staggered Connect end stays strictly planar on biased G1Circular as well.
+        var staggeredBiased = BuildBiased90CornerStations(length: 40.0, d1: d1, d2: d2, side1StartX: -8.0, side2StartX: 0.0);
+        Assert.True(EdgeAligner.TryComputeConnectPlaneNormal(staggeredBiased[0].Side1Sample, staggeredBiased[0].Side2Sample, out var startPlane));
+        var connRes = FilletSectionSolver.Solve(staggeredBiased, new FilletParameters
+        {
+            SectionType = FilletSectionType.G1Circular,
+            Bias = d1 / d2,
+            StartFlow = EdgeAlignMode.ConnectEnds,
+            EndFlow = EdgeAlignMode.ConnectEnds
+        });
+        double startDev = MaxEndColumnPlaneDeviation(connRes.Surface, 0, staggeredBiased[0].Side1Sample.Position, startPlane);
+        Assert.True(startDev < 1e-10, $"Biased G1Circular Connect start CVs deviated by {startDev}");
+    }
+
+    [Theory]
+    [InlineData(2.0)]
+    [InlineData(0.5)]
+    public void UseMinimumRadius_WithAsymmetricLead_ConvergesCleanly(double lead)
+    {
+        var stations = BuildPlanarCornerStations(length: 20.0, _ => 5.0, openingAngleDeg: 90.0);
+
+        var baseParams = new FilletParameters
+        {
+            ConstructionType = FilletConstructionType.ArcChord,
+            SectionType = FilletSectionType.G2Curvature,
+            SpecifyMode = FilletSpecifyMode.ChordalLength,
+            FormFactor = 0.35,
+            Lead = lead,
+            UseMinimumRadius = false
+        };
+
+        var lowRes = FilletSectionSolver.Solve(stations, baseParams);
+        var highRes = FilletSectionSolver.Solve(stations, baseParams with { FormFactor = 2.0 });
+        Assert.True(highRes.MeasuredMinRadius > lowRes.MeasuredMinRadius * 1.05,
+            $"Expected FormFactor to increase min radius at Lead={lead}: low={lowRes.MeasuredMinRadius}, high={highRes.MeasuredMinRadius}");
+
+        double targetMinR = 0.5 * (lowRes.MeasuredMinRadius + highRes.MeasuredMinRadius);
+        var protectedRes = FilletSectionSolver.Solve(stations, baseParams with
+        {
+            UseMinimumRadius = true,
+            MinimumRadius = targetMinR
+        });
+
+        Assert.True(protectedRes.MinRadiusAdjusted);
+        Assert.True(protectedRes.MinRadiusAchieved);
+        Assert.True(protectedRes.EffectiveFormFactor > 0.35);
+        Assert.True(protectedRes.EffectiveFormFactor <= 2.0);
+        Assert.True(protectedRes.MeasuredMinRadius >= targetMinR - 1e-4,
+            $"Lead={lead}: MeasuredMinRadius={protectedRes.MeasuredMinRadius} < target={targetMinR}");
+        Assert.True(protectedRes.Side1Metrics.MaxPositionError < 1e-4);
+        Assert.True(protectedRes.Side2Metrics.MaxPositionError < 1e-4);
+        Assert.True(protectedRes.Side1Metrics.MaxTangentAngleDeg < 0.05);
+        Assert.True(protectedRes.Side2Metrics.MaxTangentAngleDeg < 0.05);
+    }
 }

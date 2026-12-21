@@ -242,6 +242,11 @@ public sealed record BlendParameters
     public double FormFactor2 { get; init; } = 1.0;        // Alias "Side 2 Shape"
     public double UnifiedFormFactor { get; init; } = 1.0;  // Alias "Form Factor" (0.1..2.0)
 
+    /// <summary>
+    /// Asymmetric Side 1 vs Side 2 boundary hull-weight ratio in [0.20, 5.00] (1.0 = symmetric).
+    /// </summary>
+    public double LeadRatio { get; init; } = 1.0;
+
     // Custom (VSR) Direct Manipulation Mode:
     // 1. Per-corner tangent departure angle offsets in degrees (-75..+75) inside parent tangent plane
     public double CustomSide1StartAngleDeg { get; init; } = 0.0;

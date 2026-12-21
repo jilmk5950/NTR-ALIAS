@@ -1000,6 +1000,7 @@ public static class FilletSectionSolver
             Side2Continuity = c2,
             BlendControl = BlendControlMode.FormFactor,
             UnifiedFormFactor = System.Math.Clamp(effectiveFormFactor, 0.1, 2.0),
+            LeadRatio = System.Math.Clamp(parameters.Lead, 0.2, 5.0),
             CrownMode = isChamfer ? parameters.CrownMode : CrownMode.Off,
             Crown = parameters.Crown,
             FlipCrown = parameters.FlipCrown,
@@ -1052,6 +1053,9 @@ public static class FilletSectionSolver
         double e = Vec3.Dot(t1, t2);
         double denom = 1.0 - e * e;
         Vec3 q;
+        bool hasIntersect = false;
+        double tanDist1 = 0.0;
+        double tanDist2 = 0.0;
         if (denom > 1e-8)
         {
             double dt1 = Vec3.Dot(d, t1);
@@ -1059,9 +1063,16 @@ public static class FilletSectionSolver
             double a = (dt1 - e * dt2) / denom;
             double b = (e * dt1 - dt2) / denom;
             if (a > 1e-8 && b > 1e-8 && a < chord * 50.0 && b < chord * 50.0)
+            {
                 q = 0.5 * ((p1 + t1 * a) + (p2 + t2 * b));
+                hasIntersect = true;
+                tanDist1 = a;
+                tanDist2 = b;
+            }
             else
+            {
                 q = st.TheoreticalCorner.IsFinite ? st.TheoreticalCorner : 0.5 * (p1 + p2);
+            }
         }
         else
         {
@@ -1085,14 +1096,32 @@ public static class FilletSectionSolver
 
         // Quintic Hermite base CVs of arc-length parameterized circular arc:
         // B0 = P1, B1 = P1 + (arcLen/5)*T1, B2 = 2*B1 - B0 + (arcLen^2 / (20*R))*N1, symmetric at end.
+        // When contact legs are asymmetric (Bias != 1.0), scale boundary legs proportionally to their
+        // tangent-intersection distances so the shorter leg never overshoots the theoretical corner.
+        double leg1 = arcLen * 0.2;
+        double leg2 = leg1;
+        double kStep = (arcLen * arcLen) / System.Math.Max(20.0 * effR, 1e-6);
+        double kStep1 = kStep;
+        double kStep2 = kStep;
+
+        if (hasIntersect && System.Math.Abs(tanDist1 - tanDist2) / (tanDist1 + tanDist2) > 1e-4)
+        {
+            double legSum = tanDist1 + tanDist2;
+            double scale1 = 2.0 * tanDist1 / legSum;
+            double scale2 = 2.0 * tanDist2 / legSum;
+            leg1 = System.Math.Min(tanDist1 * 0.65, arcLen * 0.2 * scale1);
+            leg2 = System.Math.Min(tanDist2 * 0.65, arcLen * 0.2 * scale2);
+            kStep1 = kStep * scale2;
+            kStep2 = kStep * scale1;
+        }
+
         Vec3 b0 = p1;
         Vec3 b5 = p2;
-        Vec3 b1 = p1 + t1 * (arcLen * 0.2);
-        Vec3 b4 = p2 + t2 * (arcLen * 0.2);
+        Vec3 b1 = p1 + t1 * leg1;
+        Vec3 b4 = p2 + t2 * leg2;
 
-        double kStep = (arcLen * arcLen) / System.Math.Max(20.0 * effR, 1e-6);
-        Vec3 b2 = b1 * 2.0 - b0 + n1Lift * kStep;
-        Vec3 b3 = b4 * 2.0 - b5 + n2Lift * kStep;
+        Vec3 b2 = b1 * 2.0 - b0 + n1Lift * kStep1;
+        Vec3 b3 = b4 * 2.0 - b5 + n2Lift * kStep2;
 
         // Exact circular midpoint apex A = (M + w1*Q) / (1 + w1).
         Vec3 apex = (0.5 * (p1 + p2) + q * w1) / (1.0 + w1);

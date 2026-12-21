@@ -562,6 +562,8 @@ public sealed class FreeformBlendPlugin : PlugIn
             SpecifyMode = (FilletSpecifyMode)System.Math.Clamp(Settings.GetInteger("FilletPref.SpecifyMode", (int)p.SpecifyMode), 0, 4),
             Size = System.Math.Clamp(Settings.GetDouble("FilletPref.Size", p.Size), 1e-3, 1e6),
             FormFactor = System.Math.Clamp(Settings.GetDouble("FilletPref.FormFactor", p.FormFactor), 0.1, 2.0),
+            Bias = System.Math.Clamp(Settings.GetDouble("FilletPref.Bias", p.Bias), 0.2, 5.0),
+            Lead = System.Math.Clamp(Settings.GetDouble("FilletPref.Lead", p.Lead), 0.2, 5.0),
             UseMinimumRadius = Settings.GetBool("FilletPref.UseMinimumRadius", p.UseMinimumRadius),
             MinimumRadius = System.Math.Clamp(Settings.GetDouble("FilletPref.MinimumRadius", p.MinimumRadius), 1e-3, 1e6),
             CrownMode = crownMode,
@@ -615,6 +617,8 @@ public sealed class FreeformBlendPlugin : PlugIn
         Settings.SetInteger("FilletPref.SpecifyMode", (int)p.SpecifyMode);
         Settings.SetDouble("FilletPref.Size", System.Math.Clamp(p.Size, 1e-3, 1e6));
         Settings.SetDouble("FilletPref.FormFactor", System.Math.Clamp(p.FormFactor, 0.1, 2.0));
+        Settings.SetDouble("FilletPref.Bias", System.Math.Clamp(p.Bias, 0.2, 5.0));
+        Settings.SetDouble("FilletPref.Lead", System.Math.Clamp(p.Lead, 0.2, 5.0));
         Settings.SetBool("FilletPref.UseMinimumRadius", p.UseMinimumRadius);
         Settings.SetDouble("FilletPref.MinimumRadius", System.Math.Clamp(p.MinimumRadius, 1e-3, 1e6));
         Settings.SetInteger("FilletPref.CrownMode", (int)p.CrownMode);

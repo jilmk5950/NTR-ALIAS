@@ -1410,6 +1410,9 @@ public static class FilletRailSolver
     {
         station = default;
 
+        double bias = System.Math.Clamp(parameters.Bias, 0.2, 5.0);
+        bool hasBias = System.Math.Abs(bias - 1.0) > 1e-5;
+
         if (parameters.ConstructionType == FilletConstructionType.Radius)
         {
             if (specify == FilletSpecifyMode.CenterRadius && parameters.SupportsFormFactor)
@@ -1418,6 +1421,13 @@ public static class FilletRailSolver
                     f1, idx1, u1, v1, f2, idx2, u2, v2,
                     planeOrigin, planeTangent, uNorm, targetSize, parameters, tol,
                     centerRadiusEvaluator, prevEffectiveRadius, out station);
+            }
+
+            if (hasBias)
+            {
+                return SolveBiasedRadiusStation(
+                    f1, idx1, u1, v1, f2, idx2, u2, v2,
+                    planeOrigin, planeTangent, uNorm, targetSize, targetSize, bias, tol, out station);
             }
 
             return SolveRollingBallNewton(
@@ -1431,12 +1441,12 @@ public static class FilletRailSolver
             {
                 return SolveTangentLengthStation(
                     f1, idx1, u1, v1, f2, idx2, u2, v2,
-                    planeOrigin, planeTangent, uNorm, targetSize, tol, out station);
+                    planeOrigin, planeTangent, uNorm, targetSize, bias, tol, out station);
             }
 
             return SolveChordalLengthNewton(
                 f1, idx1, u1, v1, f2, idx2, u2, v2,
-                planeOrigin, planeTangent, uNorm, targetSize, tol, out station);
+                planeOrigin, planeTangent, uNorm, targetSize, bias, tol, out station);
         }
 
         // ExistingTheoretical
@@ -1444,12 +1454,12 @@ public static class FilletRailSolver
         {
             return SolveTangentLengthStation(
                 f1, idx1, u1, v1, f2, idx2, u2, v2,
-                planeOrigin, planeTangent, uNorm, targetSize, tol, out station);
+                planeOrigin, planeTangent, uNorm, targetSize, bias, tol, out station);
         }
 
         return SolveChordalLengthNewton(
             f1, idx1, u1, v1, f2, idx2, u2, v2,
-            planeOrigin, planeTangent, uNorm, targetSize, tol, out station);
+            planeOrigin, planeTangent, uNorm, targetSize, bias, tol, out station);
     }
 
     /// <summary>
@@ -1605,6 +1615,103 @@ public static class FilletRailSolver
     }
 
     /// <summary>
+    /// Solves an asymmetric (biased) Radius / TangentOffset station by first solving the symmetric rolling-ball
+    /// station at <paramref name="radius"/> to obtain the exact theoretical corner and base tangent-arm distance,
+    /// then stepping Side 1 by <c>dBase * sqrt(bias)</c> and Side 2 by <c>dBase / sqrt(bias)</c> along each surface
+    /// tangent plane and refining both contacts onto the marching cross-section plane.
+    /// Guarantees strictly positive contact offsets for all opening angles (acute, 90°, and obtuse).
+    /// </summary>
+    private static bool SolveBiasedRadiusStation(
+        ResolvedFilletFace f1, int idx1, double u1, double v1,
+        ResolvedFilletFace f2, int idx2, double u2, double v2,
+        Point3d planeOrigin,
+        Vector3d planeTangent,
+        double uNorm,
+        double targetSize,
+        double radius,
+        double bias,
+        double tol,
+        out RawStation station)
+    {
+        station = default;
+        double clampedBias = System.Math.Clamp(bias, 0.2, 5.0);
+        double s1Scale = System.Math.Sqrt(clampedBias);
+        double s2Scale = 1.0 / s1Scale;
+
+        if (!SolveRollingBallNewton(f1, idx1, u1, v1, f2, idx2, u2, v2,
+                planeOrigin, planeTangent, uNorm, targetSize, radius, tol, out RawStation symSt))
+        {
+            // Retry from spine planeOrigin projection in case large bias shifted the warm-start seed.
+            bool retryOk = false;
+            if (f1.ExtendedSurface.ClosestPoint(planeOrigin, out double ru1, out double rv1) &&
+                f2.ExtendedSurface.ClosestPoint(planeOrigin, out double ru2, out double rv2))
+            {
+                retryOk = SolveRollingBallNewton(f1, idx1, ru1, rv1, f2, idx2, ru2, rv2,
+                    planeOrigin, planeTangent, uNorm, targetSize, radius, tol, out symSt);
+            }
+
+            if (!retryOk)
+            {
+                if (!SolveTangentLengthStation(f1, idx1, u1, v1, f2, idx2, u2, v2,
+                        planeOrigin, planeTangent, uNorm, radius, clampedBias, tol, out station))
+                    return false;
+
+                station.TargetSize = targetSize;
+                return true;
+            }
+        }
+
+        Point3d corner = symSt.TheoreticalCorner;
+        double d1Sym = corner.DistanceTo(symSt.P1);
+        double d2Sym = corner.DistanceTo(symSt.P2);
+        double dBase = System.Math.Max(0.5 * (d1Sym + d2Sym), tol * 5.0);
+
+        double d1Target = dBase * s1Scale;
+        double d2Target = dBase * s2Scale;
+
+        Vector3d dir1 = symSt.P1 - corner;
+        dir1 -= symSt.N1 * Vector3d.Multiply(dir1, symSt.N1);
+        if (!dir1.Unitize())
+        {
+            dir1 = symSt.N2 - symSt.N1 * Vector3d.Multiply(symSt.N2, symSt.N1);
+            if (!dir1.Unitize())
+                dir1 = Vector3d.CrossProduct(planeTangent, symSt.N1);
+            dir1.Unitize();
+        }
+
+        Vector3d dir2 = symSt.P2 - corner;
+        dir2 -= symSt.N2 * Vector3d.Multiply(dir2, symSt.N2);
+        if (!dir2.Unitize())
+        {
+            dir2 = symSt.N1 - symSt.N2 * Vector3d.Multiply(symSt.N1, symSt.N2);
+            if (!dir2.Unitize())
+                dir2 = Vector3d.CrossProduct(symSt.N2, planeTangent);
+            dir2.Unitize();
+        }
+
+        Point3d seed1 = corner + dir1 * d1Target;
+        Point3d seed2 = corner + dir2 * d2Target;
+        if (!f1.ExtendedSurface.ClosestPoint(seed1, out double su1, out double sv1) ||
+            !f2.ExtendedSurface.ClosestPoint(seed2, out double su2, out double sv2))
+        {
+            station = symSt;
+            return true;
+        }
+
+        RefineSurfaceDistanceOnPlane(f1, ref su1, ref sv1, corner, planeTangent, d1Target, tol);
+        RefineSurfaceDistanceOnPlane(f2, ref su2, ref sv2, corner, planeTangent, d2Target, tol);
+
+        Point3d p1 = f1.ExtendedSurface.PointAt(su1, sv1);
+        Vector3d n1 = f1.EvaluateOrientedNormal(su1, sv1, useExtended: true);
+        Point3d p2 = f2.ExtendedSurface.PointAt(su2, sv2);
+        Vector3d n2 = f2.EvaluateOrientedNormal(su2, sv2, useExtended: true);
+
+        double effR = EstimateEffectiveRadiusFromContacts(p1, n1, p2, n2, out Point3d center);
+        station = PackStation(f1, idx1, su1, sv1, p1, n1, f2, idx2, su2, sv2, p2, n2, corner, center, uNorm, targetSize, effR);
+        return true;
+    }
+
+    /// <summary>
     /// Solves CenterRadius + FormFactor coupling via warm-started, safeguarded bracketed bisection
     /// over the rolling-ball offset radius so the section midpoint curvature radius smoothly matches
     /// <paramref name="targetCenterRadius"/> without secant oscillation.
@@ -1623,8 +1730,10 @@ public static class FilletRailSolver
         out RawStation station)
     {
         double ff = System.Math.Clamp(parameters.FormFactor, 0.1, 2.0);
-        double minR = System.Math.Max(targetCenterRadius * 0.25, tol * 10.0);
-        double maxR = targetCenterRadius * 3.5;
+        double bias = System.Math.Clamp(parameters.Bias, 0.2, 5.0);
+        bool hasBias = System.Math.Abs(bias - 1.0) > 1e-5;
+        double minR = System.Math.Max(targetCenterRadius * (hasBias ? 0.12 : 0.25), tol * 10.0);
+        double maxR = targetCenterRadius * (hasBias ? 6.0 : 3.5);
 
         double heuristicFactor = parameters.SectionType == FilletSectionType.G1Tangent
             ? (0.55 + 0.45 * ff)
@@ -1637,8 +1746,12 @@ public static class FilletRailSolver
         bool TryEvalAtRadius(double r, double su1, double sv1, double su2, double sv2, out RawStation rs, out double midR)
         {
             midR = double.NaN;
-            if (!SolveRollingBallNewton(f1, idx1, su1, sv1, f2, idx2, su2, sv2,
-                    planeOrigin, planeTangent, uNorm, targetCenterRadius, r, tol, out rs))
+            bool solved = hasBias
+                ? SolveBiasedRadiusStation(f1, idx1, su1, sv1, f2, idx2, su2, sv2,
+                    planeOrigin, planeTangent, uNorm, targetCenterRadius, r, bias, tol, out rs)
+                : SolveRollingBallNewton(f1, idx1, su1, sv1, f2, idx2, su2, sv2,
+                    planeOrigin, planeTangent, uNorm, targetCenterRadius, r, tol, out rs);
+            if (!solved)
                 return false;
 
             if (centerRadiusEvaluator is not null)
@@ -1765,7 +1878,8 @@ public static class FilletRailSolver
 
     /// <summary>
     /// Damped 4x4 Newton-Raphson solver for ArcChord / ChordalLength:
-    /// (P1 - O).T = 0, (P2 - O).T = 0, ||P2 - P1|| - W = 0, (P2 - P1).(N1 + N2) = 0.
+    /// (P1 - O).T = 0, (P2 - O).T = 0, ||P2 - P1|| - W = 0, (P2 - P1).(s1Scale*N1 + s2Scale*N2) = 0,
+    /// where s1Scale = sqrt(bias) and s2Scale = 1 / sqrt(bias) enforce d1 / d2 == bias across all opening angles.
     /// </summary>
     private static bool SolveChordalLengthNewton(
         ResolvedFilletFace f1, int idx1, double u1, double v1,
@@ -1774,15 +1888,25 @@ public static class FilletRailSolver
         Vector3d planeTangent,
         double uNorm,
         double targetChordWidth,
+        double bias,
         double tol,
         out RawStation station)
     {
         station = default;
+        double clampedBias = System.Math.Clamp(bias, 0.2, 5.0);
+        bool hasBias = System.Math.Abs(clampedBias - 1.0) > 1e-5;
+        double s1Scale = hasBias ? System.Math.Sqrt(clampedBias) : 1.0;
+        double s2Scale = hasBias ? 1.0 / s1Scale : 1.0;
 
-        // Seed with a rolling-ball solve at R_init ≈ W / sqrt(2) so contacts start in the right quadrant.
+        // Seed with a rolling-ball (or biased radius) solve at R_init ≈ W / sqrt(2) so contacts start in the right quadrant.
         double rInit = System.Math.Max(targetChordWidth * 0.70710678, tol * 5.0);
-        if (SolveRollingBallNewton(f1, idx1, u1, v1, f2, idx2, u2, v2,
-                planeOrigin, planeTangent, uNorm, targetChordWidth, rInit, tol, out RawStation seed))
+        RawStation seed;
+        bool seeded = hasBias
+            ? SolveBiasedRadiusStation(f1, idx1, u1, v1, f2, idx2, u2, v2,
+                planeOrigin, planeTangent, uNorm, targetChordWidth, rInit, clampedBias, tol, out seed)
+            : SolveRollingBallNewton(f1, idx1, u1, v1, f2, idx2, u2, v2,
+                planeOrigin, planeTangent, uNorm, targetChordWidth, rInit, tol, out seed);
+        if (seeded)
         {
             u1 = seed.U1; v1 = seed.V1;
             u2 = seed.U2; v2 = seed.V2;
@@ -1800,11 +1924,13 @@ public static class FilletRailSolver
             dir2.Unitize();
 
             double halfW = 0.5 * targetChordWidth;
-            if (f1.ExtendedSurface.ClosestPoint(planeOrigin + dir1 * halfW, out double su1, out double sv1))
+            double step1 = halfW * s1Scale;
+            double step2 = halfW * s2Scale;
+            if (f1.ExtendedSurface.ClosestPoint(planeOrigin + dir1 * step1, out double su1, out double sv1))
             {
                 u1 = su1; v1 = sv1;
             }
-            if (f2.ExtendedSurface.ClosestPoint(planeOrigin + dir2 * halfW, out double su2, out double sv2))
+            if (f2.ExtendedSurface.ClosestPoint(planeOrigin + dir2 * step2, out double su2, out double sv2))
             {
                 u2 = su2; v2 = sv2;
             }
@@ -1823,7 +1949,7 @@ public static class FilletRailSolver
 
         for (int iter = 0; iter < 24; iter++)
         {
-            if (!EvalChordResidual(f1, u1, v1, f2, u2, v2, targetChordWidth, planeOrigin, planeTangent,
+            if (!EvalChordResidual(f1, u1, v1, f2, u2, v2, targetChordWidth, s1Scale, s2Scale, planeOrigin, planeTangent,
                     out double[] r, out Point3d p1, out Vector3d n1, out Point3d p2, out Vector3d n2))
                 return false;
 
@@ -1836,10 +1962,10 @@ public static class FilletRailSolver
             }
 
             var J = new double[4, 4];
-            if (!FillChordJacobianColumn(J, 0, f1, u1, v1, f2, u2, v2, du1, 0, 0, 0, targetChordWidth, planeOrigin, planeTangent) ||
-                !FillChordJacobianColumn(J, 1, f1, u1, v1, f2, u2, v2, 0, dv1, 0, 0, targetChordWidth, planeOrigin, planeTangent) ||
-                !FillChordJacobianColumn(J, 2, f1, u1, v1, f2, u2, v2, 0, 0, du2, 0, targetChordWidth, planeOrigin, planeTangent) ||
-                !FillChordJacobianColumn(J, 3, f1, u1, v1, f2, u2, v2, 0, 0, 0, dv2, targetChordWidth, planeOrigin, planeTangent))
+            if (!FillChordJacobianColumn(J, 0, f1, u1, v1, f2, u2, v2, du1, 0, 0, 0, targetChordWidth, s1Scale, s2Scale, planeOrigin, planeTangent) ||
+                !FillChordJacobianColumn(J, 1, f1, u1, v1, f2, u2, v2, 0, dv1, 0, 0, targetChordWidth, s1Scale, s2Scale, planeOrigin, planeTangent) ||
+                !FillChordJacobianColumn(J, 2, f1, u1, v1, f2, u2, v2, 0, 0, du2, 0, targetChordWidth, s1Scale, s2Scale, planeOrigin, planeTangent) ||
+                !FillChordJacobianColumn(J, 3, f1, u1, v1, f2, u2, v2, 0, 0, 0, dv2, targetChordWidth, s1Scale, s2Scale, planeOrigin, planeTangent))
             {
                 return false;
             }
@@ -1866,7 +1992,7 @@ public static class FilletRailSolver
                 double nu2 = System.Math.Clamp(u2 + alpha * step[2], u2Dom.T0, u2Dom.T1);
                 double nv2 = System.Math.Clamp(v2 + alpha * step[3], v2Dom.T0, v2Dom.T1);
 
-                if (EvalChordResidual(f1, nu1, nv1, f2, nu2, nv2, targetChordWidth, planeOrigin, planeTangent,
+                if (EvalChordResidual(f1, nu1, nv1, f2, nu2, nv2, targetChordWidth, s1Scale, s2Scale, planeOrigin, planeTangent,
                         out double[] rNew, out _, out _, out _, out _) &&
                     Norm4(rNew) < resNorm)
                 {
@@ -1881,7 +2007,7 @@ public static class FilletRailSolver
                 break;
         }
 
-        if (EvalChordResidual(f1, u1, v1, f2, u2, v2, targetChordWidth, planeOrigin, planeTangent,
+        if (EvalChordResidual(f1, u1, v1, f2, u2, v2, targetChordWidth, s1Scale, s2Scale, planeOrigin, planeTangent,
                 out double[] rFinal, out Point3d fp1, out Vector3d fn1, out Point3d fp2, out Vector3d fn2) &&
             Norm4(rFinal) <= System.Math.Max(tol * 20.0, targetChordWidth * 0.02))
         {
@@ -1897,6 +2023,8 @@ public static class FilletRailSolver
         ResolvedFilletFace f1, double u1, double v1,
         ResolvedFilletFace f2, double u2, double v2,
         double targetWidth,
+        double s1Scale,
+        double s2Scale,
         Point3d planeOrigin, Vector3d planeTangent,
         out double[] r,
         out Point3d p1, out Vector3d n1,
@@ -1913,7 +2041,7 @@ public static class FilletRailSolver
         r[0] = Vector3d.Multiply(p1 - planeOrigin, planeTangent);
         r[1] = Vector3d.Multiply(p2 - planeOrigin, planeTangent);
         r[2] = chordLen - targetWidth;
-        r[3] = Vector3d.Multiply(chord, n1 + n2);
+        r[3] = Vector3d.Multiply(chord, n1 * s1Scale + n2 * s2Scale);
         return p1.IsValid && p2.IsValid && n1.IsValid && n2.IsValid;
     }
 
@@ -1922,14 +2050,15 @@ public static class FilletRailSolver
         ResolvedFilletFace f1, double u1, double v1,
         ResolvedFilletFace f2, double u2, double v2,
         double du1, double dv1, double du2, double dv2,
-        double targetWidth, Point3d planeOrigin, Vector3d planeTangent)
+        double targetWidth, double s1Scale, double s2Scale,
+        Point3d planeOrigin, Vector3d planeTangent)
     {
         double h = du1 + dv1 + du2 + dv2;
         if (h <= 0.0) return false;
-        if (!EvalChordResidual(f1, u1 + du1, v1 + dv1, f2, u2 + du2, v2 + dv2, targetWidth, planeOrigin, planeTangent,
+        if (!EvalChordResidual(f1, u1 + du1, v1 + dv1, f2, u2 + du2, v2 + dv2, targetWidth, s1Scale, s2Scale, planeOrigin, planeTangent,
                 out double[] rPlus, out _, out _, out _, out _))
             return false;
-        if (!EvalChordResidual(f1, u1 - du1, v1 - dv1, f2, u2 - du2, v2 - dv2, targetWidth, planeOrigin, planeTangent,
+        if (!EvalChordResidual(f1, u1 - du1, v1 - dv1, f2, u2 - du2, v2 - dv2, targetWidth, s1Scale, s2Scale, planeOrigin, planeTangent,
                 out double[] rMinus, out _, out _, out _, out _))
             return false;
 
@@ -1941,7 +2070,8 @@ public static class FilletRailSolver
 
     /// <summary>
     /// Solves TangentLength by finding the theoretical intersection corner Q in the marching plane
-    /// and stepping distance <paramref name="tangentLength"/> along each surface away from Q into the active quadrant.
+    /// and stepping biased distances <c>tangentLength * sqrt(bias)</c> (Side 1) and <c>tangentLength / sqrt(bias)</c>
+    /// (Side 2) along each surface away from Q into the active quadrant.
     /// </summary>
     private static bool SolveTangentLengthStation(
         ResolvedFilletFace f1, int idx1, double u1, double v1,
@@ -1950,10 +2080,17 @@ public static class FilletRailSolver
         Vector3d planeTangent,
         double uNorm,
         double tangentLength,
+        double bias,
         double tol,
         out RawStation station)
     {
         station = default;
+        double clampedBias = System.Math.Clamp(bias, 0.2, 5.0);
+        bool hasBias = System.Math.Abs(clampedBias - 1.0) > 1e-5;
+        double s1Scale = hasBias ? System.Math.Sqrt(clampedBias) : 1.0;
+        double s2Scale = hasBias ? 1.0 / s1Scale : 1.0;
+        double len1 = tangentLength * s1Scale;
+        double len2 = tangentLength * s2Scale;
 
         // First locate theoretical corner Q where S1 and S2 meet on the marching plane (rolling ball with R = 0).
         Point3d corner = planeOrigin;
@@ -1979,15 +2116,15 @@ public static class FilletRailSolver
             dir2 = Vector3d.CrossProduct(n2AtCorner, planeTangent);
         dir2.Unitize();
 
-        // Project stepped seed points onto each surface and refine with 2x2 Newton to satisfy (P-Q).T = 0 and ||P-Q|| = L.
-        Point3d seed1 = corner + dir1 * tangentLength;
-        Point3d seed2 = corner + dir2 * tangentLength;
+        // Project stepped seed points onto each surface and refine with 2x2 Newton to satisfy (P-Q).T = 0 and ||P-Q|| = len.
+        Point3d seed1 = corner + dir1 * len1;
+        Point3d seed2 = corner + dir2 * len2;
         if (!f1.ExtendedSurface.ClosestPoint(seed1, out double su1, out double sv1) ||
             !f2.ExtendedSurface.ClosestPoint(seed2, out double su2, out double sv2))
             return false;
 
-        RefineSurfaceDistanceOnPlane(f1, ref su1, ref sv1, corner, planeTangent, tangentLength, tol);
-        RefineSurfaceDistanceOnPlane(f2, ref su2, ref sv2, corner, planeTangent, tangentLength, tol);
+        RefineSurfaceDistanceOnPlane(f1, ref su1, ref sv1, corner, planeTangent, len1, tol);
+        RefineSurfaceDistanceOnPlane(f2, ref su2, ref sv2, corner, planeTangent, len2, tol);
 
         Point3d p1 = f1.ExtendedSurface.PointAt(su1, sv1);
         Vector3d n1 = f1.EvaluateOrientedNormal(su1, sv1, useExtended: true);

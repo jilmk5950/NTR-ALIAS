@@ -54,6 +54,16 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
     private readonly NumericStepper _formFactorNum = ControlWindowPrimitives.CreateStepper(
         0.10, 2.00, 0.05, 2, 60, "Alias Form Factor [0.10..2.00] (1.0 = balanced; lower = sharper, higher = flatter)");
 
+    private readonly Panel _biasPanel = new();
+    private readonly Slider _biasSlider = ControlWindowPrimitives.CreateSmoothSlider(-100, 100, 25);
+    private readonly NumericStepper _biasNum = ControlWindowPrimitives.CreateStepper(
+        0.20, 5.00, 0.05, 2, 60, "Asymmetric contact offset ratio Side 1 / Side 2 [0.20..5.00] (1.0 = symmetric)");
+
+    private readonly Panel _leadPanel = new();
+    private readonly Slider _leadSlider = ControlWindowPrimitives.CreateSmoothSlider(-100, 100, 25);
+    private readonly NumericStepper _leadNum = ControlWindowPrimitives.CreateStepper(
+        0.20, 5.00, 0.05, 2, 60, "Asymmetric shoulder fullness ratio Side 1 / Side 2 [0.20..5.00] (1.0 = balanced)");
+
     private readonly Panel _minRadiusPanel = new();
     private readonly CheckBox _useMinRadiusCheck = ControlWindowPrimitives.CreateCheckBox(
         "Use Minimum Radius",
@@ -209,7 +219,7 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
 
         _allSteppers =
         [
-            _sizeNum, _formFactorNum, _minRadiusNum, _crownNum, _crownShapeNum, _crownPosNum,
+            _sizeNum, _formFactorNum, _biasNum, _leadNum, _minRadiusNum, _crownNum, _crownShapeNum, _crownPosNum,
             _stationUNum, _stationSizeNum, _rangeStartNum, _rangeEndNum,
             _uDegNum, _uSpansNum, _vDegNum, _vSpansNum, _shortEdgeTolNum,
             _combCountNum, _combDensityNum, _combScaleNum, _combPosNum, _dragSensNum
@@ -320,6 +330,12 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
 
         _formFactorPanel.Content = ControlWindowPrimitives.MakeSliderRow("Form Fact.", _formFactorSlider, _formFactorNum, 58);
         stack.Items.Add(_formFactorPanel);
+
+        _biasPanel.Content = ControlWindowPrimitives.MakeSliderRow("Bias", _biasSlider, _biasNum, 58);
+        stack.Items.Add(_biasPanel);
+
+        _leadPanel.Content = ControlWindowPrimitives.MakeSliderRow("Lead", _leadSlider, _leadNum, 58);
+        stack.Items.Add(_leadPanel);
 
         _minRadiusPanel.Content = new StackLayout
         {
@@ -619,6 +635,8 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
         };
 
         BindLinearSliderAndStepper(_formFactorSlider, _formFactorNum, 100.0);
+        BindLogSliderAndStepper(_biasSlider, _biasNum);
+        BindLogSliderAndStepper(_leadSlider, _leadNum);
         _useMinRadiusCheck.CheckedChanged += (_, _) =>
         {
             if (_suppressEvents) return;
@@ -762,6 +780,8 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
         SyncSizeSliderFromValue(_sizeNum.Value);
 
         SetLinearSliderAndStepper(_formFactorSlider, _formFactorNum, p.FormFactor, 100.0);
+        SetLogSliderAndStepper(_biasSlider, _biasNum, p.Bias);
+        SetLogSliderAndStepper(_leadSlider, _leadNum, p.Lead);
         _useMinRadiusCheck.Checked = p.UseMinimumRadius;
         _minRadiusNum.Value = System.Math.Clamp(p.MinimumRadius, _minRadiusNum.MinValue, _minRadiusNum.MaxValue);
 
@@ -943,10 +963,13 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
         var construction = (FilletConstructionType)System.Math.Clamp(_constructionType.SelectedIndex, 0, 2);
         var section = (FilletSectionType)System.Math.Clamp(_sectionType.SelectedIndex, 0, 4);
         bool supportsFormFactor = section is FilletSectionType.G1Tangent or FilletSectionType.G2Curvature or FilletSectionType.G3Curvature;
+        bool supportsLead = (new FilletParameters { SectionType = section }).SupportsLead;
         bool supportsMinRadius = construction != FilletConstructionType.Radius && supportsFormFactor;
 
         _curvatureSidesPanel.Visible = section is FilletSectionType.G2Curvature or FilletSectionType.G3Curvature;
         _formFactorPanel.Visible = supportsFormFactor;
+        _biasPanel.Visible = true;
+        _leadPanel.Visible = supportsLead;
         _minRadiusPanel.Visible = supportsMinRadius;
         _minRadiusNum.Enabled = _useMinRadiusCheck.Checked == true;
 
@@ -1215,6 +1238,53 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
             EmitChanged();
     }
 
+    private void BindLogSliderAndStepper(Slider slider, NumericStepper stepper)
+    {
+        slider.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            stepper.Value = System.Math.Clamp(LogSliderToValue(slider.Value), stepper.MinValue, stepper.MaxValue);
+            _suppressEvents = false;
+            EmitSliderDragging();
+        };
+
+        slider.MouseUp += (_, _) => _sliderSettleGuard.CompleteNow();
+
+        stepper.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            slider.Value = System.Math.Clamp(ValueToLogSlider(stepper.Value), slider.MinValue, slider.MaxValue);
+            _suppressEvents = false;
+            EmitStepperChanged();
+        };
+    }
+
+    private static int ValueToLogSlider(double value)
+    {
+        double clamped = System.Math.Clamp(value, 0.2, 5.0);
+        return (int)System.Math.Clamp(
+            System.Math.Round(100.0 * System.Math.Log(clamped) / System.Math.Log(5.0)),
+            -100,
+            100);
+    }
+
+    private static double LogSliderToValue(int sliderPos)
+    {
+        int clamped = System.Math.Clamp(sliderPos, -100, 100);
+        if (clamped == 0)
+            return 1.0;
+        return System.Math.Clamp(System.Math.Pow(5.0, clamped / 100.0), 0.2, 5.0);
+    }
+
+    private static void SetLogSliderAndStepper(Slider slider, NumericStepper stepper, double value)
+    {
+        double clamped = System.Math.Clamp(value, stepper.MinValue, stepper.MaxValue);
+        stepper.Value = clamped;
+        slider.Value = System.Math.Clamp(ValueToLogSlider(clamped), slider.MinValue, slider.MaxValue);
+    }
+
     private static void SetLinearSliderAndStepper(Slider slider, NumericStepper stepper, double value, double scale)
     {
         double clamped = System.Math.Clamp(value, stepper.MinValue, stepper.MaxValue);
@@ -1284,6 +1354,8 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
             SpecifyMode = specify,
             Size = System.Math.Clamp(_sizeNum.Value, 0.01, 100000.0),
             FormFactor = System.Math.Clamp(_formFactorNum.Value, 0.10, 2.00),
+            Bias = System.Math.Clamp(_biasNum.Value, 0.20, 5.00),
+            Lead = System.Math.Clamp(_leadNum.Value, 0.20, 5.00),
             UseMinimumRadius = _useMinRadiusCheck.Checked == true,
             MinimumRadius = System.Math.Clamp(_minRadiusNum.Value, 0.01, 100000.0),
             CrownMode = (CrownMode)System.Math.Clamp(_crownMode.SelectedIndex, 0, 2),
