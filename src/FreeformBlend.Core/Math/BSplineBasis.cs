@@ -402,6 +402,48 @@ public static class BSplineBasis
     }
 
     /// <summary>
+    /// Evaluates a rational or non-rational clamped B-Spline / NURBS curve point and derivatives
+    /// up to 2nd order at parameter t. Fast-paths to <see cref="EvaluateCurve"/> when non-rational.
+    /// </summary>
+    public static void EvaluateCurveRational(
+        BSplineCurveData curve,
+        double t,
+        out Vec3 p,
+        out Vec3 d1,
+        out Vec3 d2)
+    {
+        EvaluateCurveRational(curve, t, out p, out d1, out d2, out _);
+    }
+
+    /// <summary>
+    /// Exact lossless degree elevation of a single-span Bezier curve (rational or non-rational)
+    /// from its current degree up to <paramref name="targetDegree"/>.
+    /// </summary>
+    public static BSplineCurveData ElevateSingleSpanCurveDegree(BSplineCurveData curve, int targetDegree)
+    {
+        ArgumentNullException.ThrowIfNull(curve);
+        if (!curve.IsSingleSpan)
+            throw new ArgumentException("Curve must be single-span for single-span Bezier degree elevation.", nameof(curve));
+        if (targetDegree < curve.Degree)
+            throw new ArgumentOutOfRangeException(nameof(targetDegree), "Target degree must be >= current degree.");
+
+        if (targetDegree == curve.Degree)
+            return curve;
+
+        ElevateCurveDegree(
+            curve.ControlPoints, curve.Weights, curve.Degree, curve.Knots, targetDegree,
+            out var elevPts, out var elevWts, out var elevKnots);
+
+        return new BSplineCurveData
+        {
+            Degree = targetDegree,
+            Knots = elevKnots,
+            ControlPoints = elevPts,
+            Weights = elevWts
+        };
+    }
+
+    /// <summary>
     /// Exact lossless Boehm knot insertion on a 1D clamped B-Spline / NURBS curve (rational or non-rational).
     /// </summary>
     public static BSplineCurveData InsertKnotCurve(BSplineCurveData curve, double tBar)

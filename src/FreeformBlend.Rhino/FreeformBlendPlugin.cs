@@ -39,6 +39,7 @@ public sealed class FreeformBlendPlugin : PlugIn
         BlendHistoryManager.RegisterHandler(new SymmetryAlignHistoryHandler());
         BlendHistoryManager.RegisterHandler(new SquareHistoryHandler());
         BlendHistoryManager.RegisterHandler(new FilletHistoryHandler());
+        BlendHistoryManager.RegisterHandler(new CurveFilletHistoryHandler());
         BlendHistoryManager.Start();
         return LoadReturnCode.Success;
     }
@@ -637,6 +638,94 @@ public sealed class FreeformBlendPlugin : PlugIn
     {
         var defaults = new FilletDefinition();
         SaveFilletUserPreferences(defaults, markToolOptionsSaved: false);
+    }
+
+    /// <summary>
+    /// Applies persisted Freeform Curve Fillet Control Options and tool defaults to a newly created definition.
+    /// </summary>
+    public void ApplyCurveFilletUserPreferences(CurveFilletDefinition def)
+    {
+        def.AutoUpdateHistory = Settings.GetBool("CurveFilletPref.AutoUpdateHistory", def.AutoUpdateHistory);
+        def.ShowCurvatureComb = Settings.GetBool("CurveFilletPref.ShowCurvatureComb", def.ShowCurvatureComb);
+        def.CombDensity = System.Math.Clamp(Settings.GetInteger("CurveFilletPref.CombDensity", def.CombDensity), 8, 128);
+        def.CombScale = System.Math.Clamp(Settings.GetDouble("CurveFilletPref.CombScale", def.CombScale), 0.05, 20.0);
+        def.ShowControlPolygon = Settings.GetBool("CurveFilletPref.ShowControlPolygon", def.ShowControlPolygon);
+        def.ShowContinuityLabels = Settings.GetBool("CurveFilletPref.ShowContinuityLabels", def.ShowContinuityLabels);
+        def.G2Metric = (G2MetricMode)System.Math.Clamp(Settings.GetInteger("CurveFilletPref.G2Metric", (int)def.G2Metric), 0, 1);
+        def.DragSensitivity = System.Math.Clamp(Settings.GetDouble("CurveFilletPref.DragSensitivity", def.DragSensitivity), 0.0, 100.0);
+
+        if (!Settings.GetBool("CurveFilletPref.HasSavedOptions", false))
+            return;
+
+        def.TrimSide1 = def.CanTrimSide1 && Settings.GetBool("CurveFilletPref.TrimSide1", def.TrimSide1);
+        def.TrimSide2 = def.CanTrimSide2 && Settings.GetBool("CurveFilletPref.TrimSide2", def.TrimSide2);
+
+        var p = def.Parameters;
+        def.Parameters = p with
+        {
+            ConstructionType = (CurveFilletConstructionType)System.Math.Clamp(Settings.GetInteger("CurveFilletPref.ConstructionType", (int)p.ConstructionType), 0, 1),
+            SectionType = (FilletSectionType)System.Math.Clamp(Settings.GetInteger("CurveFilletPref.SectionType", (int)p.SectionType), 0, 4),
+            CurvatureSide = (FilletCurvatureSides)System.Math.Clamp(Settings.GetInteger("CurveFilletPref.CurvatureSide", (int)p.CurvatureSide), 0, 2),
+            SpecifyMode = (CurveFilletSpecifyMode)System.Math.Clamp(Settings.GetInteger("CurveFilletPref.SpecifyMode", (int)p.SpecifyMode), 0, 2),
+            ChordalType = (CurveFilletChordalType)System.Math.Clamp(Settings.GetInteger("CurveFilletPref.ChordalType", (int)p.ChordalType), 0, 1),
+            Radius = System.Math.Clamp(Settings.GetDouble("CurveFilletPref.Radius", p.Radius), 1e-4, 1e6),
+            CenterRadius = System.Math.Clamp(Settings.GetDouble("CurveFilletPref.CenterRadius", p.CenterRadius), 1e-4, 1e6),
+            ChordLength = System.Math.Clamp(Settings.GetDouble("CurveFilletPref.ChordLength", p.ChordLength), 1e-4, 1e6),
+            FormFactor = System.Math.Clamp(Settings.GetDouble("CurveFilletPref.FormFactor", p.FormFactor), CurveFilletParameters.MinFormFactor, CurveFilletParameters.MaxFormFactor),
+            PlaneMode = (CurveFilletPlaneMode)System.Math.Clamp(Settings.GetInteger("CurveFilletPref.PlaneMode", (int)p.PlaneMode), 0, 1),
+            ExplicitControl = Settings.GetBool("CurveFilletPref.ExplicitControl", p.ExplicitControl),
+            Degree = System.Math.Clamp(Settings.GetInteger("CurveFilletPref.Degree", p.Degree), 1, CurveFilletParameters.MaxExplicitDegree)
+        };
+    }
+
+    /// <summary>
+    /// Persists only Freeform Curve Fillet Control Options preferences (used when committing Query Edit sessions).
+    /// </summary>
+    public void SaveCurveFilletControlOptionsPreferences(CurveFilletDefinition def)
+    {
+        Settings.SetBool("CurveFilletPref.AutoUpdateHistory", def.AutoUpdateHistory);
+        Settings.SetBool("CurveFilletPref.ShowCurvatureComb", def.ShowCurvatureComb);
+        Settings.SetInteger("CurveFilletPref.CombDensity", System.Math.Clamp(def.CombDensity, 8, 128));
+        Settings.SetDouble("CurveFilletPref.CombScale", System.Math.Clamp(def.CombScale, 0.05, 20.0));
+        Settings.SetBool("CurveFilletPref.ShowControlPolygon", def.ShowControlPolygon);
+        Settings.SetBool("CurveFilletPref.ShowContinuityLabels", def.ShowContinuityLabels);
+        Settings.SetInteger("CurveFilletPref.G2Metric", (int)def.G2Metric);
+        Settings.SetDouble("CurveFilletPref.DragSensitivity", System.Math.Clamp(def.DragSensitivity, 0.0, 100.0));
+    }
+
+    /// <summary>
+    /// Persists reusable Freeform Curve Fillet tool options and Control Options preferences across sessions.
+    /// </summary>
+    public void SaveCurveFilletUserPreferences(CurveFilletDefinition def, bool markToolOptionsSaved = true)
+    {
+        Settings.SetBool("CurveFilletPref.HasSavedOptions", markToolOptionsSaved);
+        SaveCurveFilletControlOptionsPreferences(def);
+
+        Settings.SetBool("CurveFilletPref.TrimSide1", def.TrimSide1);
+        Settings.SetBool("CurveFilletPref.TrimSide2", def.TrimSide2);
+
+        var p = def.Parameters;
+        Settings.SetInteger("CurveFilletPref.ConstructionType", (int)p.ConstructionType);
+        Settings.SetInteger("CurveFilletPref.SectionType", (int)p.SectionType);
+        Settings.SetInteger("CurveFilletPref.CurvatureSide", (int)p.CurvatureSide);
+        Settings.SetInteger("CurveFilletPref.SpecifyMode", (int)p.SpecifyMode);
+        Settings.SetInteger("CurveFilletPref.ChordalType", (int)p.ChordalType);
+        Settings.SetDouble("CurveFilletPref.Radius", System.Math.Clamp(p.Radius, 1e-4, 1e6));
+        Settings.SetDouble("CurveFilletPref.CenterRadius", System.Math.Clamp(p.CenterRadius, 1e-4, 1e6));
+        Settings.SetDouble("CurveFilletPref.ChordLength", System.Math.Clamp(p.ChordLength, 1e-4, 1e6));
+        Settings.SetDouble("CurveFilletPref.FormFactor", System.Math.Clamp(p.FormFactor, CurveFilletParameters.MinFormFactor, CurveFilletParameters.MaxFormFactor));
+        Settings.SetInteger("CurveFilletPref.PlaneMode", (int)p.PlaneMode);
+        Settings.SetBool("CurveFilletPref.ExplicitControl", p.ExplicitControl);
+        Settings.SetInteger("CurveFilletPref.Degree", System.Math.Clamp(p.Degree, 1, CurveFilletParameters.MaxExplicitDegree));
+    }
+
+    /// <summary>
+    /// Restores all persisted Freeform Curve Fillet preferences to factory defaults.
+    /// </summary>
+    public void ResetCurveFilletUserPreferences()
+    {
+        var defaults = new CurveFilletDefinition();
+        SaveCurveFilletUserPreferences(defaults, markToolOptionsSaved: false);
     }
 
     private static EdgeAlignMode SanitizeFilletFlowMode(int raw) => (EdgeAlignMode)raw switch
