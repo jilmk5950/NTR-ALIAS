@@ -248,12 +248,14 @@ public sealed class FilletMouseCallback : MouseCallback
                 return;
 
             case FilletHandleKind.StartFlowBadge:
+                if (output.IsClosedLoop) return;
                 def.Parameters = def.Parameters with { StartFlow = CycleFlowMode(def.Parameters.StartFlow) };
                 e.Cancel = true;
                 _onDefinitionEdited(def, false);
                 return;
 
             case FilletHandleKind.EndFlowBadge:
+                if (output.IsClosedLoop) return;
                 def.Parameters = def.Parameters with { EndFlow = CycleFlowMode(def.Parameters.EndFlow) };
                 e.Cancel = true;
                 _onDefinitionEdited(def, false);
@@ -383,13 +385,38 @@ public sealed class FilletMouseCallback : MouseCallback
                 if (!MouseDragPrimitives.TryProjectRayToCurveFraction(mouseRay, spine, byArcLength: true, out double frac))
                     return;
 
-                double minU = idx > 0 ? stations[idx - 1].ParamU + MinStationGap : 0.0;
-                double maxU = idx < stations.Count - 1 ? stations[idx + 1].ParamU - MinStationGap : 1.0;
-                double clampedU = System.Math.Clamp(frac, minU, maxU);
+                double currentU = stations[idx].ParamU;
+                double targetU = e.CtrlKeyDown
+                    ? currentU + (frac - currentU) * MouseDragPrimitives.CtrlFineMultiplier
+                    : frac;
+                targetU = System.Math.Clamp(targetU, 0.0, 1.0);
 
-                if (System.Math.Abs(clampedU - stations[idx].ParamU) > 1e-4)
+                // Prevent exact overlap with any other station while allowing smooth crossing + re-sorting.
+                for (int k = 0; k < stations.Count; k++)
                 {
-                    stations[idx] = stations[idx] with { ParamU = clampedU };
+                    if (k == idx) continue;
+                    if (System.Math.Abs(targetU - stations[k].ParamU) < MinStationGap)
+                    {
+                        targetU = targetU >= stations[k].ParamU
+                            ? System.Math.Min(1.0, stations[k].ParamU + MinStationGap)
+                            : System.Math.Max(0.0, stations[k].ParamU - MinStationGap);
+                    }
+                }
+
+                if (System.Math.Abs(targetU - currentU) > 1e-4)
+                {
+                    var moved = stations[idx] with { ParamU = targetU };
+                    stations[idx] = moved;
+                    stations.Sort(static (a, b) => a.ParamU.CompareTo(b.ParamU));
+                    int newIdx = stations.FindIndex(s =>
+                        System.Math.Abs(s.ParamU - moved.ParamU) < 1e-9 &&
+                        System.Math.Abs(s.Size - moved.Size) < 1e-9);
+                    if (newIdx >= 0 && newIdx != idx)
+                    {
+                        _draggingHandle = new FilletHandleHit(FilletHandleKind.VariableStationDot, newIdx);
+                        _conduit.ActiveHandle = _draggingHandle;
+                    }
+
                     def.Parameters = def.Parameters with { VariableStations = stations };
                     _onDefinitionEdited(def, true);
                 }

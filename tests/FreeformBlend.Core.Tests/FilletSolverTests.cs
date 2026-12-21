@@ -1854,4 +1854,155 @@ public sealed class FilletSolverTests
         Assert.True(clampedRes.Side1Metrics.MaxCurvatureAbsoluteError < 1e-4);
         Assert.True(clampedRes.Side2Metrics.MaxCurvatureAbsoluteError < 1e-4);
     }
+
+    [Fact]
+    public void FitClosedC2Curve_CircularRing_AchievesMachinePrecisionC0C1C2SeamClosure()
+    {
+        const int nSamples = 73;
+        var uParams = new double[nSamples];
+        var pts = new Vec3[nSamples];
+        const double radius = 20.0;
+        for (int i = 0; i < nSamples; i++)
+        {
+            double u = (double)i / (nSamples - 1);
+            uParams[i] = u;
+            double ang = 2.0 * System.Math.PI * u;
+            pts[i] = new Vec3(radius * System.Math.Cos(ang), radius * System.Math.Sin(ang), 0.0);
+        }
+        pts[^1] = pts[0];
+
+        const int deg = 5;
+        const int spans = 8;
+        var knots = BSplineBasis.CreateClampedUniformKnots(deg, spans);
+        var cps = BSplineBasis.FitClosedC2Curve(uParams, pts, deg, knots);
+
+        var curve = new BSplineCurveData { Degree = deg, Knots = knots, ControlPoints = cps, Weights = null };
+        BSplineBasis.EvaluateCurve(curve, 0.0, out var p0, out var d10, out var d20, out _);
+        BSplineBasis.EvaluateCurve(curve, 1.0, out var p1, out var d11, out var d21, out _);
+
+        Assert.True(Vec3.Distance(p0, p1) < 1e-12, $"Seam C0 gap={Vec3.Distance(p0, p1)}");
+        Assert.True(Vec3.Distance(d10, d11) < 1e-10, $"Seam C1 gap={Vec3.Distance(d10, d11)}");
+        Assert.True(Vec3.Distance(d20, d21) < 1e-9, $"Seam C2 gap={Vec3.Distance(d20, d21)}");
+
+        // Verify circular fidelity around the full ring.
+        for (int i = 0; i < 36; i++)
+        {
+            double u = i / 36.0;
+            BSplineBasis.EvaluateCurve(curve, u, out var pu, out _, out _, out _);
+            double radialErr = System.Math.Abs(pu.Length - radius);
+            Assert.True(radialErr < 1e-4 * radius, $"Radial error at u={u:F2}: {radialErr}");
+        }
+    }
+
+    [Theory]
+    [InlineData(FilletSectionType.G1Circular)]
+    [InlineData(FilletSectionType.G2Curvature)]
+    [InlineData(FilletSectionType.G2CurvatureArc)]
+    public void ClosedLoopFillet_CylinderToPlaneRing_AchievesSeamlessC2ClosureAndExactContinuity(
+        FilletSectionType sectionType)
+    {
+        // Build a 360-degree closed circular boss-to-plane ring (cylinder radius = 30, fillet radius = 5).
+        const double bossR = 30.0;
+        const double filletR = 5.0;
+        const int nStations = 73;
+        var stations = new List<FilletRailStation>(nStations);
+
+        for (int i = 0; i < nStations; i++)
+        {
+            double u = (double)i / (nStations - 1);
+            double ang = i == nStations - 1 ? 0.0 : 2.0 * System.Math.PI * u;
+            double c = System.Math.Cos(ang);
+            double s = System.Math.Sin(ang);
+
+            Vec3 radial = new(c, s, 0.0);
+            Vec3 tangentU = new(-s, c, 0.0);
+
+            // Side 1: vertical cylinder wall (r = bossR, z >= 0), outward normal = +radial, contact at z = filletR.
+            Vec3 p1 = radial * bossR + Vec3.ZAxis * filletR;
+            Vec3 t1 = -Vec3.ZAxis; // points down toward corner z=0
+            Vec3 n1 = radial;      // points outward toward rolling-ball center
+
+            // Side 2: horizontal base plane (z = 0, r >= bossR), upward normal = +Z, contact at r = bossR + filletR.
+            Vec3 p2 = radial * (bossR + filletR);
+            Vec3 t2 = -radial;     // points inward toward corner r=bossR
+            Vec3 n2 = Vec3.ZAxis;  // points upward toward rolling-ball center
+
+            Vec3 corner = radial * bossR;
+            Vec3 center = radial * (bossR + filletR) + Vec3.ZAxis * filletR;
+
+            var s1 = new EdgeSample(u, p1, tangentU, t1, n1, KappaEE: -1.0 / bossR, KappaEC: 0.0, KappaCC: 0.0, HasSurface: true);
+            var s2 = new EdgeSample(u, p2, tangentU, t2, n2, KappaEE: 0.0, KappaEC: 0.0, KappaCC: 0.0, HasSurface: true);
+
+            stations.Add(new FilletRailStation(
+                u, corner, center, corner, filletR, filletR, System.Math.PI * 0.5, s1, s2));
+        }
+
+        var res = FilletSectionSolver.Solve(
+            stations,
+            new FilletParameters
+            {
+                SectionType = sectionType,
+                Size = filletR,
+                FormFactor = 1.0,
+                ExplicitControl = false
+            },
+            positionTolerance: 0.001,
+            isClosedLoop: true);
+
+        Assert.True(res.IsClosedLoop);
+        Assert.False(res.Surface.IsRational);
+        Assert.True(res.EffectiveUSpans >= 6);
+
+        // Verify seamless C0 + C1 + C2 closure across the u=0 / u=1 seam at every V parameter!
+        for (int k = 0; k <= 10; k++)
+        {
+            double v = k / 10.0;
+            BSplineBasis.EvaluateSurface(res.Surface, 0.0, v, out var p0, out var su0, out _, out var suu0, out _, out _);
+            BSplineBasis.EvaluateSurface(res.Surface, 1.0, v, out var p1, out var su1, out _, out var suu1, out _, out _);
+
+            Assert.True(Vec3.Distance(p0, p1) < 1e-9, $"{sectionType} seam C0 gap at v={v:F1}: {Vec3.Distance(p0, p1)}");
+            Assert.True(Vec3.AngleDegrees(su0, su1) < 1e-5, $"{sectionType} seam G1 angle at v={v:F1}: {Vec3.AngleDegrees(su0, su1)}°");
+            Assert.True(Vec3.Distance(suu0, suu1) < 1e-4, $"{sectionType} seam C2 gap at v={v:F1}: {Vec3.Distance(suu0, suu1)}");
+        }
+
+        // Verify boundary continuity around the full closed ring.
+        Assert.True(res.Side1Metrics.MaxPositionError < 0.002, $"{sectionType} S1 G0={res.Side1Metrics.MaxPositionError}");
+        Assert.True(res.Side2Metrics.MaxPositionError < 0.002, $"{sectionType} S2 G0={res.Side2Metrics.MaxPositionError}");
+        Assert.True(res.Side1Metrics.MaxTangentAngleDeg < 0.15, $"{sectionType} S1 G1={res.Side1Metrics.MaxTangentAngleDeg}");
+        Assert.True(res.Side2Metrics.MaxTangentAngleDeg < 0.15, $"{sectionType} S2 G1={res.Side2Metrics.MaxTangentAngleDeg}");
+        if (sectionType != FilletSectionType.G1Circular)
+        {
+            Assert.True(res.Side1Metrics.MaxCurvatureAbsoluteError < 1e-3, $"{sectionType} S1 G2={res.Side1Metrics.MaxCurvatureAbsoluteError}");
+            Assert.True(res.Side2Metrics.MaxCurvatureAbsoluteError < 1e-3, $"{sectionType} S2 G2={res.Side2Metrics.MaxCurvatureAbsoluteError}");
+        }
+    }
+
+    [Fact]
+    public void MeasureMinimumSectionRadius_ReturnsAccurate3DPointAndNormalAtMinRadiusLocation()
+    {
+        // Variable radius fillet pinching to minimum radius R=3 at U=0.25, expanding to R=10 at U=1.0.
+        var stations = BuildPlanarCornerStations(
+            length: 30.0,
+            u => 3.0 + 12.0 * (u - 0.25) * (u - 0.25),
+            openingAngleDeg: 90.0,
+            stationCount: 33);
+
+        var res = FilletSectionSolver.Solve(stations, new FilletParameters
+        {
+            SectionType = FilletSectionType.G2CurvatureArc,
+            FormFactor = 1.0
+        });
+
+        Assert.NotNull(res.MeasuredMinRadiusPoint);
+        Assert.NotNull(res.MeasuredMinRadiusNormal);
+        Assert.InRange(res.MeasuredMinRadiusU, 0.15, 0.35);
+        Assert.InRange(res.MeasuredMinRadiusV, 0.15, 0.85);
+        Assert.True(System.Math.Abs(res.MeasuredMinRadiusNormal!.Value.Length - 1.0) < 1e-6);
+
+        // Verify reported 3D point lies exactly on the solved surface at (MeasuredMinRadiusU, MeasuredMinRadiusV).
+        BSplineBasis.EvaluateSurface(
+            res.Surface, res.MeasuredMinRadiusU, res.MeasuredMinRadiusV,
+            out var evalPt, out _, out _, out _, out _, out _);
+        Assert.True(Vec3.Distance(evalPt, res.MeasuredMinRadiusPoint!.Value) < 1e-9);
+    }
 }

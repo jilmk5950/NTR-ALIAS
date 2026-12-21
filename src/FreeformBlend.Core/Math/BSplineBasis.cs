@@ -577,6 +577,129 @@ public static class BSplineBasis
     }
 
     /// <summary>
+    /// Fits a closed clamped B-Spline curve with exact seam continuity (C0 + C1 + C2 when degree >= 2 and
+    /// control count >= 6; otherwise C0) on a symmetric clamped knot vector so C(0)==C(1), C'(0)==C'(1),
+    /// and C''(0)==C''(1) to machine precision.
+    /// </summary>
+    public static Vec3[] FitClosedC2Curve(
+        double[] parameters,
+        Vec3[] targetPoints,
+        int degree,
+        double[] knots)
+    {
+        ArgumentNullException.ThrowIfNull(knots);
+        if (parameters.Length != targetPoints.Length || parameters.Length < 4)
+            throw new ArgumentException("Parameters and targetPoints must have identical length >= 4.");
+        if (degree < 1)
+            throw new ArgumentOutOfRangeException(nameof(degree));
+
+        int nCtrl = knots.Length - degree - 1;
+        if (nCtrl <= degree)
+            throw new ArgumentException("Invalid knot vector length for the specified degree.", nameof(knots));
+
+        // Exact C0/C1/C2 linear elimination of trailing CVs in terms of leading CVs:
+        //   Q_{m-1} = Q_0
+        //   Q_{m-2} = 2*Q_0 - Q_1
+        //   Q_{m-3} = Q_2 + alpha*Q_1 - alpha*Q_0, where alpha = 2 * b21 / b22 from symmetric clamped knots.
+        int seamOrder = (degree >= 2 && nCtrl >= 6) ? 2 : (nCtrl >= 4 ? 1 : 0);
+        int eliminated = seamOrder + 1; // 3 for C2, 2 for C1, 1 for C0
+        int freeCount = nCtrl - eliminated;
+
+        double alpha = -4.0;
+        if (seamOrder == 2)
+        {
+            EvaluateStartDerivativeCoefficients(nCtrl, degree, knots, out _, out double b21, out double b22);
+            if (System.Math.Abs(b22) > 1e-12)
+                alpha = 2.0 * b21 / b22;
+        }
+
+        var ata = new double[freeCount, freeCount];
+        var atb = new double[freeCount, 3];
+        int stride = degree + 1;
+        Span<double> basis = stride <= 32 ? stackalloc double[stride] : new double[stride];
+        Span<double> rowW = freeCount <= 64 ? stackalloc double[freeCount] : new double[freeCount];
+
+        for (int s = 0; s < parameters.Length; s++)
+        {
+            double t = System.Math.Clamp(parameters[s], knots[degree], knots[nCtrl]);
+            int span = FindSpan(nCtrl, degree, knots, t);
+            EvaluateBasisDerivativesInto(span, t, degree, knots, 0, basis);
+            int iStart = span - degree;
+
+            rowW.Clear();
+            for (int k = 0; k <= degree; k++)
+            {
+                int idx = iStart + k;
+                double w = basis[k];
+                if (w == 0.0) continue;
+
+                if (idx < freeCount)
+                {
+                    rowW[idx] += w;
+                }
+                else if (idx == nCtrl - 1)
+                {
+                    // Q_{m-1} = Q_0
+                    rowW[0] += w;
+                }
+                else if (idx == nCtrl - 2 && seamOrder >= 1)
+                {
+                    // Q_{m-2} = 2*Q_0 - Q_1
+                    rowW[0] += 2.0 * w;
+                    rowW[1] -= w;
+                }
+                else if (idx == nCtrl - 3 && seamOrder >= 2)
+                {
+                    // Q_{m-3} = -alpha*Q_0 + alpha*Q_1 + Q_2
+                    rowW[0] -= alpha * w;
+                    rowW[1] += alpha * w;
+                    rowW[2] += w;
+                }
+            }
+
+            Vec3 pt = targetPoints[s];
+            for (int r = 0; r < freeCount; r++)
+            {
+                double wr = rowW[r];
+                if (wr == 0.0) continue;
+                atb[r, 0] += wr * pt.X;
+                atb[r, 1] += wr * pt.Y;
+                atb[r, 2] += wr * pt.Z;
+                for (int c = r; c < freeCount; c++)
+                {
+                    double wc = rowW[c];
+                    if (wc != 0.0)
+                        ata[r, c] += wr * wc;
+                }
+            }
+        }
+
+        double trace = 0.0;
+        for (int r = 0; r < freeCount; r++)
+        {
+            trace += ata[r, r];
+            for (int c = r + 1; c < freeCount; c++)
+                ata[c, r] = ata[r, c];
+        }
+        double reg = System.Math.Max(1e-12, 1e-11 * (trace / System.Math.Max(freeCount, 1)));
+        for (int r = 0; r < freeCount; r++)
+            ata[r, r] += reg;
+
+        double[,] solved = DenseLinearSolver.SolveMultiRhs(ata, atb);
+        var ctrl = new Vec3[nCtrl];
+        for (int i = 0; i < freeCount; i++)
+            ctrl[i] = new Vec3(solved[i, 0], solved[i, 1], solved[i, 2]);
+
+        ctrl[nCtrl - 1] = ctrl[0];
+        if (seamOrder >= 1)
+            ctrl[nCtrl - 2] = ctrl[0] * 2.0 - ctrl[1];
+        if (seamOrder >= 2)
+            ctrl[nCtrl - 3] = ctrl[2] + (ctrl[1] - ctrl[0]) * alpha;
+
+        return ctrl;
+    }
+
+    /// <summary>
     /// Fits a clamped B-Spline curve with an arbitrary clamped knot vector to sampled 3D points,
     /// pinning the first and last control points exactly to targetPoints[0] and targetPoints[^1].
     /// </summary>

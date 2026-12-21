@@ -310,6 +310,18 @@ public sealed class FilletSolveResult
     /// <summary>Normalized U location in [0, 1] where <see cref="MeasuredMinRadius"/> occurs.</summary>
     public double MeasuredMinRadiusU { get; init; }
 
+    /// <summary>Normalized V location in [0, 1] where <see cref="MeasuredMinRadius"/> occurs.</summary>
+    public double MeasuredMinRadiusV { get; init; } = 0.5;
+
+    /// <summary>3D surface point where <see cref="MeasuredMinRadius"/> occurs (for Curvature Comb highlighting).</summary>
+    public Vec3? MeasuredMinRadiusPoint { get; init; }
+
+    /// <summary>Outward curvature-comb unit normal at <see cref="MeasuredMinRadiusPoint"/>.</summary>
+    public Vec3? MeasuredMinRadiusNormal { get; init; }
+
+    /// <summary>True when the solved fillet forms a closed C2 loop along U.</summary>
+    public bool IsClosedLoop { get; init; }
+
     /// <summary>Actual Form Factor used (may be elevated by Use Minimum Radius or solved automatically in Both mode).</summary>
     public double EffectiveFormFactor { get; init; } = 1.0;
 

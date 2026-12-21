@@ -162,24 +162,34 @@ public static class FilletSectionSolver
         Vec3? side1AdjStart = null,
         Vec3? side1AdjEnd = null,
         Vec3? side2AdjStart = null,
-        Vec3? side2AdjEnd = null)
+        Vec3? side2AdjEnd = null,
+        bool isClosedLoop = false)
     {
         ArgumentNullException.ThrowIfNull(stations);
         ArgumentNullException.ThrowIfNull(parameters);
         if (stations.Count < 2)
             throw new ArgumentException("At least 2 rail stations are required to solve a fillet.", nameof(stations));
 
+        if (isClosedLoop && (parameters.StartFlow != EdgeAlignMode.Default || parameters.EndFlow != EdgeAlignMode.Default))
+        {
+            parameters = parameters with
+            {
+                StartFlow = EdgeAlignMode.Default,
+                EndFlow = EdgeAlignMode.Default
+            };
+        }
+
         if (parameters.IsBothSpecifyActive)
         {
             return SolveBothSpecify(
                 stations, parameters, mergedStations, perPatchInputs, positionTolerance,
-                side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd);
+                side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd, isClosedLoop);
         }
 
         double baseFF = System.Math.Clamp(parameters.FormFactor, 0.1, 2.0);
         var initial = SolveForFormFactor(
             stations, parameters, baseFF, mergedStations, perPatchInputs, positionTolerance,
-            side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd);
+            side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd, isClosedLoop);
 
         if (!parameters.SupportsMinimumRadius || !parameters.UseMinimumRadius || parameters.MinimumRadius <= 1e-6)
         {
@@ -200,7 +210,7 @@ public static class FilletSectionSolver
 
         var highResult = SolveForFormFactor(
             stations, parameters, maxFF, mergedStations, perPatchInputs, positionTolerance,
-            side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd);
+            side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd, isClosedLoop);
         if (highResult.MeasuredMinRadius < parameters.MinimumRadius)
         {
             // Even at maximum FormFactor (2.0), target minimum radius was not reached.
@@ -220,7 +230,7 @@ public static class FilletSectionSolver
             double mid = 0.5 * (lo + hi);
             var midResult = SolveForFormFactor(
                 stations, parameters, mid, mergedStations, perPatchInputs, positionTolerance,
-                side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd);
+                side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd, isClosedLoop);
             if (midResult.MeasuredMinRadius >= parameters.MinimumRadius)
             {
                 hi = mid;
@@ -241,6 +251,18 @@ public static class FilletSectionSolver
     /// Supports both rational and non-rational surfaces via <see cref="BSplineBasis.EvaluateSurfaceRational"/>.
     /// </summary>
     public static double MeasureMinimumSectionRadius(BSplineSurfaceData surface, out double minRadiusU)
+        => MeasureMinimumSectionRadius(surface, out minRadiusU, out _, out _, out _);
+
+    /// <summary>
+    /// Measures the minimum cross-section radius of curvature across U in [0, 1] and interior V in [0.15, 0.85],
+    /// returning its normalized (U, V) location, 3D surface point, and outward curvature-comb normal.
+    /// </summary>
+    public static double MeasureMinimumSectionRadius(
+        BSplineSurfaceData surface,
+        out double minRadiusU,
+        out double minRadiusV,
+        out Vec3 minRadiusPoint,
+        out Vec3 minRadiusNormal)
     {
         ArgumentNullException.ThrowIfNull(surface);
 
@@ -256,6 +278,9 @@ public static class FilletSectionSolver
 
         double minRadius = double.PositiveInfinity;
         minRadiusU = 0.5;
+        minRadiusV = 0.5;
+        minRadiusPoint = Vec3.Zero;
+        minRadiusNormal = Vec3.ZAxis;
 
         for (int iu = 0; iu < uSamples; iu++)
         {
@@ -267,11 +292,30 @@ public static class FilletSectionSolver
                 double vFrac = vFracMin + (vFracMax - vFracMin) * iv / (vSamples - 1);
                 double v = vMin + vFrac * (vMax - vMin);
 
-                double radius = EvaluateSectionRadiusAt(surface, u, v);
+                BSplineBasis.EvaluateSurfaceRational(
+                    surface, u, v,
+                    out var pos, out var su, out var sv, out _, out _, out var svv);
+
+                double speedSq = sv.LengthSquared;
+                if (speedSq <= 1e-14)
+                    continue;
+
+                double kappa = Vec3.Cross(sv, svv).Length / (speedSq * System.Math.Sqrt(speedSq));
+                if (kappa <= 1e-12)
+                    continue;
+
+                double radius = 1.0 / kappa;
                 if (radius < minRadius)
                 {
                     minRadius = radius;
                     minRadiusU = uFrac;
+                    minRadiusV = vFrac;
+                    minRadiusPoint = pos;
+
+                    Vec3 kVec = svv - sv * (Vec3.Dot(svv, sv) / speedSq);
+                    minRadiusNormal = kVec.TryUnitize(out var principalNormal, 1e-12)
+                        ? -principalNormal
+                        : Vec3.Cross(su, sv).UnitizeOrDefault(Vec3.ZAxis);
                 }
             }
         }
@@ -436,25 +480,26 @@ public static class FilletSectionSolver
         Vec3? side1AdjStart,
         Vec3? side1AdjEnd,
         Vec3? side2AdjStart,
-        Vec3? side2AdjEnd)
+        Vec3? side2AdjEnd,
+        bool isClosedLoop)
     {
         if (parameters.SectionType == FilletSectionType.G1Circular)
         {
             return SolveCircularDegree5(
                 stations, parameters, mergedStations, positionTolerance,
-                side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd);
+                side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd, isClosedLoop);
         }
 
         if (parameters.SectionType == FilletSectionType.G2CurvatureArc)
         {
             return SolveG2CurvatureArc(
                 stations, parameters, effectiveFormFactor, mergedStations, perPatchInputs, positionTolerance,
-                side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd);
+                side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd, isClosedLoop);
         }
 
         return SolveBlendBacked(
             stations, parameters, effectiveFormFactor, mergedStations, perPatchInputs, positionTolerance,
-            side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd);
+            side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd, isClosedLoop);
     }
 
     private static FilletSolveResult SolveCircularDegree5(
@@ -465,9 +510,10 @@ public static class FilletSectionSolver
         Vec3? side1AdjStart,
         Vec3? side1AdjEnd,
         Vec3? side2AdjStart,
-        Vec3? side2AdjEnd)
+        Vec3? side2AdjEnd,
+        bool isClosedLoop)
     {
-        if (parameters.OutputType == BlendOutputType.MultipleSurfaces && mergedStations is { Count: > 2 })
+        if (!isClosedLoop && parameters.OutputType == BlendOutputType.MultipleSurfaces && mergedStations is { Count: > 2 })
         {
             return SolveCircularMultiPatch(
                 stations, parameters, mergedStations, positionTolerance,
@@ -478,9 +524,10 @@ public static class FilletSectionSolver
             stations, parameters, positionTolerance,
             side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd,
             parameters.StartFlow, parameters.EndFlow,
+            isClosedLoop,
             out var side1Metrics, out var side2Metrics);
 
-        return FinalizeCircularResult(surface, side1Metrics, side2Metrics, parameters, mergedStations: null);
+        return FinalizeCircularResult(surface, side1Metrics, side2Metrics, parameters, mergedStations: isClosedLoop ? null : mergedStations, isClosedLoop);
     }
 
     private static FilletSolveResult SolveCircularMultiPatch(
@@ -522,6 +569,7 @@ public static class FilletSectionSolver
                 subStations, parameters, positionTolerance,
                 a1Start, a1End, a2Start, a2End,
                 segStart, segEnd,
+                isClosedLoop: false,
                 out var m1, out var m2);
             rawPatches.Add(patch);
             worstS1 = CombineWorstMetrics(worstS1, m1);
@@ -560,7 +608,9 @@ public static class FilletSectionSolver
             ? MeasureInterPatchContinuityRational(finalPatches)
             : null;
 
-        double minRadius = MeasureMinimumSectionRadiusAcrossPatches(finalPatches, out double minRadiusU);
+        double minRadius = MeasureMinimumSectionRadiusAcrossPatches(
+            finalPatches, out double minRadiusU, out double minRadiusV, out Vec3 minRadiusPt, out Vec3 minRadiusNrm);
+        double centerRadius = MeasureSectionCenterRadiusAcrossPatches(finalPatches);
         var primary = finalPatches[0];
 
         return new FilletSolveResult
@@ -576,6 +626,11 @@ public static class FilletSectionSolver
             InterPatchMetrics = interMetrics,
             MeasuredMinRadius = minRadius,
             MeasuredMinRadiusU = minRadiusU,
+            MeasuredMinRadiusV = minRadiusV,
+            MeasuredMinRadiusPoint = double.IsFinite(minRadius) ? minRadiusPt : null,
+            MeasuredMinRadiusNormal = double.IsFinite(minRadius) ? minRadiusNrm : null,
+            MeasuredCenterRadius = centerRadius,
+            IsClosedLoop = false,
             EffectiveFormFactor = 1.0,
             MinRadiusAdjusted = false,
             MinRadiusAchieved = true
@@ -669,6 +724,7 @@ public static class FilletSectionSolver
         Vec3? side2AdjEnd,
         EdgeAlignMode startAlign,
         EdgeAlignMode endAlign,
+        bool isClosedLoop,
         out BoundaryContinuityMetrics side1Metrics,
         out BoundaryContinuityMetrics side2Metrics)
     {
@@ -727,7 +783,11 @@ public static class FilletSectionSolver
 
             var fitted = new Vec3[6][];
             for (int j = 0; j < 6; j++)
-                fitted[j] = BSplineBasis.FitCurvePinnedEnds(uParams, rows[j], uDeg, uKnots);
+            {
+                fitted[j] = isClosedLoop
+                    ? BSplineBasis.FitClosedC2Curve(uParams, rows[j], uDeg, uKnots)
+                    : BSplineBasis.FitCurvePinnedEnds(uParams, rows[j], uDeg, uKnots);
+            }
 
             int uCount = fitted[0].Length;
             var cps = new Vec3[uCount, 6];
@@ -756,8 +816,9 @@ public static class FilletSectionSolver
             return surf;
         }
 
+        int minSpans = isClosedLoop ? 6 : 1;
         return FitCircularWithOptionalAutoRefine(
-            BuildDegree5Circular, side1Samples, side2Samples, parameters, minUSpans: 1, positionTolerance,
+            BuildDegree5Circular, side1Samples, side2Samples, parameters, minUSpans: minSpans, positionTolerance,
             out side1Metrics, out side2Metrics);
     }
 
@@ -891,7 +952,8 @@ public static class FilletSectionSolver
         BoundaryContinuityMetrics side1Metrics,
         BoundaryContinuityMetrics side2Metrics,
         FilletParameters parameters,
-        IReadOnlyList<MultiPatchStation>? mergedStations)
+        IReadOnlyList<MultiPatchStation>? mergedStations,
+        bool isClosedLoop)
     {
         List<BSplineSurfaceData> patches;
         if (parameters.OutputType == BlendOutputType.MultipleSurfaces && mergedStations is { Count: > 2 })
@@ -918,7 +980,9 @@ public static class FilletSectionSolver
             ? MeasureInterPatchContinuityRational(patches)
             : null;
 
-        double minRadius = MeasureMinimumSectionRadiusAcrossPatches(patches, out double minRadiusU);
+        double minRadius = MeasureMinimumSectionRadiusAcrossPatches(
+            patches, out double minRadiusU, out double minRadiusV, out Vec3 minRadiusPt, out Vec3 minRadiusNrm);
+        double centerRadius = MeasureSectionCenterRadiusAcrossPatches(patches);
         var primary = patches[0];
 
         return new FilletSolveResult
@@ -934,6 +998,11 @@ public static class FilletSectionSolver
             InterPatchMetrics = interMetrics,
             MeasuredMinRadius = minRadius,
             MeasuredMinRadiusU = minRadiusU,
+            MeasuredMinRadiusV = minRadiusV,
+            MeasuredMinRadiusPoint = double.IsFinite(minRadius) ? minRadiusPt : null,
+            MeasuredMinRadiusNormal = double.IsFinite(minRadius) ? minRadiusNrm : null,
+            MeasuredCenterRadius = centerRadius,
+            IsClosedLoop = isClosedLoop,
             EffectiveFormFactor = 1.0,
             MinRadiusAdjusted = false,
             MinRadiusAchieved = true
@@ -950,7 +1019,8 @@ public static class FilletSectionSolver
         Vec3? side1AdjStart,
         Vec3? side1AdjEnd,
         Vec3? side2AdjStart,
-        Vec3? side2AdjEnd)
+        Vec3? side2AdjEnd,
+        bool isClosedLoop)
     {
         int n = stations.Count;
         var s1Samples = new EdgeSample[n];
@@ -974,9 +1044,18 @@ public static class FilletSectionSolver
             AdjacentEndTangent = side2AdjEnd
         };
         var blendParams = BuildBlendParameters(parameters, effectiveFormFactor);
+        if (isClosedLoop && !blendParams.ExplicitControl)
+        {
+            blendParams = blendParams with
+            {
+                OutputType = BlendOutputType.SingleSurface,
+                StartAlign = EdgeAlignMode.Default,
+                EndAlign = EdgeAlignMode.Default
+            };
+        }
 
         BlendSolveResult blendResult;
-        if (parameters.OutputType == BlendOutputType.MultipleSurfaces)
+        if (!isClosedLoop && parameters.OutputType == BlendOutputType.MultipleSurfaces)
         {
             IReadOnlyList<MultiPatchStation> stationsToUse = mergedStations is { Count: >= 2 }
                 ? mergedStations
@@ -990,25 +1069,36 @@ public static class FilletSectionSolver
             blendResult = SingleSpanBlendSolver.Solve(side1, side2, blendParams, positionTolerance: positionTolerance);
         }
 
+        BSplineSurfaceData solvedSurface = blendResult.Surface;
+        BoundaryContinuityMetrics side1Metrics = blendResult.Side1Metrics;
+        BoundaryContinuityMetrics side2Metrics = blendResult.Side2Metrics;
+
+        if (isClosedLoop && blendResult.PatchSurfaces is not { Count: > 1 })
+        {
+            solvedSurface = RefitSurfaceClosedC2AlongU(solvedSurface, minUSpans: 6, sampleCount: System.Math.Max(n, 49));
+            (side1Metrics, side2Metrics) = ContinuityAnalyzer.Analyze(solvedSurface, s1Samples, s2Samples);
+        }
+
         IReadOnlyList<BSplineSurfaceData> patches;
         BoundaryContinuityMetrics? interMetrics = blendResult.InterPatchMetrics;
 
-        if (blendResult.PatchSurfaces is { Count: > 0 })
+        if (!isClosedLoop && blendResult.PatchSurfaces is { Count: > 0 })
         {
             patches = blendResult.PatchSurfaces;
         }
-        else if (parameters.BezierSurfaces && blendResult.Surface.USpans > 1)
+        else if (parameters.BezierSurfaces && solvedSurface.USpans > 1)
         {
-            var bezierPatches = BSplineBasis.DecomposeSurfaceUToBezier(blendResult.Surface);
+            var bezierPatches = BSplineBasis.DecomposeSurfaceUToBezier(solvedSurface);
             patches = bezierPatches;
             interMetrics = bezierPatches.Count > 1 ? MeasureInterPatchContinuityRational(bezierPatches) : null;
         }
         else
         {
-            patches = new[] { blendResult.Surface };
+            patches = new[] { solvedSurface };
         }
 
-        double minRadius = MeasureMinimumSectionRadiusAcrossPatches(patches, out double minRadiusU);
+        double minRadius = MeasureMinimumSectionRadiusAcrossPatches(
+            patches, out double minRadiusU, out double minRadiusV, out Vec3 minRadiusPt, out Vec3 minRadiusNrm);
         double centerRadius = MeasureSectionCenterRadiusAcrossPatches(patches);
         var primary = patches[0];
 
@@ -1020,15 +1110,79 @@ public static class FilletSectionSolver
             EffectiveUSpans = primary.USpans,
             EffectiveVDegree = primary.VDegree,
             EffectiveVSpans = primary.VSpans,
-            Side1Metrics = blendResult.Side1Metrics,
-            Side2Metrics = blendResult.Side2Metrics,
+            Side1Metrics = side1Metrics,
+            Side2Metrics = side2Metrics,
             InterPatchMetrics = interMetrics,
             MeasuredMinRadius = minRadius,
             MeasuredMinRadiusU = minRadiusU,
+            MeasuredMinRadiusV = minRadiusV,
+            MeasuredMinRadiusPoint = double.IsFinite(minRadius) ? minRadiusPt : null,
+            MeasuredMinRadiusNormal = double.IsFinite(minRadius) ? minRadiusNrm : null,
             MeasuredCenterRadius = centerRadius,
+            IsClosedLoop = isClosedLoop,
             EffectiveFormFactor = effectiveFormFactor,
             MinRadiusAdjusted = false,
             MinRadiusAchieved = true
+        };
+    }
+
+    private static BSplineSurfaceData RefitSurfaceClosedC2AlongU(
+        BSplineSurfaceData openSurface,
+        int minUSpans,
+        int sampleCount)
+    {
+        int uDeg = System.Math.Max(openSurface.UDegree, 3);
+        int uSpans = System.Math.Max(openSurface.USpans, minUSpans);
+        double[] uKnots = BSplineBasis.CreateClampedUniformKnots(uDeg, uSpans);
+        int uCount = uDeg + uSpans;
+        int vCount = openSurface.VCount;
+
+        int n = System.Math.Max(sampleCount, uCount * 3);
+        var uParams = new double[n];
+        for (int i = 0; i < n; i++)
+            uParams[i] = (double)i / (n - 1);
+
+        var newCps = new Vec3[uCount, vCount];
+        var rowPts = new Vec3[n];
+        var origRow = new Vec3[openSurface.UCount];
+
+        for (int j = 0; j < vCount; j++)
+        {
+            for (int i = 0; i < openSurface.UCount; i++)
+                origRow[i] = openSurface.ControlPoints[i, j];
+
+            var rowCurve = new BSplineCurveData
+            {
+                Degree = openSurface.UDegree,
+                Knots = openSurface.UKnots,
+                ControlPoints = origRow,
+                Weights = null
+            };
+            double uMin = openSurface.UKnots[openSurface.UDegree];
+            double uMax = openSurface.UKnots[openSurface.UCount];
+            for (int s = 0; s < n; s++)
+            {
+                double uEval = uMin + uParams[s] * (uMax - uMin);
+                BSplineBasis.EvaluateCurve(rowCurve, uEval, out rowPts[s], out _, out _, out _);
+            }
+            // Enforce exact endpoint coincidence before C2 periodic fit.
+            Vec3 seamAvg = (rowPts[0] + rowPts[n - 1]) * 0.5;
+            rowPts[0] = seamAvg;
+            rowPts[n - 1] = seamAvg;
+
+            Vec3[] closedRow = BSplineBasis.FitClosedC2Curve(uParams, rowPts, uDeg, uKnots);
+            for (int i = 0; i < uCount; i++)
+                newCps[i, j] = closedRow[i];
+        }
+
+        return new BSplineSurfaceData
+        {
+            UDegree = uDeg,
+            VDegree = openSurface.VDegree,
+            UKnots = uKnots,
+            VKnots = (double[])openSurface.VKnots.Clone(),
+            ControlPoints = newCps,
+            Weights = null
         };
     }
 
@@ -1232,9 +1386,10 @@ public static class FilletSectionSolver
         Vec3? side1AdjStart,
         Vec3? side1AdjEnd,
         Vec3? side2AdjStart,
-        Vec3? side2AdjEnd)
+        Vec3? side2AdjEnd,
+        bool isClosedLoop)
     {
-        if (parameters.OutputType == BlendOutputType.MultipleSurfaces)
+        if (!isClosedLoop && parameters.OutputType == BlendOutputType.MultipleSurfaces)
         {
             if (parameters.InteriorFlow != InteriorFlowMode.Free &&
                 ((perPatchInputs is { Count: > 1 }) || (mergedStations is { Count: > 2 })))
@@ -1252,10 +1407,11 @@ public static class FilletSectionSolver
                     side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd,
                     parameters.StartFlow, parameters.EndFlow,
                     minUSpans: segmentCount,
+                    isClosedLoop: false,
                     out var m1, out var m2);
 
                 return FinalizeG2CurvatureArcResult(
-                    unified, m1, m2, parameters, effectiveFormFactor, mergedStations);
+                    unified, m1, m2, parameters, effectiveFormFactor, mergedStations, isClosedLoop: false);
             }
         }
 
@@ -1263,11 +1419,12 @@ public static class FilletSectionSolver
             stations, parameters, effectiveFormFactor, positionTolerance,
             side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd,
             parameters.StartFlow, parameters.EndFlow,
-            minUSpans: 1,
+            minUSpans: isClosedLoop ? 6 : 1,
+            isClosedLoop: isClosedLoop,
             out var side1Metrics, out var side2Metrics);
 
         return FinalizeG2CurvatureArcResult(
-            surface, side1Metrics, side2Metrics, parameters, effectiveFormFactor, mergedStations: null);
+            surface, side1Metrics, side2Metrics, parameters, effectiveFormFactor, mergedStations: null, isClosedLoop);
     }
 
     private static FilletSolveResult SolveG2CurvatureArcMultiPatchExplicit(
@@ -1335,6 +1492,7 @@ public static class FilletSectionSolver
                 a1Start, a1End, a2Start, a2End,
                 segStart, segEnd,
                 minUSpans: 1,
+                isClosedLoop: false,
                 out _, out _);
 
             var s1Arr = new EdgeSample[subStations.Count];
@@ -1379,7 +1537,8 @@ public static class FilletSectionSolver
             ? MeasureInterPatchContinuityRational(finalPatches)
             : null;
 
-        double minRadius = MeasureMinimumSectionRadiusAcrossPatches(finalPatches, out double minRadiusU);
+        double minRadius = MeasureMinimumSectionRadiusAcrossPatches(
+            finalPatches, out double minRadiusU, out double minRadiusV, out Vec3 minRadiusPt, out Vec3 minRadiusNrm);
         double centerRadius = MeasureSectionCenterRadiusAcrossPatches(finalPatches);
         var primary = finalPatches[0];
 
@@ -1396,7 +1555,11 @@ public static class FilletSectionSolver
             InterPatchMetrics = interMetrics,
             MeasuredMinRadius = minRadius,
             MeasuredMinRadiusU = minRadiusU,
+            MeasuredMinRadiusV = minRadiusV,
+            MeasuredMinRadiusPoint = double.IsFinite(minRadius) ? minRadiusPt : null,
+            MeasuredMinRadiusNormal = double.IsFinite(minRadius) ? minRadiusNrm : null,
             MeasuredCenterRadius = centerRadius,
+            IsClosedLoop = false,
             EffectiveFormFactor = effectiveFormFactor,
             MinRadiusAdjusted = false,
             MinRadiusAchieved = true
@@ -1530,7 +1693,8 @@ public static class FilletSectionSolver
         BoundaryContinuityMetrics side2Metrics,
         FilletParameters parameters,
         double effectiveFormFactor,
-        IReadOnlyList<MultiPatchStation>? mergedStations)
+        IReadOnlyList<MultiPatchStation>? mergedStations,
+        bool isClosedLoop)
     {
         List<BSplineSurfaceData> patches;
         if (parameters.OutputType == BlendOutputType.MultipleSurfaces && mergedStations is { Count: > 2 })
@@ -1557,7 +1721,8 @@ public static class FilletSectionSolver
             ? MeasureInterPatchContinuityRational(patches)
             : null;
 
-        double minRadius = MeasureMinimumSectionRadiusAcrossPatches(patches, out double minRadiusU);
+        double minRadius = MeasureMinimumSectionRadiusAcrossPatches(
+            patches, out double minRadiusU, out double minRadiusV, out Vec3 minRadiusPt, out Vec3 minRadiusNrm);
         double centerRadius = MeasureSectionCenterRadiusAcrossPatches(patches);
         var primary = patches[0];
 
@@ -1574,7 +1739,11 @@ public static class FilletSectionSolver
             InterPatchMetrics = interMetrics,
             MeasuredMinRadius = minRadius,
             MeasuredMinRadiusU = minRadiusU,
+            MeasuredMinRadiusV = minRadiusV,
+            MeasuredMinRadiusPoint = double.IsFinite(minRadius) ? minRadiusPt : null,
+            MeasuredMinRadiusNormal = double.IsFinite(minRadius) ? minRadiusNrm : null,
             MeasuredCenterRadius = centerRadius,
+            IsClosedLoop = isClosedLoop,
             EffectiveFormFactor = effectiveFormFactor,
             MinRadiusAdjusted = false,
             MinRadiusAchieved = true
@@ -1593,6 +1762,7 @@ public static class FilletSectionSolver
         EdgeAlignMode startAlign,
         EdgeAlignMode endAlign,
         int minUSpans,
+        bool isClosedLoop,
         out BoundaryContinuityMetrics side1Metrics,
         out BoundaryContinuityMetrics side2Metrics)
     {
@@ -1709,7 +1879,9 @@ public static class FilletSectionSolver
             var cps = new Vec3[uCount, vCount];
             for (int j = 0; j < vCount; j++)
             {
-                Vec3[] fittedRow = BSplineBasis.FitCurvePinnedEnds(uParams, rows[j], uDeg, uKnots);
+                Vec3[] fittedRow = isClosedLoop
+                    ? BSplineBasis.FitClosedC2Curve(uParams, rows[j], uDeg, uKnots)
+                    : BSplineBasis.FitCurvePinnedEnds(uParams, rows[j], uDeg, uKnots);
                 for (int i = 0; i < uCount; i++)
                     cps[i, j] = fittedRow[i];
             }
@@ -1723,6 +1895,11 @@ public static class FilletSectionSolver
                     normalFairingWeight: normalAutoFairing,
                     startPlaneNormal: startConnectPlane,
                     endPlaneNormal: endConnectPlane);
+                if (isClosedLoop)
+                {
+                    EnforceClosedRowC2(cps, 1, uDeg, uKnots);
+                    if (c1 >= 2) EnforceClosedRowC2(cps, 2, uDeg, uKnots);
+                }
             }
 
             if (c2 >= 1 && s2HasSurf)
@@ -1733,6 +1910,11 @@ public static class FilletSectionSolver
                     normalFairingWeight: normalAutoFairing,
                     startPlaneNormal: startConnectPlane,
                     endPlaneNormal: endConnectPlane);
+                if (isClosedLoop)
+                {
+                    EnforceClosedRowC2(cps, vCount - 2, uDeg, uKnots);
+                    if (c2 >= 2) EnforceClosedRowC2(cps, vCount - 3, uDeg, uKnots);
+                }
             }
 
             var surf = new BSplineSurfaceData
@@ -3309,26 +3491,63 @@ public static class FilletSectionSolver
 
     private static double MeasureMinimumSectionRadiusAcrossPatches(
         IReadOnlyList<BSplineSurfaceData> patches,
-        out double minRadiusU)
+        out double minRadiusU,
+        out double minRadiusV,
+        out Vec3 minRadiusPoint,
+        out Vec3 minRadiusNormal)
     {
         if (patches.Count == 1)
-            return MeasureMinimumSectionRadius(patches[0], out minRadiusU);
+            return MeasureMinimumSectionRadius(patches[0], out minRadiusU, out minRadiusV, out minRadiusPoint, out minRadiusNormal);
 
         double globalMin = double.PositiveInfinity;
         minRadiusU = 0.5;
+        minRadiusV = 0.5;
+        minRadiusPoint = Vec3.Zero;
+        minRadiusNormal = Vec3.ZAxis;
         int count = patches.Count;
 
         for (int k = 0; k < count; k++)
         {
-            double patchMin = MeasureMinimumSectionRadius(patches[k], out double localU);
+            double patchMin = MeasureMinimumSectionRadius(
+                patches[k], out double localU, out double localV, out Vec3 pt, out Vec3 nrm);
             if (patchMin < globalMin)
             {
                 globalMin = patchMin;
                 minRadiusU = (k + localU) / count;
+                minRadiusV = localV;
+                minRadiusPoint = pt;
+                minRadiusNormal = nrm;
             }
         }
 
         return globalMin;
+    }
+
+    private static void EnforceClosedRowC2(Vec3[,] cps, int rowIdx, int uDeg, double[] uKnots)
+    {
+        int uCount = cps.GetLength(0);
+        if (uCount < 6 || uDeg < 2)
+            return;
+
+        Vec3 seam = (cps[0, rowIdx] + cps[uCount - 1, rowIdx]) * 0.5;
+        cps[0, rowIdx] = seam;
+        cps[uCount - 1, rowIdx] = seam;
+
+        Vec3 d1Avg = ((cps[1, rowIdx] - seam) + (seam - cps[uCount - 2, rowIdx])) * 0.5;
+        cps[1, rowIdx] = seam + d1Avg;
+        cps[uCount - 2, rowIdx] = seam - d1Avg;
+
+        BSplineBasis.EvaluateStartDerivativeCoefficients(uCount, uDeg, uKnots, out _, out double b21, out double b22);
+        if (System.Math.Abs(b22) > 1e-12)
+        {
+            double alpha = 2.0 * b21 / b22;
+            // Average symmetric C2 combination so both sides share the tiny adjustment evenly.
+            Vec3 c2Start = (cps[1, rowIdx] - seam) * b21 + (cps[2, rowIdx] - seam) * b22;
+            Vec3 c2End = (cps[uCount - 2, rowIdx] - seam) * b21 + (cps[uCount - 3, rowIdx] - seam) * b22;
+            Vec3 c2Avg = (c2Start + c2End) * 0.5;
+            cps[2, rowIdx] = seam + (c2Avg - (cps[1, rowIdx] - seam) * b21) / b22;
+            cps[uCount - 3, rowIdx] = cps[2, rowIdx] + (cps[1, rowIdx] - seam) * alpha;
+        }
     }
 
     private static FilletSolveResult WithMinRadiusStatus(
@@ -3350,7 +3569,11 @@ public static class FilletSectionSolver
             InterPatchMetrics = source.InterPatchMetrics,
             MeasuredMinRadius = source.MeasuredMinRadius,
             MeasuredMinRadiusU = source.MeasuredMinRadiusU,
+            MeasuredMinRadiusV = source.MeasuredMinRadiusV,
+            MeasuredMinRadiusPoint = source.MeasuredMinRadiusPoint,
+            MeasuredMinRadiusNormal = source.MeasuredMinRadiusNormal,
             MeasuredCenterRadius = source.MeasuredCenterRadius,
+            IsClosedLoop = source.IsClosedLoop,
             EffectiveFormFactor = effectiveFormFactor,
             CenterRadiusAchieved = source.CenterRadiusAchieved,
             ReachableMinCenterRadius = source.ReachableMinCenterRadius,
@@ -3374,7 +3597,8 @@ public static class FilletSectionSolver
         Vec3? side1AdjStart,
         Vec3? side1AdjEnd,
         Vec3? side2AdjStart,
-        Vec3? side2AdjEnd)
+        Vec3? side2AdjEnd,
+        bool isClosedLoop)
     {
         double targetCenterR = System.Math.Max(parameters.CenterRadius, MinPositiveSize);
         bool isG2Arc = parameters.SectionType == FilletSectionType.G2CurvatureArc;
@@ -3437,7 +3661,7 @@ public static class FilletSectionSolver
 
         var solved = SolveForFormFactor(
             stations, parameters, solvedFF, mergedStations, perPatchInputs, positionTolerance,
-            side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd);
+            side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd, isClosedLoop);
 
         double measuredCenterR = solved.MeasuredCenterRadius > 0.0 && double.IsFinite(solved.MeasuredCenterRadius)
             ? solved.MeasuredCenterRadius
@@ -3456,7 +3680,11 @@ public static class FilletSectionSolver
             InterPatchMetrics = solved.InterPatchMetrics,
             MeasuredMinRadius = solved.MeasuredMinRadius,
             MeasuredMinRadiusU = solved.MeasuredMinRadiusU,
+            MeasuredMinRadiusV = solved.MeasuredMinRadiusV,
+            MeasuredMinRadiusPoint = solved.MeasuredMinRadiusPoint,
+            MeasuredMinRadiusNormal = solved.MeasuredMinRadiusNormal,
             MeasuredCenterRadius = measuredCenterR,
+            IsClosedLoop = solved.IsClosedLoop,
             EffectiveFormFactor = solvedFF,
             CenterRadiusAchieved = achieved,
             ReachableMinCenterRadius = reachMin,

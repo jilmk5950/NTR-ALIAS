@@ -97,6 +97,9 @@ public sealed class RhinoFilletOutput : IDisposable
     public Point3d ContinuityLabel1Anchor { get; init; }
     public Point3d ContinuityLabel2Anchor { get; init; }
 
+    /// <summary>True when the solved fillet forms a closed C2 loop along U.</summary>
+    public bool IsClosedLoop { get; init; }
+
     public void Dispose()
     {
         Surface.Dispose();
@@ -215,7 +218,10 @@ public static class FilletSolveService
                 side1AdjStart: railOut.Side1AdjacentStartTangent,
                 side1AdjEnd: railOut.Side1AdjacentEndTangent,
                 side2AdjStart: railOut.Side2AdjacentStartTangent,
-                side2AdjEnd: railOut.Side2AdjacentEndTangent);
+                side2AdjEnd: railOut.Side2AdjacentEndTangent,
+                isClosedLoop: railOut.IsClosedLoop);
+
+            def.IsClosedLoop = railOut.IsClosedLoop;
 
             nurbs = RhinoSurfaceBuilder.ToNurbsSurface(solved.Surface);
             brep = BuildOutputBrep(solved, nurbs, doc.ModelAbsoluteTolerance);
@@ -265,8 +271,8 @@ public static class FilletSolveService
             Vector3d combPosTan = railOut.SpineCurve.TangentAt(tComb);
             if (!combPosTan.Unitize()) combPosTan = Vector3d.XAxis;
 
-            // Compute Variable Fillet station 3D anchors.
-            var varAnchors = BuildVariableStationAnchors(solved.Surface, stations, p);
+            // Compute Variable Fillet station 3D anchors continuously along active spine.
+            var varAnchors = BuildVariableStationAnchors(solved.Surface, railOut.SpineCurve, stations, p);
 
             // Continuity pill anchors at u = 0.35 on Side 1 & Side 2 contact rails to avoid overlapping midpoint handles.
             int lblIdx = System.Math.Clamp((int)System.Math.Round((stations.Length - 1) * 0.35), 0, stations.Length - 1);
@@ -322,7 +328,8 @@ public static class FilletSolveService
                 Side1IsAllSingleFaceBreps = set1.IsAllSingleFaceBreps,
                 Side2IsAllSingleFaceBreps = set2.IsAllSingleFaceBreps,
                 ContinuityLabel1Anchor = lbl1,
-                ContinuityLabel2Anchor = lbl2
+                ContinuityLabel2Anchor = lbl2,
+                IsClosedLoop = railOut.IsClosedLoop
             };
 
             transferred = true;
@@ -462,6 +469,7 @@ public static class FilletSolveService
 
     private static List<VariableStationAnchor> BuildVariableStationAnchors(
         BSplineSurfaceData surface,
+        Curve? spineCurve,
         FilletRailStation[] stations,
         FilletParameters p)
     {
@@ -477,18 +485,31 @@ public static class FilletSolveService
         {
             var vs = p.VariableStations[i];
             double uFrac = System.Math.Clamp(vs.ParamU, 0.0, 1.0);
-            int stIdx = System.Math.Clamp((int)System.Math.Round(uFrac * (stations.Length - 1)), 0, stations.Length - 1);
-            var st = stations[stIdx];
+
+            // Continuously interpolate station samples so dragging ParamU glides smoothly without snapping to discrete stations.
+            InterpolateRailEdgeSamples(stations, uFrac, uFrac, out var s1Interp, out var s2Interp);
 
             double evalU = uMin + uFrac * (uMax - uMin);
             BSplineBasis.EvaluateSurfaceRational(surface, evalU, vMid, out Vec3 arcMidVec, out _, out _, out _, out _, out _);
 
-            Point3d spinePt = RhinoEdgeSampler.ToPoint3d(st.TheoreticalCorner);
+            Point3d spinePt;
+            if (spineCurve is not null && spineCurve.IsValid)
+            {
+                if (!spineCurve.NormalizedLengthParameter(uFrac, out double tSpine))
+                    tSpine = spineCurve.Domain.ParameterAt(uFrac);
+                spinePt = spineCurve.PointAt(tSpine);
+            }
+            else
+            {
+                int stIdx = System.Math.Clamp((int)System.Math.Round(uFrac * (stations.Length - 1)), 0, stations.Length - 1);
+                spinePt = RhinoEdgeSampler.ToPoint3d(stations[stIdx].TheoreticalCorner);
+            }
+
             Point3d arcMidPt = RhinoEdgeSampler.ToPoint3d(arcMidVec);
             Vector3d dir = arcMidPt - spinePt;
             if (!dir.Unitize())
             {
-                dir = RhinoEdgeSampler.ToVector3d(st.Side1Sample.SurfaceNormal + st.Side2Sample.SurfaceNormal);
+                dir = RhinoEdgeSampler.ToVector3d(s1Interp.SurfaceNormal + s2Interp.SurfaceNormal);
                 if (!dir.Unitize())
                     dir = Vector3d.ZAxis;
             }
@@ -500,8 +521,8 @@ public static class FilletSolveService
                 SpinePoint: spinePt,
                 ArcMidPoint: arcMidPt,
                 SizeDirection: dir,
-                Contact1Point: RhinoEdgeSampler.ToPoint3d(st.Side1Sample.Position),
-                Contact2Point: RhinoEdgeSampler.ToPoint3d(st.Side2Sample.Position)));
+                Contact1Point: RhinoEdgeSampler.ToPoint3d(s1Interp.Position),
+                Contact2Point: RhinoEdgeSampler.ToPoint3d(s2Interp.Position)));
         }
 
         return list;

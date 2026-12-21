@@ -143,7 +143,7 @@ public sealed class FilletDisplayConduit : DisplayConduit, IDisposable
         offsetY = 0f;
         labelText = string.Empty;
 
-        if (Definition is not { } def || Output is not { } output)
+        if (Definition is not { } def || Output is not { } output || output.IsClosedLoop)
             return false;
 
         var p = def.Parameters;
@@ -407,6 +407,9 @@ public sealed class FilletDisplayConduit : DisplayConduit, IDisposable
                         UnionCombPoints(ref bbox, comb.Side2Extension, scale, refHeight);
                     }
                 }
+
+                if (output.SolveResult.MeasuredMinRadiusPoint is { } minPtVec)
+                    bbox.Union(RhinoEdgeSampler.ToPoint3d(minPtVec));
             }
 
             if (bbox.IsValid)
@@ -555,6 +558,12 @@ public sealed class FilletDisplayConduit : DisplayConduit, IDisposable
                     bool dotHi = IsHandleHighlighted(FilletHandleKind.VariableStationDot, st.StationIndex);
                     bool sizeHi = IsHandleHighlighted(FilletHandleKind.VariableStationSize, st.StationIndex);
 
+                    if (st.SpinePoint.IsValid && st.ArcMidPoint.IsValid)
+                    {
+                        Color linkColor = (dotHi || sizeHi) ? ConduitPrimitives.HighlightGoldColor : Color.FromArgb(120, 175, 255);
+                        e.Display.DrawLine(st.SpinePoint, st.ArcMidPoint, linkColor, dotHi || sizeHi ? 2 : 1);
+                    }
+
                     if (st.SpinePoint.IsValid && ConduitPrimitives.IsPointInFrontOfNearPlane(vp, st.SpinePoint))
                     {
                         e.Display.DrawPoint(
@@ -566,9 +575,17 @@ public sealed class FilletDisplayConduit : DisplayConduit, IDisposable
                         {
                             e.Display.DrawDot(
                                 st.SpinePoint,
-                                $"U={st.ParamU:F2} (Drag / R-Click Remove)",
+                                $"U={st.ParamU:F2} · R={st.Size:F2} (Drag U / R-Click Del)",
                                 ConduitPrimitives.HighlightGoldColor,
                                 Color.Black);
+                        }
+                        else
+                        {
+                            e.Display.DrawDot(
+                                st.SpinePoint,
+                                $"U={st.ParamU:F2}",
+                                Color.FromArgb(30, 88, 175),
+                                Color.White);
                         }
                     }
 
@@ -620,8 +637,8 @@ public sealed class FilletDisplayConduit : DisplayConduit, IDisposable
                 }
             }
 
-            // 3. Modify Range Start / End blue arrows.
-            if (p.ModifyRange)
+            // 3. Modify Range Start / End blue arrows (hidden on closed periodic loops).
+            if (p.ModifyRange && !output.IsClosedLoop)
             {
                 if (output.RangeStartPoint.IsValid && output.RangeStartInwardDir.IsValid)
                 {
@@ -677,11 +694,69 @@ public sealed class FilletDisplayConduit : DisplayConduit, IDisposable
                         Color.Black);
                 }
             }
+
+            // 5. Global Minimum Radius highlight marker (when Curvature Comb is visible or Use Minimum Radius alerts).
+            bool showMinRAlert = p.SupportsMinimumRadius && p.UseMinimumRadius && (!output.SolveResult.MinRadiusAchieved || output.SolveResult.MinRadiusAdjusted);
+            if ((def.ShowCurvatureComb || showMinRAlert) &&
+                output.SolveResult.MeasuredMinRadiusPoint is { } minRVec &&
+                double.IsFinite(output.SolveResult.MeasuredMinRadius) &&
+                output.SolveResult.MeasuredMinRadius < 1e7)
+            {
+                DrawMinRadiusHighlight(e.Display, vp, def, output, minRVec);
+            }
         }
         catch
         {
             // Never throw out of Rhino's native DisplayConduit.DrawForeground callback.
         }
+    }
+
+    private static void DrawMinRadiusHighlight(
+        DisplayPipeline display,
+        RhinoViewport vp,
+        FilletDefinition def,
+        RhinoFilletOutput output,
+        FreeformBlend.Core.Math.Vec3 minRVec)
+    {
+        var res = output.SolveResult;
+        var p = def.Parameters;
+        Point3d minPt = RhinoEdgeSampler.ToPoint3d(minRVec);
+        if (!minPt.IsValid || !ConduitPrimitives.IsPointInFrontOfNearPlane(vp, minPt))
+            return;
+
+        bool failedTarget = p.SupportsMinimumRadius && p.UseMinimumRadius && !res.MinRadiusAchieved;
+        bool adjustedTarget = p.SupportsMinimumRadius && p.UseMinimumRadius && res.MinRadiusAdjusted && res.MinRadiusAchieved;
+
+        Color accent = failedTarget
+            ? Color.FromArgb(235, 55, 55)
+            : (adjustedTarget ? Color.FromArgb(255, 155, 30) : Color.FromArgb(255, 205, 45));
+        Color textColor = failedTarget ? Color.White : Color.Black;
+
+        display.DrawPoint(minPt, PointStyle.RoundControlPoint, 9, accent);
+
+        Point3d labelPt = minPt;
+        if (res.MeasuredMinRadiusNormal is { } nrmVec)
+        {
+            Vector3d nrm = RhinoEdgeSampler.ToVector3d(nrmVec);
+            if (nrm.Unitize())
+            {
+                double vecLen = ComputeHandleWorldLength(vp, minPt, System.Math.Max(res.MeasuredMinRadius * 0.25, 0.5), 32.0);
+                Point3d tip = minPt + nrm * vecLen;
+                display.DrawLine(minPt, tip, accent, 3);
+                if (ConduitPrimitives.IsPointInFrontOfNearPlane(vp, tip))
+                    display.DrawArrowHead(tip, nrm, accent, 12.0, 0.0);
+                labelPt = tip + nrm * (vecLen * 0.18);
+            }
+        }
+
+        string tag = failedTarget
+            ? $"MinR={res.MeasuredMinRadius:F2} < {p.MinimumRadius:F2} ✗"
+            : (adjustedTarget
+                ? $"MinR={res.MeasuredMinRadius:F2} ✓ (Auto FF)"
+                : $"MinR={res.MeasuredMinRadius:F2} (U={res.MeasuredMinRadiusU:F2})");
+
+        if (ConduitPrimitives.IsPointInFrontOfNearPlane(vp, labelPt))
+            display.DrawDot(labelPt, tag, accent, textColor);
     }
 
     protected override void DrawOverlay(DrawEventArgs e)
@@ -698,9 +773,12 @@ public sealed class FilletDisplayConduit : DisplayConduit, IDisposable
                 DrawSideContinuityPill(e.Display, isSide1: false);
             }
 
-            // Always show clickable 3D Flow Control badges at Start & End.
-            DrawFlowControlBadge(e.Display, FilletHandleKind.StartFlowBadge, -1);
-            DrawFlowControlBadge(e.Display, FilletHandleKind.EndFlowBadge, -1);
+            // Show clickable 3D Flow Control badges at Start & End for open fillets (hidden for closed periodic loops).
+            if (!output.IsClosedLoop)
+            {
+                DrawFlowControlBadge(e.Display, FilletHandleKind.StartFlowBadge, -1);
+                DrawFlowControlBadge(e.Display, FilletHandleKind.EndFlowBadge, -1);
+            }
         }
         catch
         {

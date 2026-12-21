@@ -988,7 +988,15 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
             ? $"{patches.Count} patches"
             : $"U({res.EffectiveUDegree}/{res.EffectiveUSpans}sp) V({res.EffectiveVDegree}/{res.EffectiveVSpans}sp)";
         string ratTag = res.Surface.IsRational ? " · Rational" : (res.PatchSurfaces is { Count: > 1 } && _definition.Parameters.BezierSurfaces ? " · Bezier" : "");
-        _statusLabel.Text = $"{patchTag}{ratTag} · MinR={res.MeasuredMinRadius:F3}";
+        string loopTag = res.IsClosedLoop ? " · Closed Loop" : "";
+        _statusLabel.Text = $"{patchTag}{ratTag}{loopTag} · MinR={res.MeasuredMinRadius:F3}";
+
+        bool openEnds = !res.IsClosedLoop;
+        _startFlow.Enabled = openEnds;
+        _endFlow.Enabled = openEnds;
+        _modifyRangeCheck.Enabled = openEnds;
+        if (!openEnds)
+            _rangePanel.Visible = false;
 
         var p = _definition.Parameters;
         string centerRText = double.IsFinite(res.MeasuredCenterRadius) && res.MeasuredCenterRadius > 0.0 && res.MeasuredCenterRadius < 1e7

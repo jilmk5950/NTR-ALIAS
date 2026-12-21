@@ -414,12 +414,28 @@ public sealed class FilletHistoryHandler : IFeatureHistoryHandler
         {
             var newS1PreTrims = new List<PreTrimParentSnapshot>();
             var newS2PreTrims = new List<PreTrimParentSnapshot>();
-            var trimmedIds = new HashSet<Guid>();
+            var allTrimEntries = new List<(FilletParentTrimEntry Entry, bool IsSide1)>();
 
             if (def.TrimSide1)
-                changed |= ReTrimSideParentsForHistory(doc, output.Side1TrimEntries, untrimmedParents, newS1PreTrims, def.Side1CosObjectIds, trimmedIds, tol);
+            {
+                foreach (var e in output.Side1TrimEntries)
+                    allTrimEntries.Add((e, true));
+            }
             if (def.TrimSide2)
-                changed |= ReTrimSideParentsForHistory(doc, output.Side2TrimEntries, untrimmedParents, newS2PreTrims, def.Side2CosObjectIds, trimmedIds, tol);
+            {
+                foreach (var e in output.Side2TrimEntries)
+                    allTrimEntries.Add((e, false));
+            }
+
+            var fallbackS1 = new List<FilletParentTrimEntry>();
+            var fallbackS2 = new List<FilletParentTrimEntry>();
+            changed |= ReTrimGroupedParentsForHistory(
+                doc, allTrimEntries, untrimmedParents, newS1PreTrims, newS2PreTrims, fallbackS1, fallbackS2, tol);
+
+            if (fallbackS1.Count > 0)
+                changed |= ReplaceCosCurveSet(doc, fallbackS1, def.Side1CosObjectIds);
+            if (fallbackS2.Count > 0)
+                changed |= ReplaceCosCurveSet(doc, fallbackS2, def.Side2CosObjectIds);
 
             if (newS1PreTrims.Count > 0)
                 def.Side1PreTrims = newS1PreTrims;
@@ -447,56 +463,67 @@ public sealed class FilletHistoryHandler : IFeatureHistoryHandler
         }
     }
 
-    private static bool ReTrimSideParentsForHistory(
+    private static bool ReTrimGroupedParentsForHistory(
         RhinoDoc doc,
-        IReadOnlyList<FilletParentTrimEntry> entries,
+        IReadOnlyList<(FilletParentTrimEntry Entry, bool IsSide1)> entries,
         IReadOnlyDictionary<Guid, Brep> untrimmedParents,
-        List<PreTrimParentSnapshot> preTrimsOut,
-        List<Guid> trackedCosIds,
-        HashSet<Guid> trimmedIds,
+        List<PreTrimParentSnapshot> s1PreTrimsOut,
+        List<PreTrimParentSnapshot> s2PreTrimsOut,
+        List<FilletParentTrimEntry> fallbackS1,
+        List<FilletParentTrimEntry> fallbackS2,
         double tol)
     {
         bool changed = false;
-        var polyFallbackEntries = new List<FilletParentTrimEntry>();
 
-        foreach (var entry in entries)
+        // Group trim entries by parent ObjectId so a polysurface sharing multiple trimmed sub-faces
+        // (even across Side 1 and Side 2) is trimmed atomically in one pass.
+        var grouped = new Dictionary<Guid, List<(FilletParentTrimEntry Entry, bool IsSide1)>>();
+        foreach (var item in entries)
         {
-            if (entry.ContactCurve is null || !entry.ContactCurve.IsValid)
+            if (item.Entry.ContactCurve is null || !item.Entry.ContactCurve.IsValid)
                 continue;
-
-            if (!entry.IsSingleFaceBrep)
+            if (!grouped.TryGetValue(item.Entry.ObjectId, out var list))
             {
-                polyFallbackEntries.Add(entry);
-                continue;
+                list = new List<(FilletParentTrimEntry, bool)>();
+                grouped[item.Entry.ObjectId] = list;
             }
+            list.Add(item);
+        }
 
-            if (trimmedIds.Contains(entry.ObjectId))
-                continue;
-
+        foreach (var (parentId, group) in grouped)
+        {
             Brep? sourceBrep = null;
             bool ownsSource = false;
             try
             {
-                if (untrimmedParents.TryGetValue(entry.ObjectId, out var ov) && ov.Faces.Count == 1)
+                if (untrimmedParents.TryGetValue(parentId, out var ov) && ov.IsValid)
                 {
                     sourceBrep = ov;
                 }
                 else
                 {
-                    var parentObj = doc.Objects.FindId(entry.ObjectId);
-                    if (parentObj?.Geometry is Brep curBrep && curBrep.Faces.Count == 1)
+                    var parentObj = doc.Objects.FindId(parentId);
+                    if (parentObj?.Geometry is Brep curBrep && curBrep.IsValid)
                     {
-                        Surface? dupSrf = curBrep.Faces[0].UnderlyingSurface()?.Duplicate() as Surface;
-                        if (dupSrf is not null)
+                        if (curBrep.Faces.Count == 1)
                         {
-                            sourceBrep = Brep.CreateFromSurface(dupSrf);
-                            dupSrf.Dispose();
-                            if (sourceBrep is not null)
+                            Surface? dupSrf = curBrep.Faces[0].UnderlyingSurface()?.Duplicate() as Surface;
+                            if (dupSrf is not null)
                             {
-                                ownsSource = true;
-                                if (curBrep.Faces[0].OrientationIsReversed)
-                                    sourceBrep.Flip();
+                                sourceBrep = Brep.CreateFromSurface(dupSrf);
+                                dupSrf.Dispose();
+                                if (sourceBrep is not null)
+                                {
+                                    ownsSource = true;
+                                    if (curBrep.Faces[0].OrientationIsReversed)
+                                        sourceBrep.Flip();
+                                }
                             }
+                        }
+                        else
+                        {
+                            sourceBrep = curBrep.DuplicateBrep();
+                            ownsSource = sourceBrep is not null;
                         }
                     }
                 }
@@ -504,26 +531,40 @@ public sealed class FilletHistoryHandler : IFeatureHistoryHandler
                 if (sourceBrep is null)
                     continue;
 
-                using Brep? trimmedBrep = TrySplitSingleFaceBrepKeepInterior(
-                    sourceBrep, entry.ContactCurve, entry.KeepInteriorPoint, tol);
-                if (trimmedBrep is null)
-                    continue;
+                var entryList = new List<FilletParentTrimEntry>(group.Count);
+                foreach (var g in group) entryList.Add(g.Entry);
 
-                var parentObjLive = doc.Objects.FindId(entry.ObjectId);
+                using Brep? trimmedBrep = sourceBrep.Faces.Count == 1
+                    ? TrySplitSingleFaceBrepKeepInterior(sourceBrep, entryList[0].ContactCurve!, entryList[0].KeepInteriorPoint, tol)
+                    : TryTrimPolysurfaceFacesKeepInterior(sourceBrep, entryList, tol);
+
+                if (trimmedBrep is null)
+                {
+                    foreach (var g in group)
+                    {
+                        if (g.IsSide1) fallbackS1.Add(g.Entry);
+                        else fallbackS2.Add(g.Entry);
+                    }
+                    continue;
+                }
+
+                var parentObjLive = doc.Objects.FindId(parentId);
                 if (parentObjLive is null)
                     continue;
 
-                var parentModes = LivePreviewObjectHelper.CaptureActiveAnalysisModes(doc, entry.ObjectId);
-                using var objRef = new ObjRef(doc, entry.ObjectId);
+                var parentModes = LivePreviewObjectHelper.CaptureActiveAnalysisModes(doc, parentId);
+                using var objRef = new ObjRef(doc, parentId);
                 if (doc.Objects.Replace(objRef, trimmedBrep))
                 {
                     if (parentModes.Count > 0)
-                        LivePreviewObjectHelper.ApplyAnalysisModes(doc, entry.ObjectId, parentModes);
+                        LivePreviewObjectHelper.ApplyAnalysisModes(doc, parentId, parentModes);
 
-                    var snap = PreTrimParentSnapshot.Create(entry.ObjectId, sourceBrep, trimmedBrep);
+                    var snap = PreTrimParentSnapshot.Create(parentId, sourceBrep, trimmedBrep);
                     if (snap is not null)
-                        preTrimsOut.Add(snap);
-                    trimmedIds.Add(entry.ObjectId);
+                    {
+                        if (group[0].IsSide1) s1PreTrimsOut.Add(snap);
+                        else s2PreTrimsOut.Add(snap);
+                    }
                     changed = true;
                 }
             }
@@ -534,10 +575,95 @@ public sealed class FilletHistoryHandler : IFeatureHistoryHandler
             }
         }
 
-        if (polyFallbackEntries.Count > 0)
-            changed |= ReplaceCosCurveSet(doc, polyFallbackEntries, trackedCosIds);
-
         return changed;
+    }
+
+    /// <summary>
+    /// Trims only the targeted sub-face(s) of a polysurface using their COS contact curves while preserving
+    /// all untouched sub-faces and re-joining into a valid Brep. Returns null if trimming fails or fragments
+    /// topology so callers can safely fall back to COS output.
+    /// </summary>
+    public static Brep? TryTrimPolysurfaceFacesKeepInterior(
+        Brep sourcePolysurface,
+        IReadOnlyList<FilletParentTrimEntry> entriesForBrep,
+        double tol)
+    {
+        if (sourcePolysurface is null || !sourcePolysurface.IsValid || sourcePolysurface.Faces.Count < 2 || entriesForBrep.Count == 0)
+            return null;
+
+        var entriesByFace = new Dictionary<int, List<FilletParentTrimEntry>>();
+        foreach (var e in entriesForBrep)
+        {
+            if (e.FaceIndex < 0 || e.FaceIndex >= sourcePolysurface.Faces.Count)
+                continue;
+            if (e.ContactCurve is null || !e.ContactCurve.IsValid)
+                continue;
+            if (!entriesByFace.TryGetValue(e.FaceIndex, out var list))
+            {
+                list = new List<FilletParentTrimEntry>();
+                entriesByFace[e.FaceIndex] = list;
+            }
+            list.Add(e);
+        }
+
+        if (entriesByFace.Count == 0)
+            return null;
+
+        var pieces = new List<Brep>(sourcePolysurface.Faces.Count);
+        bool anyTrimmed = false;
+        try
+        {
+            for (int fIdx = 0; fIdx < sourcePolysurface.Faces.Count; fIdx++)
+            {
+                Brep? facePiece = sourcePolysurface.Faces[fIdx].DuplicateFace(duplicateMeshes: false);
+                if (facePiece is null || !facePiece.IsValid)
+                    return null;
+
+                if (entriesByFace.TryGetValue(fIdx, out var faceEntries))
+                {
+                    Brep current = facePiece;
+                    foreach (var entry in faceEntries)
+                    {
+                        Brep? trimmed = TrySplitSingleFaceBrepKeepInterior(
+                            current, entry.ContactCurve!, entry.KeepInteriorPoint, tol);
+                        if (trimmed is null || !trimmed.IsValid)
+                        {
+                            current.Dispose();
+                            return null;
+                        }
+                        current.Dispose();
+                        current = trimmed;
+                        anyTrimmed = true;
+                    }
+                    pieces.Add(current);
+                }
+                else
+                {
+                    pieces.Add(facePiece);
+                }
+            }
+
+            if (!anyTrimmed)
+                return null;
+
+            double joinTol = System.Math.Max(tol * 2.1, 1e-4);
+            Brep[]? joined = Brep.JoinBreps(pieces, joinTol);
+            if (joined is null || joined.Length != 1 || !joined[0].IsValid)
+            {
+                if (joined is not null)
+                {
+                    foreach (var j in joined) j.Dispose();
+                }
+                return null;
+            }
+
+            return joined[0];
+        }
+        finally
+        {
+            foreach (var p in pieces)
+                p.Dispose();
+        }
     }
 
     public static bool ReplaceCosCurveSet(

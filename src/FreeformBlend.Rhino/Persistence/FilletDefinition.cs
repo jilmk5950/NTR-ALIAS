@@ -70,6 +70,9 @@ public sealed class FilletDefinition
     public bool AutoUpdateHistory { get; set; } = true;
     public bool UsesNativeHistory { get; set; } = false;
 
+    /// <summary>True when the solved fillet forms a closed periodic loop along U.</summary>
+    public bool IsClosedLoop { get; set; } = false;
+
     public bool ReferencesObject(Guid objectId)
     {
         if (objectId == Guid.Empty)
@@ -154,7 +157,8 @@ public sealed class FilletDefinition
             DragUpdate = DragUpdate,
             DragSensitivity = DragSensitivity,
             AutoUpdateHistory = AutoUpdateHistory,
-            UsesNativeHistory = UsesNativeHistory
+            UsesNativeHistory = UsesNativeHistory,
+            IsClosedLoop = IsClosedLoop
         };
         return copy;
     }
@@ -230,6 +234,7 @@ public sealed class FilletDefinition
         d.Set("DragSensitivity", DragSensitivity);
         d.Set("AutoUpdateHistory", AutoUpdateHistory);
         d.Set("UsesNativeHistory", UsesNativeHistory);
+        d.Set("IsClosedLoop", IsClosedLoop);
 
         return d;
     }
@@ -274,6 +279,7 @@ public sealed class FilletDefinition
             DragSensitivity = ClampFinite(d.GetDouble("DragSensitivity", 0.0), 0.0, 100.0, 0.0),
             AutoUpdateHistory = d.GetBool("AutoUpdateHistory", true),
             UsesNativeHistory = d.GetBool("UsesNativeHistory", false),
+            IsClosedLoop = d.GetBool("IsClosedLoop", false),
             Parameters = new FilletParameters
             {
                 ConstructionType = (FilletConstructionType)System.Math.Clamp(d.GetInteger("ConstructionType", (int)FilletConstructionType.Radius), 0, 2),

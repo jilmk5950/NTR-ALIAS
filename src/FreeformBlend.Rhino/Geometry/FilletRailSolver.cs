@@ -59,6 +59,7 @@ public sealed class FilletRailSolveOutput : IDisposable
     public Vec3? Side1AdjacentEndTangent { get; init; }
     public Vec3? Side2AdjacentStartTangent { get; init; }
     public Vec3? Side2AdjacentEndTangent { get; init; }
+    public bool IsClosedLoop { get; init; }
 
     public void Dispose()
     {
@@ -154,8 +155,16 @@ public static class FilletRailSolver
 
             using (rawExtendedSpine)
             {
-                // Base reference spine covers the exact shared face overlap [tOverlapStart, tOverlapEnd].
-                fullSpine = rawExtendedSpine.Trim(tOverlapStart, tOverlapEnd) ?? rawExtendedSpine.DuplicateCurve();
+                // Detect closed / periodic loop topology before applying open-end range controls.
+                bool isClosedLoop = rawExtendedSpine.IsClosed ||
+                    (rawExtendedSpine.PointAtStart.DistanceTo(rawExtendedSpine.PointAtEnd) <= System.Math.Max(tol * 20.0, nominalSize * 0.02) &&
+                     Vector3d.VectorAngle(rawExtendedSpine.TangentAtStart, rawExtendedSpine.TangentAtEnd) <= 10.0 * (System.Math.PI / 180.0));
+
+                // Base reference spine covers the exact shared face overlap [tOverlapStart, tOverlapEnd]
+                // (or full periodic domain for closed loops).
+                fullSpine = isClosedLoop
+                    ? rawExtendedSpine.DuplicateCurve()
+                    : (rawExtendedSpine.Trim(tOverlapStart, tOverlapEnd) ?? rawExtendedSpine.DuplicateCurve());
                 if (fullSpine is null || !fullSpine.IsValid || fullSpine.GetLength() < tol * 2.0)
                 {
                     error = "Could not determine valid overlap range between the selected surface sets.";
@@ -165,8 +174,8 @@ public static class FilletRailSolver
                 double overlapLen = fullSpine.GetLength();
                 double extMarginWorld = System.Math.Min(overlapLen * 0.15, System.Math.Max(nominalSize * 0.85, 1.5));
 
-                EdgeAlignMode startFlow = parameters.StartFlow;
-                EdgeAlignMode endFlow = parameters.EndFlow;
+                EdgeAlignMode startFlow = isClosedLoop ? EdgeAlignMode.Default : parameters.StartFlow;
+                EdgeAlignMode endFlow = isClosedLoop ? EdgeAlignMode.Default : parameters.EndFlow;
 
                 // Compute marching spine bounds covering both Default overlap and any Edge / Connect / Extend reach.
                 double tUnionStart = System.Math.Min(t1Start, t2Start);
@@ -186,14 +195,14 @@ public static class FilletRailSolver
                     ? System.Math.Max(tOverlapEnd, System.Math.Max(tUnionEnd, tExtendEnd))
                     : tOverlapEnd;
 
-                // Apply Modify Range along the full overlap spine (or extended spine when Extend is active).
-                double r0 = parameters.ModifyRange ? System.Math.Clamp(parameters.RangeStart, 0.0, 0.98) : 0.0;
-                double r1 = parameters.ModifyRange ? System.Math.Clamp(parameters.RangeEnd, r0 + 0.02, 1.0) : 1.0;
+                // Apply Modify Range along the full overlap spine (disabled for closed periodic loops).
+                double r0 = !isClosedLoop && parameters.ModifyRange ? System.Math.Clamp(parameters.RangeStart, 0.0, 0.98) : 0.0;
+                double r1 = !isClosedLoop && parameters.ModifyRange ? System.Math.Clamp(parameters.RangeEnd, r0 + 0.02, 1.0) : 1.0;
 
                 double tBaseStart = startFlow == EdgeAlignMode.Extend ? tExtendStart : tOverlapStart;
                 double tBaseEnd = endFlow == EdgeAlignMode.Extend ? tExtendEnd : tOverlapEnd;
 
-                if (parameters.ModifyRange && (r0 > 1e-4 || r1 < 1.0 - 1e-4))
+                if (!isClosedLoop && parameters.ModifyRange && (r0 > 1e-4 || r1 < 1.0 - 1e-4))
                 {
                     using Curve? baseRangeCurve = rawExtendedSpine.Trim(tBaseStart, tBaseEnd) ?? fullSpine.DuplicateCurve();
                     if (baseRangeCurve is not null && baseRangeCurve.IsValid)
@@ -228,19 +237,26 @@ public static class FilletRailSolver
                     }
                 }
 
-                // Keep a tiny inward safety pad from the raw extended spine endpoints so Newton never stalls on a domain wall.
-                double domSpan = System.Math.Max(rawExtendedSpine.Domain.Length, 1e-6);
-                double safeMin = rawExtendedSpine.Domain.T0 + domSpan * 0.002;
-                double safeMax = rawExtendedSpine.Domain.T1 - domSpan * 0.002;
-                tMarchStart = System.Math.Clamp(tMarchStart, safeMin, safeMax);
-                tMarchEnd = System.Math.Clamp(tMarchEnd, safeMin, safeMax);
-                if (tMarchEnd <= tMarchStart + 1e-6)
+                if (isClosedLoop)
                 {
-                    tMarchStart = tOverlapStart;
-                    tMarchEnd = tOverlapEnd;
+                    activeSpine = fullSpine.DuplicateCurve();
                 }
+                else
+                {
+                    // Keep a tiny inward safety pad from the raw extended spine endpoints so Newton never stalls on a domain wall.
+                    double domSpan = System.Math.Max(rawExtendedSpine.Domain.Length, 1e-6);
+                    double safeMin = rawExtendedSpine.Domain.T0 + domSpan * 0.002;
+                    double safeMax = rawExtendedSpine.Domain.T1 - domSpan * 0.002;
+                    tMarchStart = System.Math.Clamp(tMarchStart, safeMin, safeMax);
+                    tMarchEnd = System.Math.Clamp(tMarchEnd, safeMin, safeMax);
+                    if (tMarchEnd <= tMarchStart + 1e-6)
+                    {
+                        tMarchStart = tOverlapStart;
+                        tMarchEnd = tOverlapEnd;
+                    }
 
-                activeSpine = rawExtendedSpine.Trim(tMarchStart, tMarchEnd) ?? fullSpine.DuplicateCurve();
+                    activeSpine = rawExtendedSpine.Trim(tMarchStart, tMarchEnd) ?? fullSpine.DuplicateCurve();
+                }
                 if (activeSpine is null || activeSpine.GetLength() < tol)
                 {
                     error = "Active fillet range is too short.";
@@ -255,6 +271,15 @@ public static class FilletRailSolver
                 for (int i = 0; i < nStations; i++)
                 {
                     double uNorm = (double)i / (nStations - 1);
+                    if (isClosedLoop && i == nStations - 1 && hasPrev)
+                    {
+                        // Enforce exact periodic closure by repeating station 0 at uNorm = 1.0.
+                        var closure = marchedStations[0];
+                        closure.NormalizedU = 1.0;
+                        marchedStations[i] = closure;
+                        continue;
+                    }
+
                     if (!activeSpine.NormalizedLengthParameter(uNorm, out double tSpine))
                         tSpine = activeSpine.Domain.ParameterAt(uNorm);
 
@@ -297,22 +322,23 @@ public static class FilletRailSolver
                     hasPrev = true;
                 }
 
-                // Apply Start / End rail range control (Default/Perpendicular stay within shared overlap;
-                // Edge Align and Connect reach each face's own end boundary; Extend extends smoothly outward).
-                RawStation[] rawStations = ApplyStartEndFlowControl(
-                    marchedStations,
-                    set1, set2,
-                    rawExtendedSpine,
-                    activeSpine,
-                    startFlow,
-                    endFlow,
-                    tOverlapStart, tOverlapEnd,
-                    t1Start, t1End,
-                    t2Start, t2End,
-                    tExtendStart, tExtendEnd,
-                    parameters.ModifyRange && r0 > 1e-4,
-                    parameters.ModifyRange && r1 < 1.0 - 1e-4,
-                    tol);
+                // Apply Start / End rail range control for open fillets (closed loops skip open-end flow control).
+                RawStation[] rawStations = isClosedLoop
+                    ? marchedStations
+                    : ApplyStartEndFlowControl(
+                        marchedStations,
+                        set1, set2,
+                        rawExtendedSpine,
+                        activeSpine,
+                        startFlow,
+                        endFlow,
+                        tOverlapStart, tOverlapEnd,
+                        t1Start, t1End,
+                        t2Start, t2End,
+                        tExtendStart, tExtendEnd,
+                        parameters.ModifyRange && r0 > 1e-4,
+                        parameters.ModifyRange && r1 < 1.0 - 1e-4,
+                        tol);
 
                 // Build smooth 3D contact curves and refined theoretical spine curve.
                 var pts1 = new Point3d[nStations];
@@ -327,10 +353,11 @@ public static class FilletRailSolver
                         : rawStations[i].SpinePoint;
                 }
 
-                contact1 = Curve.CreateInterpolatedCurve(pts1, 3) ?? new PolylineCurve(pts1);
-                contact2 = Curve.CreateInterpolatedCurve(pts2, 3) ?? new PolylineCurve(pts2);
+                CurveKnotStyle knotStyle = isClosedLoop ? CurveKnotStyle.ChordPeriodic : CurveKnotStyle.Chord;
+                contact1 = Curve.CreateInterpolatedCurve(pts1, 3, knotStyle) ?? Curve.CreateInterpolatedCurve(pts1, 3) ?? new PolylineCurve(pts1);
+                contact2 = Curve.CreateInterpolatedCurve(pts2, 3, knotStyle) ?? Curve.CreateInterpolatedCurve(pts2, 3) ?? new PolylineCurve(pts2);
 
-                Curve? refinedSpine = Curve.CreateInterpolatedCurve(spinePts, 3);
+                Curve? refinedSpine = Curve.CreateInterpolatedCurve(spinePts, 3, knotStyle) ?? Curve.CreateInterpolatedCurve(spinePts, 3);
                 if (refinedSpine is not null && refinedSpine.IsValid && refinedSpine.GetLength() > tol)
                 {
                     activeSpine.Dispose();
@@ -348,8 +375,8 @@ public static class FilletRailSolver
 
                 for (int i = 0; i < nStations; i++)
                 {
-                    Vector3d railTan1 = EstimateRailTangent(pts1, i);
-                    Vector3d railTan2 = EstimateRailTangent(pts2, i);
+                    Vector3d railTan1 = EstimateRailTangent(pts1, i, isClosedLoop);
+                    Vector3d railTan2 = EstimateRailTangent(pts2, i, isClosedLoop);
 
                     edgeSamples1[i] = BuildContactEdgeSample(
                         rawStations[i].Face1,
@@ -428,6 +455,7 @@ public static class FilletRailSolver
                     FullSpineCurve = fullSpine,
                     ContactCurve1 = contact1,
                     ContactCurve2 = contact2,
+                    IsClosedLoop = isClosedLoop,
                     SeamBreakFractions = seamBreaks,
                     Side1TrimEntries = trims1,
                     Side2TrimEntries = trims2,
@@ -2393,11 +2421,13 @@ public static class FilletRailSolver
             CrossCurvatureRate: dKappaDs);
     }
 
-    private static Vector3d EstimateRailTangent(Point3d[] pts, int i)
+    private static Vector3d EstimateRailTangent(Point3d[] pts, int i, bool isClosedLoop = false)
     {
         int n = pts.Length;
         Vector3d t;
-        if (i == 0)
+        if (isClosedLoop && n >= 3 && (i == 0 || i == n - 1))
+            t = pts[1] - pts[n - 2];
+        else if (i == 0)
             t = pts[1] - pts[0];
         else if (i == n - 1)
             t = pts[n - 1] - pts[n - 2];
