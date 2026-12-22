@@ -8,6 +8,7 @@ using FreeformBlend.Core.PlanarizeCurve;
 using FreeformBlend.Core.PlanarizeHull;
 using FreeformBlend.Core.Solver;
 using FreeformBlend.Core.Square;
+using FreeformBlend.Core.SymmetricModeling;
 using FreeformBlend.Rhino.Interaction;
 using FreeformBlend.Rhino.Persistence;
 using FreeformBlend.Rhino.Shared;
@@ -43,6 +44,7 @@ public sealed class FreeformBlendPlugin : PlugIn
         BlendHistoryManager.RegisterHandler(new SquareHistoryHandler());
         BlendHistoryManager.RegisterHandler(new FilletHistoryHandler());
         BlendHistoryManager.RegisterHandler(new CurveFilletHistoryHandler());
+        BlendHistoryManager.RegisterHandler(new SymmetricModelingHistoryHandler());
         BlendHistoryManager.Start();
         return LoadReturnCode.Success;
     }
@@ -859,6 +861,54 @@ public sealed class FreeformBlendPlugin : PlugIn
         Settings.SetBool("CurvePlanarizePref.ProxyDisplay", p.ProxyDisplay);
         Settings.SetBool("CurvePlanarizePref.CheckDeviation", p.CheckDeviation);
         Settings.SetBool("CurvePlanarizePref.ShowPlane", p.ShowPlane);
+    }
+
+    /// <summary>
+    /// Applies persisted FreeformSymmetricModeling preferences to a new definition.
+    /// Per-scene custom planes (TwoPoints, ThreePoints, PickedPlane) are never restored across brand-new sessions.
+    /// </summary>
+    public void ApplySymmetricModelingUserPreferences(SymmetricModelingDefinition def)
+    {
+        if (def is null)
+            return;
+
+        def.CreateHistory = Settings.GetBool("SymModelPref.CreateHistory", def.CreateHistory);
+        def.ShowSymmetryPlane = Settings.GetBool("SymModelPref.ShowSymmetryPlane", def.ShowSymmetryPlane);
+        def.ShowControlHull = Settings.GetBool("SymModelPref.ShowControlHull", def.ShowControlHull);
+        def.ShowOriginalGhost = Settings.GetBool("SymModelPref.ShowOriginalGhost", def.ShowOriginalGhost);
+
+        int rawMode = System.Math.Clamp(Settings.GetInteger("SymModelPref.PlaneMode", (int)SymmetricPlaneMode.WorldXZ), 0, 3);
+        def.Parameters = def.Parameters with
+        {
+            PlaneMode = (SymmetricPlaneMode)rawMode,
+            PlaneFollowsObject = Settings.GetBool("SymModelPref.PlaneFollowsObject", def.Parameters.PlaneFollowsObject)
+        };
+    }
+
+    /// <summary>
+    /// Persists reusable FreeformSymmetricModeling preferences across sessions.
+    /// </summary>
+    public void SaveSymmetricModelingUserPreferences(SymmetricModelingDefinition def, bool isEditMode)
+    {
+        if (def is null)
+            return;
+
+        Settings.SetBool("SymModelPref.CreateHistory", def.CreateHistory);
+        Settings.SetBool("SymModelPref.ShowSymmetryPlane", def.ShowSymmetryPlane);
+        Settings.SetBool("SymModelPref.ShowControlHull", def.ShowControlHull);
+        Settings.SetBool("SymModelPref.ShowOriginalGhost", def.ShowOriginalGhost);
+
+        if (isEditMode)
+            return;
+
+        if (def.Parameters.PlaneMode is SymmetricPlaneMode.WorldXZ
+            or SymmetricPlaneMode.WorldYZ
+            or SymmetricPlaneMode.WorldXY
+            or SymmetricPlaneMode.CPlane)
+        {
+            Settings.SetInteger("SymModelPref.PlaneMode", (int)def.Parameters.PlaneMode);
+        }
+        Settings.SetBool("SymModelPref.PlaneFollowsObject", def.Parameters.PlaneFollowsObject);
     }
 
     private static FilletSectionType SanitizeFilletSectionType(int raw) =>
