@@ -4,6 +4,7 @@ using FreeformBlend.Core.Align;
 using FreeformBlend.Core.Extend;
 using FreeformBlend.Core.Fillet;
 using FreeformBlend.Core.Models;
+using FreeformBlend.Core.PlanarizeCurve;
 using FreeformBlend.Core.PlanarizeHull;
 using FreeformBlend.Core.Solver;
 using FreeformBlend.Core.Square;
@@ -825,6 +826,39 @@ public sealed class FreeformBlendPlugin : PlugIn
         Settings.SetBool("PlanarizeHullPref.ProxyDisplay", p.ProxyDisplay);
         Settings.SetBool("PlanarizeHullPref.CheckDeviation", p.CheckDeviation);
         Settings.SetBool("PlanarizeHullPref.ShowPlane", p.ShowPlane);
+    }
+
+    /// <summary>
+    /// Reads persisted UI and tool preferences for FreeformCurvePlanarize.
+    /// </summary>
+    public CurvePlanarizeParameters ReadCurvePlanarizePreferences()
+    {
+        return new CurvePlanarizeParameters
+        {
+            PlaneMode = (CurvePlanarizePlaneMode)System.Math.Clamp(
+                Settings.GetInteger("CurvePlanarizePref.PlaneMode", (int)CurvePlanarizePlaneMode.Best), 0, 2),
+            LockEnds = Settings.GetBool("CurvePlanarizePref.LockEnds", false),
+            KeepOriginals = Settings.GetBool("CurvePlanarizePref.KeepOriginals", false),
+            ProxyDisplay = Settings.GetBool("CurvePlanarizePref.ProxyDisplay", true),
+            CheckDeviation = Settings.GetBool("CurvePlanarizePref.CheckDeviation", false),
+            ShowPlane = Settings.GetBool("CurvePlanarizePref.ShowPlane", false)
+        };
+    }
+
+    /// <summary>
+    /// Persists UI and tool preferences for FreeformCurvePlanarize across sessions.
+    /// </summary>
+    public void SaveCurvePlanarizePreferences(CurvePlanarizeParameters p)
+    {
+        if (p is null)
+            return;
+
+        Settings.SetInteger("CurvePlanarizePref.PlaneMode", (int)p.PlaneMode);
+        Settings.SetBool("CurvePlanarizePref.LockEnds", p.LockEnds);
+        Settings.SetBool("CurvePlanarizePref.KeepOriginals", p.KeepOriginals);
+        Settings.SetBool("CurvePlanarizePref.ProxyDisplay", p.ProxyDisplay);
+        Settings.SetBool("CurvePlanarizePref.CheckDeviation", p.CheckDeviation);
+        Settings.SetBool("CurvePlanarizePref.ShowPlane", p.ShowPlane);
     }
 
     private static FilletSectionType SanitizeFilletSectionType(int raw) =>
