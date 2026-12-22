@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="fb-extend-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8BD0FF"/>
+      <stop offset="100%" stop-color="#3579BF"/>
+    </linearGradient>
+    <linearGradient id="fb-extend-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFE082"/>
+      <stop offset="100%" stop-color="#E68615"/>
+    </linearGradient>
+  </defs>
+  <!-- Original surface -->
+  <path d="M 3.5 10.5 L 16.5 6.5 L 16.5 21.5 L 3.5 25.5 Z" fill="url(#fb-extend-blue)" stroke="#183654" stroke-width="1.4" stroke-linejoin="round"/>
+  <!-- Extended region -->
+  <path d="M 16.5 6.5 L 27.5 9.8 L 27.5 24.8 L 16.5 21.5 Z" fill="url(#fb-extend-gold)" stroke="#6B3A00" stroke-width="1.4" stroke-linejoin="round"/>
+  <!-- Dashed original edge -->
+  <path d="M 16.5 6.8 L 16.5 21.2" fill="none" stroke="#FFFFFF" stroke-width="1.3" stroke-dasharray="2.2 1.8" stroke-linecap="round"/>
+  <!-- Extend direction arrow -->
+  <path d="M 13 15 L 24 15" fill="none" stroke="#065F46" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="M 13 15 L 24 15" fill="none" stroke="#10B981" stroke-width="1.8" stroke-linecap="round"/>
+  <path d="M 20.8 11.8 L 24.8 15 L 20.8 18.2" fill="none" stroke="#065F46" stroke-width="3.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 20.8 11.8 L 24.8 15 L 20.8 18.2" fill="none" stroke="#10B981" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

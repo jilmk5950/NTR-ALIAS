@@ -1,0 +1,908 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RhinoUI major_ver="5" minor_ver="0" guid="7325dd44-b4a0-b68f-ef33-e3ceef5b2080">
+  <extend_rhino_menus />
+  <menus />
+  <tool_bar_groups>
+    <tool_bar_group guid="aefe7c3b-7c77-b73c-5e38-028b00162372" dock_bar_guid="1700e5d7-4439-c1cc-eb30-6915c231e949" dock_bar_guid64="622adf50-37ea-8915-2f13-9a6351eb1e39" active_tool_bar_group="139a88f3-7a31-afd2-fa75-8a1b6e07ec1c" single_file="False" hide_single_tab="False" point_floating="200,200">
+      <text>
+        <locale_1033>FreeformBlend</locale_1033>
+        <locale_2052>FreeformBlend</locale_2052>
+      </text>
+      <tool_bar_group_item guid="139a88f3-7a31-afd2-fa75-8a1b6e07ec1c" major_version="1" minor_version="1">
+        <text>
+          <locale_1033>FreeformBlend</locale_1033>
+          <locale_2052>FreeformBlend</locale_2052>
+        </text>
+        <tool_bar_id>964f3a3a-18c8-d32f-9a04-b7ccb766b1fa</tool_bar_id>
+      </tool_bar_group_item>
+    </tool_bar_group>
+  </tool_bar_groups>
+  <tool_bars>
+    <tool_bar guid="964f3a3a-18c8-d32f-9a04-b7ccb766b1fa" item_display_style="bitmap_only">
+      <text>
+        <locale_1033>FreeformBlend</locale_1033>
+        <locale_2052>FreeformBlend</locale_2052>
+      </text>
+      <tool_bar_item guid="7335fd33-40b9-723a-75d7-99c46b0536f2">
+        <left_macro_id>4416f90b-2feb-dcde-2ca2-307177b10c4e</left_macro_id>
+        <right_macro_id>c7087729-ef9d-073c-2d4b-096c023d4bb6</right_macro_id>
+      </tool_bar_item>
+      <tool_bar_item guid="780d3ed5-732f-0fae-c7cc-5fafbf847403">
+        <left_macro_id>51a1f93b-7f01-f780-e81e-a6bd216cdac7</left_macro_id>
+        <right_macro_id>91663cf1-c41e-971c-fb58-6010c08849ec</right_macro_id>
+      </tool_bar_item>
+      <tool_bar_item guid="fa702d38-e9b9-bcd7-3ff4-15821811e856">
+        <left_macro_id>4c245915-53e3-e94d-da32-65a57b409a37</left_macro_id>
+        <right_macro_id>0642b071-733b-7536-162e-3adc66b2a639</right_macro_id>
+      </tool_bar_item>
+      <tool_bar_separator guid="378b2d93-3c95-27f9-4c69-fbcffe0c5e55" />
+      <tool_bar_item guid="3f8e80df-2afd-ac85-7d0f-4e9092921828">
+        <left_macro_id>39c171ad-3515-2c28-31e2-704df4ef6588</left_macro_id>
+        <right_macro_id>c4486e90-7731-56a5-c954-5e0bdb86bee4</right_macro_id>
+      </tool_bar_item>
+      <tool_bar_item guid="bb5cf08f-9724-5076-7183-26e7c712db7f">
+        <left_macro_id>caeb791f-8d40-a3ff-2f2a-82570ccd0b5c</left_macro_id>
+        <right_macro_id>4459a1e0-222b-dfd6-fafe-1e94c26380ac</right_macro_id>
+      </tool_bar_item>
+      <tool_bar_item guid="39849745-609c-3dd7-8f33-7329abee43d6">
+        <left_macro_id>2316478d-bafc-87ea-4e4f-3c3fc3206348</left_macro_id>
+        <right_macro_id>dca7f120-2065-f242-aa6c-988a6aac1268</right_macro_id>
+      </tool_bar_item>
+      <tool_bar_item guid="089316e7-7607-811e-707e-3f4ce901dc0a">
+        <left_macro_id>df2d6a65-e93f-ecad-2177-062f2a65b0e3</left_macro_id>
+      </tool_bar_item>
+      <tool_bar_item guid="795f98c7-ef19-17cf-395a-7f67d657afcc">
+        <left_macro_id>6f436a3c-bd7d-4651-3ee9-c52296ce38e4</left_macro_id>
+      </tool_bar_item>
+      <tool_bar_separator guid="f0c65d3e-09b6-c960-68d5-d74c2d241a41" />
+      <tool_bar_item guid="27c5f48e-c09d-efba-9555-23f7d71ff45f">
+        <left_macro_id>eda38425-da46-3d89-bf99-02c0f6ae8410</left_macro_id>
+        <right_macro_id>2c3da6e5-08ec-ca69-6604-1074d1596fb8</right_macro_id>
+      </tool_bar_item>
+      <tool_bar_item guid="80df84b7-1c87-6d72-fb4c-e4d573e1f81c">
+        <left_macro_id>da16ec26-d9ef-fc56-ad99-e2f654fa068b</left_macro_id>
+        <right_macro_id>53979cc8-ca94-e9f4-57c1-75b3b8c25949</right_macro_id>
+      </tool_bar_item>
+      <tool_bar_item guid="874b8d29-e439-b773-2d58-2273545d63b4">
+        <left_macro_id>3575cad1-0d4b-e7ca-6b6d-ec489988021d</left_macro_id>
+      </tool_bar_item>
+    </tool_bar>
+  </tool_bars>
+  <macros>
+    <macro_item guid="4416f90b-2feb-dcde-2ca2-307177b10c4e" bitmap_id="c7792e13-7051-e80e-74a1-3d6f976a1de8">
+      <text>
+        <locale_1033>Freeform Blend (自由曲面混接)</locale_1033>
+        <locale_2052>Freeform Blend (自由曲面混接)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Freeform Blend (自由曲面混接)</locale_1033>
+        <locale_2052>Freeform Blend (自由曲面混接)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>Blend</locale_1033>
+        <locale_2052>Blend</locale_2052>
+      </button_text>
+      <script>! _FreeformBlend</script>
+    </macro_item>
+    <macro_item guid="c7087729-ef9d-073c-2d4b-096c023d4bb6" bitmap_id="c7792e13-7051-e80e-74a1-3d6f976a1de8">
+      <text>
+        <locale_1033>Edit Freeform Blend (编辑自由曲面混接)</locale_1033>
+        <locale_2052>Edit Freeform Blend (编辑自由曲面混接)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Edit Freeform Blend (编辑自由曲面混接)</locale_1033>
+        <locale_2052>Edit Freeform Blend (编辑自由曲面混接)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>BlendEdit</locale_1033>
+        <locale_2052>BlendEdit</locale_2052>
+      </button_text>
+      <script>! _FreeformBlendEdit</script>
+    </macro_item>
+    <macro_item guid="51a1f93b-7f01-f780-e81e-a6bd216cdac7" bitmap_id="6b3c126a-bdaa-adbd-6e63-4eeb24bc7362">
+      <text>
+        <locale_1033>Surface Fillet (曲面圆角)</locale_1033>
+        <locale_2052>Surface Fillet (曲面圆角)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Surface Fillet (曲面圆角)</locale_1033>
+        <locale_2052>Surface Fillet (曲面圆角)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>Fillet</locale_1033>
+        <locale_2052>Fillet</locale_2052>
+      </button_text>
+      <script>! _FreeformFillet</script>
+    </macro_item>
+    <macro_item guid="91663cf1-c41e-971c-fb58-6010c08849ec" bitmap_id="6b3c126a-bdaa-adbd-6e63-4eeb24bc7362">
+      <text>
+        <locale_1033>Edit Surface Fillet (编辑曲面圆角)</locale_1033>
+        <locale_2052>Edit Surface Fillet (编辑曲面圆角)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Edit Surface Fillet (编辑曲面圆角)</locale_1033>
+        <locale_2052>Edit Surface Fillet (编辑曲面圆角)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>FilletEdit</locale_1033>
+        <locale_2052>FilletEdit</locale_2052>
+      </button_text>
+      <script>! _FreeformFilletEdit</script>
+    </macro_item>
+    <macro_item guid="4c245915-53e3-e94d-da32-65a57b409a37" bitmap_id="ce6c805f-3454-5638-d3e7-3fc3a2130b2f">
+      <text>
+        <locale_1033>Freeform Square (四边面)</locale_1033>
+        <locale_2052>Freeform Square (四边面)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Freeform Square (四边面)</locale_1033>
+        <locale_2052>Freeform Square (四边面)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>Square</locale_1033>
+        <locale_2052>Square</locale_2052>
+      </button_text>
+      <script>! _FreeformSquare</script>
+    </macro_item>
+    <macro_item guid="0642b071-733b-7536-162e-3adc66b2a639" bitmap_id="ce6c805f-3454-5638-d3e7-3fc3a2130b2f">
+      <text>
+        <locale_1033>Edit Freeform Square (编辑四边面)</locale_1033>
+        <locale_2052>Edit Freeform Square (编辑四边面)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Edit Freeform Square (编辑四边面)</locale_1033>
+        <locale_2052>Edit Freeform Square (编辑四边面)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>SquareEdit</locale_1033>
+        <locale_2052>SquareEdit</locale_2052>
+      </button_text>
+      <script>! _FreeformSquareEdit</script>
+    </macro_item>
+    <macro_item guid="39c171ad-3515-2c28-31e2-704df4ef6588" bitmap_id="179b5a5b-4545-0126-d31b-395bd0b6ba5d">
+      <text>
+        <locale_1033>Freeform Align (曲面/曲线对齐)</locale_1033>
+        <locale_2052>Freeform Align (曲面/曲线对齐)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Freeform Align (曲面/曲线对齐)</locale_1033>
+        <locale_2052>Freeform Align (曲面/曲线对齐)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>Align</locale_1033>
+        <locale_2052>Align</locale_2052>
+      </button_text>
+      <script>! _FreeformAlign</script>
+    </macro_item>
+    <macro_item guid="c4486e90-7731-56a5-c954-5e0bdb86bee4" bitmap_id="179b5a5b-4545-0126-d31b-395bd0b6ba5d">
+      <text>
+        <locale_1033>Edit Freeform Align (编辑曲面/曲线对齐)</locale_1033>
+        <locale_2052>Edit Freeform Align (编辑曲面/曲线对齐)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Edit Freeform Align (编辑曲面/曲线对齐)</locale_1033>
+        <locale_2052>Edit Freeform Align (编辑曲面/曲线对齐)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>AlignEdit</locale_1033>
+        <locale_2052>AlignEdit</locale_2052>
+      </button_text>
+      <script>! _FreeformAlignEdit</script>
+    </macro_item>
+    <macro_item guid="caeb791f-8d40-a3ff-2f2a-82570ccd0b5c" bitmap_id="38e71bb7-01bc-6b6a-3342-ee3e5903f2b1">
+      <text>
+        <locale_1033>Symmetry Plane Align (对称平面对齐)</locale_1033>
+        <locale_2052>Symmetry Plane Align (对称平面对齐)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Symmetry Plane Align (对称平面对齐)</locale_1033>
+        <locale_2052>Symmetry Plane Align (对称平面对齐)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>SymAlign</locale_1033>
+        <locale_2052>SymAlign</locale_2052>
+      </button_text>
+      <script>! _FreeformSymmetryAlign</script>
+    </macro_item>
+    <macro_item guid="4459a1e0-222b-dfd6-fafe-1e94c26380ac" bitmap_id="38e71bb7-01bc-6b6a-3342-ee3e5903f2b1">
+      <text>
+        <locale_1033>Edit Symmetry Plane Align (编辑对称平面对齐)</locale_1033>
+        <locale_2052>Edit Symmetry Plane Align (编辑对称平面对齐)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Edit Symmetry Plane Align (编辑对称平面对齐)</locale_1033>
+        <locale_2052>Edit Symmetry Plane Align (编辑对称平面对齐)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>SymAlignEdit</locale_1033>
+        <locale_2052>SymAlignEdit</locale_2052>
+      </button_text>
+      <script>! _FreeformSymmetryAlignEdit</script>
+    </macro_item>
+    <macro_item guid="2316478d-bafc-87ea-4e4f-3c3fc3206348" bitmap_id="7fec8019-a3f6-fc10-c375-9f8d209e56e5">
+      <text>
+        <locale_1033>Symmetric Modeling (对称建模)</locale_1033>
+        <locale_2052>Symmetric Modeling (对称建模)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Symmetric Modeling (对称建模)</locale_1033>
+        <locale_2052>Symmetric Modeling (对称建模)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>SymModel</locale_1033>
+        <locale_2052>SymModel</locale_2052>
+      </button_text>
+      <script>! _FreeformSymmetricModeling</script>
+    </macro_item>
+    <macro_item guid="dca7f120-2065-f242-aa6c-988a6aac1268" bitmap_id="7fec8019-a3f6-fc10-c375-9f8d209e56e5">
+      <text>
+        <locale_1033>Edit Symmetric Modeling (编辑对称建模)</locale_1033>
+        <locale_2052>Edit Symmetric Modeling (编辑对称建模)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Edit Symmetric Modeling (编辑对称建模)</locale_1033>
+        <locale_2052>Edit Symmetric Modeling (编辑对称建模)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>SymModelEdit</locale_1033>
+        <locale_2052>SymModelEdit</locale_2052>
+      </button_text>
+      <script>! _FreeformSymmetricModelingEdit</script>
+    </macro_item>
+    <macro_item guid="df2d6a65-e93f-ecad-2177-062f2a65b0e3" bitmap_id="32e29544-c409-784c-25ac-08bd7cc8152d">
+      <text>
+        <locale_1033>Surface Extend (沿边延伸)</locale_1033>
+        <locale_2052>Surface Extend (沿边延伸)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Surface Extend (沿边延伸)</locale_1033>
+        <locale_2052>Surface Extend (沿边延伸)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>Extend</locale_1033>
+        <locale_2052>Extend</locale_2052>
+      </button_text>
+      <script>! _FreeformExtend</script>
+    </macro_item>
+    <macro_item guid="6f436a3c-bd7d-4651-3ee9-c52296ce38e4" bitmap_id="2badd5ac-65ab-5c43-d61a-0c545be0a44f">
+      <text>
+        <locale_1033>Planarize Hull (控制点行平面化)</locale_1033>
+        <locale_2052>Planarize Hull (控制点行平面化)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Planarize Hull (控制点行平面化)</locale_1033>
+        <locale_2052>Planarize Hull (控制点行平面化)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>PlanHull</locale_1033>
+        <locale_2052>PlanHull</locale_2052>
+      </button_text>
+      <script>! _FreeformPlanarizeHull</script>
+    </macro_item>
+    <macro_item guid="eda38425-da46-3d89-bf99-02c0f6ae8410" bitmap_id="01a7e222-935a-7e0e-6524-62791760bd36">
+      <text>
+        <locale_1033>Curve Blend (曲线混接)</locale_1033>
+        <locale_2052>Curve Blend (曲线混接)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Curve Blend (曲线混接)</locale_1033>
+        <locale_2052>Curve Blend (曲线混接)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>CrvBlend</locale_1033>
+        <locale_2052>CrvBlend</locale_2052>
+      </button_text>
+      <script>! _FreeformCurveBlend</script>
+    </macro_item>
+    <macro_item guid="2c3da6e5-08ec-ca69-6604-1074d1596fb8" bitmap_id="01a7e222-935a-7e0e-6524-62791760bd36">
+      <text>
+        <locale_1033>Edit Curve Blend (编辑曲线混接)</locale_1033>
+        <locale_2052>Edit Curve Blend (编辑曲线混接)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Edit Curve Blend (编辑曲线混接)</locale_1033>
+        <locale_2052>Edit Curve Blend (编辑曲线混接)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>CrvBlendEdit</locale_1033>
+        <locale_2052>CrvBlendEdit</locale_2052>
+      </button_text>
+      <script>! _FreeformCurveBlendEdit</script>
+    </macro_item>
+    <macro_item guid="da16ec26-d9ef-fc56-ad99-e2f654fa068b" bitmap_id="e765652d-83aa-9c04-03c4-c05ee4447088">
+      <text>
+        <locale_1033>Curve Fillet (曲线圆角)</locale_1033>
+        <locale_2052>Curve Fillet (曲线圆角)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Curve Fillet (曲线圆角)</locale_1033>
+        <locale_2052>Curve Fillet (曲线圆角)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>CrvFillet</locale_1033>
+        <locale_2052>CrvFillet</locale_2052>
+      </button_text>
+      <script>! _FreeformCurveFillet</script>
+    </macro_item>
+    <macro_item guid="53979cc8-ca94-e9f4-57c1-75b3b8c25949" bitmap_id="e765652d-83aa-9c04-03c4-c05ee4447088">
+      <text>
+        <locale_1033>Edit Curve Fillet (编辑曲线圆角)</locale_1033>
+        <locale_2052>Edit Curve Fillet (编辑曲线圆角)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Edit Curve Fillet (编辑曲线圆角)</locale_1033>
+        <locale_2052>Edit Curve Fillet (编辑曲线圆角)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>CrvFilletEdit</locale_1033>
+        <locale_2052>CrvFilletEdit</locale_2052>
+      </button_text>
+      <script>! _FreeformCurveFilletEdit</script>
+    </macro_item>
+    <macro_item guid="3575cad1-0d4b-e7ca-6b6d-ec489988021d" bitmap_id="fb3f9d24-15b9-04eb-eaca-1df88ee92169">
+      <text>
+        <locale_1033>Curve Planarize (曲线平面化)</locale_1033>
+        <locale_2052>Curve Planarize (曲线平面化)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Curve Planarize (曲线平面化)</locale_1033>
+        <locale_2052>Curve Planarize (曲线平面化)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>CrvPlanar</locale_1033>
+        <locale_2052>CrvPlanar</locale_2052>
+      </button_text>
+      <script>! _FreeformCurvePlanarize</script>
+    </macro_item>
+  </macros>
+  <icons>
+    <icon guid="c7792e13-7051-e80e-74a1-3d6f976a1de8" name="FreeformBlend.svg">
+      <light>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-blend-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#8BD0FF"/>
+              <stop offset="100%" stop-color="#3579BF"/>
+            </linearGradient>
+            <linearGradient id="fb-blend-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#FFE082"/>
+              <stop offset="100%" stop-color="#E68615"/>
+            </linearGradient>
+          </defs>
+          <!-- Left reference surface -->
+          <path d="M 3 11 L 10.5 7.5 L 12 20.5 L 4.5 24 Z" fill="url(#fb-blend-blue)" stroke="#183654" stroke-width="1.4" stroke-linejoin="round"/>
+          <!-- Right reference surface -->
+          <path d="M 20 8.5 L 27.5 11.5 L 29 24.5 L 21.5 21.5 Z" fill="url(#fb-blend-blue)" stroke="#183654" stroke-width="1.4" stroke-linejoin="round"/>
+          <!-- Middle smooth Freeform Blend surface -->
+          <path d="M 10.5 7.5 C 13.8 5.2, 17 5.8, 20 8.5 L 21.5 21.5 C 18.2 19.2, 15.2 18.8, 12 20.5 Z" fill="url(#fb-blend-gold)" stroke="#6B3A00" stroke-width="1.45" stroke-linejoin="round"/>
+          <!-- Isoparms -->
+          <path d="M 11.2 14 C 14.5 12, 17.6 12.3, 20.8 15" fill="none" stroke="#8C4D00" stroke-width="0.95" stroke-linecap="round"/>
+          <path d="M 15.4 6.5 L 16.9 19.6" fill="none" stroke="#8C4D00" stroke-width="0.9" stroke-linecap="round" opacity="0.75"/>
+          <!-- G2 seam continuity dots -->
+          <circle cx="11.2" cy="14" r="1.5" fill="#10B981" stroke="#064E3B" stroke-width="0.8"/>
+          <circle cx="20.7" cy="15" r="1.5" fill="#10B981" stroke="#064E3B" stroke-width="0.8"/>
+        </svg>
+      </light>
+      <dark>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-blend-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#8BD0FF"/>
+              <stop offset="100%" stop-color="#3579BF"/>
+            </linearGradient>
+            <linearGradient id="fb-blend-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#FFE082"/>
+              <stop offset="100%" stop-color="#E68615"/>
+            </linearGradient>
+          </defs>
+          <!-- Left reference surface -->
+          <path d="M 3 11 L 10.5 7.5 L 12 20.5 L 4.5 24 Z" fill="url(#fb-blend-blue)" stroke="#183654" stroke-width="1.4" stroke-linejoin="round"/>
+          <!-- Right reference surface -->
+          <path d="M 20 8.5 L 27.5 11.5 L 29 24.5 L 21.5 21.5 Z" fill="url(#fb-blend-blue)" stroke="#183654" stroke-width="1.4" stroke-linejoin="round"/>
+          <!-- Middle smooth Freeform Blend surface -->
+          <path d="M 10.5 7.5 C 13.8 5.2, 17 5.8, 20 8.5 L 21.5 21.5 C 18.2 19.2, 15.2 18.8, 12 20.5 Z" fill="url(#fb-blend-gold)" stroke="#6B3A00" stroke-width="1.45" stroke-linejoin="round"/>
+          <!-- Isoparms -->
+          <path d="M 11.2 14 C 14.5 12, 17.6 12.3, 20.8 15" fill="none" stroke="#8C4D00" stroke-width="0.95" stroke-linecap="round"/>
+          <path d="M 15.4 6.5 L 16.9 19.6" fill="none" stroke="#8C4D00" stroke-width="0.9" stroke-linecap="round" opacity="0.75"/>
+          <!-- G2 seam continuity dots -->
+          <circle cx="11.2" cy="14" r="1.5" fill="#10B981" stroke="#064E3B" stroke-width="0.8"/>
+          <circle cx="20.7" cy="15" r="1.5" fill="#10B981" stroke="#064E3B" stroke-width="0.8"/>
+        </svg>
+      </dark>
+    </icon>
+    <icon guid="6b3c126a-bdaa-adbd-6e63-4eeb24bc7362" name="FreeformFillet.svg">
+      <light>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-fillet-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#8BD0FF"/>
+              <stop offset="100%" stop-color="#3579BF"/>
+            </linearGradient>
+            <linearGradient id="fb-fillet-blue-dark" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#6BB5EB"/>
+              <stop offset="100%" stop-color="#2863A3"/>
+            </linearGradient>
+            <linearGradient id="fb-fillet-gold" x1="0%" y1="0%" x2="35%" y2="100%">
+              <stop offset="0%" stop-color="#FFE694"/>
+              <stop offset="55%" stop-color="#F5A623"/>
+              <stop offset="100%" stop-color="#C96F0A"/>
+            </linearGradient>
+          </defs>
+          <!-- Top reference surface -->
+          <path d="M 5 11 L 12.5 5.5 L 19.5 7 L 12 12.5 Z" fill="url(#fb-fillet-blue)" stroke="#183654" stroke-width="1.35" stroke-linejoin="round"/>
+          <!-- Vertical right reference surface -->
+          <path d="M 19 20 L 26.5 14.5 L 26.5 22 L 19 27.5 Z" fill="url(#fb-fillet-blue-dark)" stroke="#183654" stroke-width="1.35" stroke-linejoin="round"/>
+          <!-- Convex fillet shoulder band -->
+          <path d="M 12 12.5 L 19.5 7 C 24.3 8, 26.5 10.5, 26.5 14.5 L 19 20 C 19 16, 16.8 13.5, 12 12.5 Z" fill="url(#fb-fillet-gold)" stroke="#6B3A00" stroke-width="1.4" stroke-linejoin="round"/>
+          <!-- Front contour emphasis -->
+          <path d="M 5 11 L 12 12.5 C 16.8 13.5, 19 16, 19 20 L 19 27.5" fill="none" stroke="#183654" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+          <!-- Signature Alias fillet crest highlight line -->
+          <path d="M 18 14.6 L 26.4 8.5" fill="none" stroke="#FFFFFF" stroke-width="2.7" stroke-linecap="round" opacity="0.9"/>
+          <path d="M 18 14.6 L 26.4 8.5" fill="none" stroke="#0EA5E9" stroke-width="1.45" stroke-linecap="round"/>
+        </svg>
+      </light>
+      <dark>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-fillet-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#8BD0FF"/>
+              <stop offset="100%" stop-color="#3579BF"/>
+            </linearGradient>
+            <linearGradient id="fb-fillet-blue-dark" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#6BB5EB"/>
+              <stop offset="100%" stop-color="#2863A3"/>
+            </linearGradient>
+            <linearGradient id="fb-fillet-gold" x1="0%" y1="0%" x2="35%" y2="100%">
+              <stop offset="0%" stop-color="#FFE694"/>
+              <stop offset="55%" stop-color="#F5A623"/>
+              <stop offset="100%" stop-color="#C96F0A"/>
+            </linearGradient>
+          </defs>
+          <!-- Top reference surface -->
+          <path d="M 5 11 L 12.5 5.5 L 19.5 7 L 12 12.5 Z" fill="url(#fb-fillet-blue)" stroke="#183654" stroke-width="1.35" stroke-linejoin="round"/>
+          <!-- Vertical right reference surface -->
+          <path d="M 19 20 L 26.5 14.5 L 26.5 22 L 19 27.5 Z" fill="url(#fb-fillet-blue-dark)" stroke="#183654" stroke-width="1.35" stroke-linejoin="round"/>
+          <!-- Convex fillet shoulder band -->
+          <path d="M 12 12.5 L 19.5 7 C 24.3 8, 26.5 10.5, 26.5 14.5 L 19 20 C 19 16, 16.8 13.5, 12 12.5 Z" fill="url(#fb-fillet-gold)" stroke="#6B3A00" stroke-width="1.4" stroke-linejoin="round"/>
+          <!-- Front contour emphasis -->
+          <path d="M 5 11 L 12 12.5 C 16.8 13.5, 19 16, 19 20 L 19 27.5" fill="none" stroke="#183654" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+          <!-- Signature Alias fillet crest highlight line -->
+          <path d="M 18 14.6 L 26.4 8.5" fill="none" stroke="#FFFFFF" stroke-width="2.7" stroke-linecap="round" opacity="0.9"/>
+          <path d="M 18 14.6 L 26.4 8.5" fill="none" stroke="#0EA5E9" stroke-width="1.45" stroke-linecap="round"/>
+        </svg>
+      </dark>
+    </icon>
+    <icon guid="ce6c805f-3454-5638-d3e7-3fc3a2130b2f" name="FreeformSquare.svg">
+      <light>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-square-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#FFE082"/>
+              <stop offset="100%" stop-color="#E68615"/>
+            </linearGradient>
+          </defs>
+          <!-- 4-sided surface patch -->
+          <path d="M 6.5 8.5 Q 16 4.5 25.5 7.5 Q 27.5 16 24.5 24.5 Q 15.5 27.5 5.5 23.5 Q 4 15.5 6.5 8.5 Z" fill="url(#fb-square-gold)" stroke="#183654" stroke-width="1.65" stroke-linejoin="round"/>
+          <!-- U/V isoparms -->
+          <path d="M 5.6 16 Q 15.5 14 26.2 15.8" fill="none" stroke="#7C4300" stroke-width="1.05" stroke-linecap="round"/>
+          <path d="M 16 6.2 Q 15 15.5 15.2 25.8" fill="none" stroke="#7C4300" stroke-width="1.05" stroke-linecap="round"/>
+          <!-- 4 boundary corner nodes -->
+          <rect x="4.8" y="6.8" width="3.4" height="3.4" rx="0.8" fill="#3B82C4" stroke="#183654" stroke-width="1"/>
+          <rect x="23.8" y="5.8" width="3.4" height="3.4" rx="0.8" fill="#3B82C4" stroke="#183654" stroke-width="1"/>
+          <rect x="22.8" y="22.8" width="3.4" height="3.4" rx="0.8" fill="#3B82C4" stroke="#183654" stroke-width="1"/>
+          <rect x="3.8" y="21.8" width="3.4" height="3.4" rx="0.8" fill="#3B82C4" stroke="#183654" stroke-width="1"/>
+        </svg>
+      </light>
+      <dark>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-square-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#FFE082"/>
+              <stop offset="100%" stop-color="#E68615"/>
+            </linearGradient>
+          </defs>
+          <!-- 4-sided surface patch -->
+          <path d="M 6.5 8.5 Q 16 4.5 25.5 7.5 Q 27.5 16 24.5 24.5 Q 15.5 27.5 5.5 23.5 Q 4 15.5 6.5 8.5 Z" fill="url(#fb-square-gold)" stroke="#183654" stroke-width="1.65" stroke-linejoin="round"/>
+          <!-- U/V isoparms -->
+          <path d="M 5.6 16 Q 15.5 14 26.2 15.8" fill="none" stroke="#7C4300" stroke-width="1.05" stroke-linecap="round"/>
+          <path d="M 16 6.2 Q 15 15.5 15.2 25.8" fill="none" stroke="#7C4300" stroke-width="1.05" stroke-linecap="round"/>
+          <!-- 4 boundary corner nodes -->
+          <rect x="4.8" y="6.8" width="3.4" height="3.4" rx="0.8" fill="#3B82C4" stroke="#183654" stroke-width="1"/>
+          <rect x="23.8" y="5.8" width="3.4" height="3.4" rx="0.8" fill="#3B82C4" stroke="#183654" stroke-width="1"/>
+          <rect x="22.8" y="22.8" width="3.4" height="3.4" rx="0.8" fill="#3B82C4" stroke="#183654" stroke-width="1"/>
+          <rect x="3.8" y="21.8" width="3.4" height="3.4" rx="0.8" fill="#3B82C4" stroke="#183654" stroke-width="1"/>
+        </svg>
+      </dark>
+    </icon>
+    <icon guid="179b5a5b-4545-0126-d31b-395bd0b6ba5d" name="FreeformAlign.svg">
+      <light>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-align-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#8BD0FF"/>
+              <stop offset="100%" stop-color="#3579BF"/>
+            </linearGradient>
+            <linearGradient id="fb-align-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#FFE082"/>
+              <stop offset="100%" stop-color="#E68615"/>
+            </linearGradient>
+          </defs>
+          <!-- Master surface (Left) -->
+          <path d="M 3.5 9.5 L 14.5 6 L 14.5 22 L 3.5 25.5 Z" fill="url(#fb-align-blue)" stroke="#183654" stroke-width="1.4" stroke-linejoin="round"/>
+          <path d="M 3.5 17.5 L 14.5 14" fill="none" stroke="#1E4B7A" stroke-width="0.9" opacity="0.7"/>
+          <!-- Slave surface (Right) -->
+          <path d="M 16.5 6.8 C 21 5.8, 24.5 7.5, 28.5 10.5 L 28.5 25.5 C 24.5 22.8, 21 21.2, 16.5 22.2 Z" fill="url(#fb-align-gold)" stroke="#6B3A00" stroke-width="1.4" stroke-linejoin="round"/>
+          <path d="M 16.5 14.5 C 21 13.6, 24.5 15.2, 28.5 18" fill="none" stroke="#8C4D00" stroke-width="0.9" opacity="0.75"/>
+          <!-- Alignment arrow -->
+          <path d="M 24 14.5 L 12 14.5" fill="none" stroke="#065F46" stroke-width="3.2" stroke-linecap="round"/>
+          <path d="M 24 14.5 L 12 14.5" fill="none" stroke="#10B981" stroke-width="1.8" stroke-linecap="round"/>
+          <path d="M 15.2 11.2 L 11.2 14.5 L 15.2 17.8" fill="none" stroke="#065F46" stroke-width="3.0" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M 15.2 11.2 L 11.2 14.5 L 15.2 17.8" fill="none" stroke="#10B981" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </light>
+      <dark>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-align-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#8BD0FF"/>
+              <stop offset="100%" stop-color="#3579BF"/>
+            </linearGradient>
+            <linearGradient id="fb-align-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#FFE082"/>
+              <stop offset="100%" stop-color="#E68615"/>
+            </linearGradient>
+          </defs>
+          <!-- Master surface (Left) -->
+          <path d="M 3.5 9.5 L 14.5 6 L 14.5 22 L 3.5 25.5 Z" fill="url(#fb-align-blue)" stroke="#183654" stroke-width="1.4" stroke-linejoin="round"/>
+          <path d="M 3.5 17.5 L 14.5 14" fill="none" stroke="#1E4B7A" stroke-width="0.9" opacity="0.7"/>
+          <!-- Slave surface (Right) -->
+          <path d="M 16.5 6.8 C 21 5.8, 24.5 7.5, 28.5 10.5 L 28.5 25.5 C 24.5 22.8, 21 21.2, 16.5 22.2 Z" fill="url(#fb-align-gold)" stroke="#6B3A00" stroke-width="1.4" stroke-linejoin="round"/>
+          <path d="M 16.5 14.5 C 21 13.6, 24.5 15.2, 28.5 18" fill="none" stroke="#8C4D00" stroke-width="0.9" opacity="0.75"/>
+          <!-- Alignment arrow -->
+          <path d="M 24 14.5 L 12 14.5" fill="none" stroke="#065F46" stroke-width="3.2" stroke-linecap="round"/>
+          <path d="M 24 14.5 L 12 14.5" fill="none" stroke="#10B981" stroke-width="1.8" stroke-linecap="round"/>
+          <path d="M 15.2 11.2 L 11.2 14.5 L 15.2 17.8" fill="none" stroke="#065F46" stroke-width="3.0" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M 15.2 11.2 L 11.2 14.5 L 15.2 17.8" fill="none" stroke="#10B981" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </dark>
+    </icon>
+    <icon guid="38e71bb7-01bc-6b6a-3342-ee3e5903f2b1" name="FreeformSymmetryAlign.svg">
+      <light>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-symalign-ghost" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#8BD0FF" stop-opacity="0.45"/>
+              <stop offset="100%" stop-color="#3579BF" stop-opacity="0.22"/>
+            </linearGradient>
+            <linearGradient id="fb-symalign-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#FFE082"/>
+              <stop offset="100%" stop-color="#E68615"/>
+            </linearGradient>
+          </defs>
+          <!-- Symmetry plane -->
+          <path d="M 16 3.5 L 16 28.5" fill="none" stroke="#0D9488" stroke-width="1.6" stroke-dasharray="3 2" stroke-linecap="round"/>
+          <!-- Mirrored ghost surface (Right) -->
+          <path d="M 16 9.5 C 20 9.5, 24 11, 28 13.5 L 28 24.5 C 24 22, 20 20.5, 16 20.5 Z" fill="url(#fb-symalign-ghost)" stroke="#3579BF" stroke-width="1.2" stroke-dasharray="2.5 1.8" stroke-linejoin="round"/>
+          <!-- Active surface aligning to plane (Left) -->
+          <path d="M 16 9.5 C 12 9.5, 8 11, 4 13.5 L 4 24.5 C 8 22, 12 20.5, 16 20.5 Z" fill="url(#fb-symalign-gold)" stroke="#6B3A00" stroke-width="1.45" stroke-linejoin="round"/>
+          <path d="M 4 19 C 8 16.5, 12 15, 16 15" fill="none" stroke="#8C4D00" stroke-width="0.95"/>
+          <!-- Centerline continuity badge -->
+          <circle cx="16" cy="15" r="2.2" fill="#10B981" stroke="#064E3B" stroke-width="1.0"/>
+        </svg>
+      </light>
+      <dark>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-symalign-ghost" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#8BD0FF" stop-opacity="0.45"/>
+              <stop offset="100%" stop-color="#3579BF" stop-opacity="0.22"/>
+            </linearGradient>
+            <linearGradient id="fb-symalign-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#FFE082"/>
+              <stop offset="100%" stop-color="#E68615"/>
+            </linearGradient>
+          </defs>
+          <!-- Symmetry plane -->
+          <path d="M 16 3.5 L 16 28.5" fill="none" stroke="#0D9488" stroke-width="1.6" stroke-dasharray="3 2" stroke-linecap="round"/>
+          <!-- Mirrored ghost surface (Right) -->
+          <path d="M 16 9.5 C 20 9.5, 24 11, 28 13.5 L 28 24.5 C 24 22, 20 20.5, 16 20.5 Z" fill="url(#fb-symalign-ghost)" stroke="#3579BF" stroke-width="1.2" stroke-dasharray="2.5 1.8" stroke-linejoin="round"/>
+          <!-- Active surface aligning to plane (Left) -->
+          <path d="M 16 9.5 C 12 9.5, 8 11, 4 13.5 L 4 24.5 C 8 22, 12 20.5, 16 20.5 Z" fill="url(#fb-symalign-gold)" stroke="#6B3A00" stroke-width="1.45" stroke-linejoin="round"/>
+          <path d="M 4 19 C 8 16.5, 12 15, 16 15" fill="none" stroke="#8C4D00" stroke-width="0.95"/>
+          <!-- Centerline continuity badge -->
+          <circle cx="16" cy="15" r="2.2" fill="#10B981" stroke="#064E3B" stroke-width="1.0"/>
+        </svg>
+      </dark>
+    </icon>
+    <icon guid="7fec8019-a3f6-fc10-c375-9f8d209e56e5" name="FreeformSymmetricModeling.svg">
+      <light>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-symmod-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#8BD0FF"/>
+              <stop offset="100%" stop-color="#3579BF"/>
+            </linearGradient>
+            <linearGradient id="fb-symmod-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#FFE082"/>
+              <stop offset="100%" stop-color="#E68615"/>
+            </linearGradient>
+            <linearGradient id="fb-symmod-plane" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#5EEAD4" stop-opacity="0.38"/>
+              <stop offset="100%" stop-color="#0D9488" stop-opacity="0.18"/>
+            </linearGradient>
+          </defs>
+          <!-- Symmetry plane ribbon -->
+          <rect x="14.5" y="3" width="3" height="22" rx="1" fill="url(#fb-symmod-plane)" stroke="#0D9488" stroke-width="1.0"/>
+          <!-- Left primary surface -->
+          <path d="M 3.5 9.5 L 13 6.5 L 13 19.5 L 3.5 22.5 Z" fill="url(#fb-symmod-blue)" stroke="#183654" stroke-width="1.35" stroke-linejoin="round"/>
+          <!-- Right synced mirrored surface -->
+          <path d="M 28.5 9.5 L 19 6.5 L 19 19.5 L 28.5 22.5 Z" fill="url(#fb-symmod-gold)" stroke="#6B3A00" stroke-width="1.35" stroke-linejoin="round"/>
+          <!-- Bidirectional live sync arc -->
+          <path d="M 8 25.5 Q 16 29.5 24 25.5" fill="none" stroke="#065F46" stroke-width="2.6" stroke-linecap="round"/>
+          <path d="M 8 25.5 Q 16 29.5 24 25.5" fill="none" stroke="#10B981" stroke-width="1.5" stroke-linecap="round"/>
+          <path d="M 10.5 24.3 L 7.4 25.6 L 9.8 27.9" fill="none" stroke="#10B981" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M 21.5 24.3 L 24.6 25.6 L 22.2 27.9" fill="none" stroke="#10B981" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </light>
+      <dark>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-symmod-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#8BD0FF"/>
+              <stop offset="100%" stop-color="#3579BF"/>
+            </linearGradient>
+            <linearGradient id="fb-symmod-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#FFE082"/>
+              <stop offset="100%" stop-color="#E68615"/>
+            </linearGradient>
+            <linearGradient id="fb-symmod-plane" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#5EEAD4" stop-opacity="0.38"/>
+              <stop offset="100%" stop-color="#0D9488" stop-opacity="0.18"/>
+            </linearGradient>
+          </defs>
+          <!-- Symmetry plane ribbon -->
+          <rect x="14.5" y="3" width="3" height="22" rx="1" fill="url(#fb-symmod-plane)" stroke="#0D9488" stroke-width="1.0"/>
+          <!-- Left primary surface -->
+          <path d="M 3.5 9.5 L 13 6.5 L 13 19.5 L 3.5 22.5 Z" fill="url(#fb-symmod-blue)" stroke="#183654" stroke-width="1.35" stroke-linejoin="round"/>
+          <!-- Right synced mirrored surface -->
+          <path d="M 28.5 9.5 L 19 6.5 L 19 19.5 L 28.5 22.5 Z" fill="url(#fb-symmod-gold)" stroke="#6B3A00" stroke-width="1.35" stroke-linejoin="round"/>
+          <!-- Bidirectional live sync arc -->
+          <path d="M 8 25.5 Q 16 29.5 24 25.5" fill="none" stroke="#065F46" stroke-width="2.6" stroke-linecap="round"/>
+          <path d="M 8 25.5 Q 16 29.5 24 25.5" fill="none" stroke="#10B981" stroke-width="1.5" stroke-linecap="round"/>
+          <path d="M 10.5 24.3 L 7.4 25.6 L 9.8 27.9" fill="none" stroke="#10B981" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M 21.5 24.3 L 24.6 25.6 L 22.2 27.9" fill="none" stroke="#10B981" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </dark>
+    </icon>
+    <icon guid="32e29544-c409-784c-25ac-08bd7cc8152d" name="FreeformExtend.svg">
+      <light>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-extend-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#8BD0FF"/>
+              <stop offset="100%" stop-color="#3579BF"/>
+            </linearGradient>
+            <linearGradient id="fb-extend-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#FFE082"/>
+              <stop offset="100%" stop-color="#E68615"/>
+            </linearGradient>
+          </defs>
+          <!-- Original surface -->
+          <path d="M 3.5 10.5 L 16.5 6.5 L 16.5 21.5 L 3.5 25.5 Z" fill="url(#fb-extend-blue)" stroke="#183654" stroke-width="1.4" stroke-linejoin="round"/>
+          <!-- Extended region -->
+          <path d="M 16.5 6.5 L 27.5 9.8 L 27.5 24.8 L 16.5 21.5 Z" fill="url(#fb-extend-gold)" stroke="#6B3A00" stroke-width="1.4" stroke-linejoin="round"/>
+          <!-- Dashed original edge -->
+          <path d="M 16.5 6.8 L 16.5 21.2" fill="none" stroke="#FFFFFF" stroke-width="1.3" stroke-dasharray="2.2 1.8" stroke-linecap="round"/>
+          <!-- Extend direction arrow -->
+          <path d="M 13 15 L 24 15" fill="none" stroke="#065F46" stroke-width="3.2" stroke-linecap="round"/>
+          <path d="M 13 15 L 24 15" fill="none" stroke="#10B981" stroke-width="1.8" stroke-linecap="round"/>
+          <path d="M 20.8 11.8 L 24.8 15 L 20.8 18.2" fill="none" stroke="#065F46" stroke-width="3.0" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M 20.8 11.8 L 24.8 15 L 20.8 18.2" fill="none" stroke="#10B981" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </light>
+      <dark>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-extend-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#8BD0FF"/>
+              <stop offset="100%" stop-color="#3579BF"/>
+            </linearGradient>
+            <linearGradient id="fb-extend-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#FFE082"/>
+              <stop offset="100%" stop-color="#E68615"/>
+            </linearGradient>
+          </defs>
+          <!-- Original surface -->
+          <path d="M 3.5 10.5 L 16.5 6.5 L 16.5 21.5 L 3.5 25.5 Z" fill="url(#fb-extend-blue)" stroke="#183654" stroke-width="1.4" stroke-linejoin="round"/>
+          <!-- Extended region -->
+          <path d="M 16.5 6.5 L 27.5 9.8 L 27.5 24.8 L 16.5 21.5 Z" fill="url(#fb-extend-gold)" stroke="#6B3A00" stroke-width="1.4" stroke-linejoin="round"/>
+          <!-- Dashed original edge -->
+          <path d="M 16.5 6.8 L 16.5 21.2" fill="none" stroke="#FFFFFF" stroke-width="1.3" stroke-dasharray="2.2 1.8" stroke-linecap="round"/>
+          <!-- Extend direction arrow -->
+          <path d="M 13 15 L 24 15" fill="none" stroke="#065F46" stroke-width="3.2" stroke-linecap="round"/>
+          <path d="M 13 15 L 24 15" fill="none" stroke="#10B981" stroke-width="1.8" stroke-linecap="round"/>
+          <path d="M 20.8 11.8 L 24.8 15 L 20.8 18.2" fill="none" stroke="#065F46" stroke-width="3.0" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M 20.8 11.8 L 24.8 15 L 20.8 18.2" fill="none" stroke="#10B981" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </dark>
+    </icon>
+    <icon guid="2badd5ac-65ab-5c43-d61a-0c545be0a44f" name="FreeformPlanarizeHull.svg">
+      <light>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-planhull-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#8BD0FF"/>
+              <stop offset="100%" stop-color="#3579BF"/>
+            </linearGradient>
+            <linearGradient id="fb-planhull-plane" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#5EEAD4" stop-opacity="0.38"/>
+              <stop offset="100%" stop-color="#0D9488" stop-opacity="0.18"/>
+            </linearGradient>
+          </defs>
+          <!-- Target reference plane -->
+          <path d="M 3 21.5 L 15 16.5 L 29 21.5 L 17 27.5 Z" fill="url(#fb-planhull-plane)" stroke="#0D9488" stroke-width="1.25" stroke-linejoin="round"/>
+          <!-- Curved surface above -->
+          <path d="M 4.5 13.5 Q 15 6 26.5 11.5 L 25 18 Q 14.5 13 5.5 19.5 Z" fill="url(#fb-planhull-blue)" stroke="#183654" stroke-width="1.35" stroke-linejoin="round" opacity="0.92"/>
+          <!-- Highlighted Hull line and CVs -->
+          <path d="M 6 12.5 L 12.5 8.8 L 19.5 8.5 L 25.8 11.2" fill="none" stroke="#F59E0B" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+          <rect x="4.5" y="11" width="3" height="3" fill="#EF4444" stroke="#7F1D1D" stroke-width="0.9"/>
+          <rect x="11" y="7.3" width="3" height="3" fill="#EF4444" stroke="#7F1D1D" stroke-width="0.9"/>
+          <rect x="18" y="7" width="3" height="3" fill="#EF4444" stroke="#7F1D1D" stroke-width="0.9"/>
+          <rect x="24.3" y="9.7" width="3" height="3" fill="#EF4444" stroke="#7F1D1D" stroke-width="0.9"/>
+          <!-- Projection arrow -->
+          <path d="M 16 14.5 L 16 21.2" fill="none" stroke="#10B981" stroke-width="1.5" stroke-linecap="round"/>
+          <path d="M 13.8 19.2 L 16 21.6 L 18.2 19.2" fill="none" stroke="#10B981" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </light>
+      <dark>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-planhull-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#8BD0FF"/>
+              <stop offset="100%" stop-color="#3579BF"/>
+            </linearGradient>
+            <linearGradient id="fb-planhull-plane" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#5EEAD4" stop-opacity="0.38"/>
+              <stop offset="100%" stop-color="#0D9488" stop-opacity="0.18"/>
+            </linearGradient>
+          </defs>
+          <!-- Target reference plane -->
+          <path d="M 3 21.5 L 15 16.5 L 29 21.5 L 17 27.5 Z" fill="url(#fb-planhull-plane)" stroke="#0D9488" stroke-width="1.25" stroke-linejoin="round"/>
+          <!-- Curved surface above -->
+          <path d="M 4.5 13.5 Q 15 6 26.5 11.5 L 25 18 Q 14.5 13 5.5 19.5 Z" fill="url(#fb-planhull-blue)" stroke="#183654" stroke-width="1.35" stroke-linejoin="round" opacity="0.92"/>
+          <!-- Highlighted Hull line and CVs -->
+          <path d="M 6 12.5 L 12.5 8.8 L 19.5 8.5 L 25.8 11.2" fill="none" stroke="#F59E0B" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+          <rect x="4.5" y="11" width="3" height="3" fill="#EF4444" stroke="#7F1D1D" stroke-width="0.9"/>
+          <rect x="11" y="7.3" width="3" height="3" fill="#EF4444" stroke="#7F1D1D" stroke-width="0.9"/>
+          <rect x="18" y="7" width="3" height="3" fill="#EF4444" stroke="#7F1D1D" stroke-width="0.9"/>
+          <rect x="24.3" y="9.7" width="3" height="3" fill="#EF4444" stroke="#7F1D1D" stroke-width="0.9"/>
+          <!-- Projection arrow -->
+          <path d="M 16 14.5 L 16 21.2" fill="none" stroke="#10B981" stroke-width="1.5" stroke-linecap="round"/>
+          <path d="M 13.8 19.2 L 16 21.6 L 18.2 19.2" fill="none" stroke="#10B981" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </dark>
+    </icon>
+    <icon guid="01a7e222-935a-7e0e-6524-62791760bd36" name="FreeformCurveBlend.svg">
+      <light>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <!-- Input curve 1 (Top-left) -->
+          <path d="M 3.5 14 Q 6.5 8.5 11.5 8" fill="none" stroke="#183654" stroke-width="3.6" stroke-linecap="round"/>
+          <path d="M 3.5 14 Q 6.5 8.5 11.5 8" fill="none" stroke="#5EB4F5" stroke-width="1.9" stroke-linecap="round"/>
+          <!-- Input curve 2 (Bottom-right) -->
+          <path d="M 20.5 24 Q 25.5 23.5 28.5 18" fill="none" stroke="#183654" stroke-width="3.6" stroke-linecap="round"/>
+          <path d="M 20.5 24 Q 25.5 23.5 28.5 18" fill="none" stroke="#5EB4F5" stroke-width="1.9" stroke-linecap="round"/>
+          <!-- Blend curve (Gold S-curve) -->
+          <path d="M 11.5 8 C 19.5 7.5, 12.5 24.5, 20.5 24" fill="none" stroke="#6B3A00" stroke-width="3.8" stroke-linecap="round"/>
+          <path d="M 11.5 8 C 19.5 7.5, 12.5 24.5, 20.5 24" fill="none" stroke="#FFB833" stroke-width="2.1" stroke-linecap="round"/>
+          <!-- Anchor nodes -->
+          <circle cx="11.5" cy="8" r="2.2" fill="#10B981" stroke="#064E3B" stroke-width="1"/>
+          <circle cx="20.5" cy="24" r="2.2" fill="#10B981" stroke="#064E3B" stroke-width="1"/>
+        </svg>
+      </light>
+      <dark>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <!-- Input curve 1 (Top-left) -->
+          <path d="M 3.5 14 Q 6.5 8.5 11.5 8" fill="none" stroke="#183654" stroke-width="3.6" stroke-linecap="round"/>
+          <path d="M 3.5 14 Q 6.5 8.5 11.5 8" fill="none" stroke="#5EB4F5" stroke-width="1.9" stroke-linecap="round"/>
+          <!-- Input curve 2 (Bottom-right) -->
+          <path d="M 20.5 24 Q 25.5 23.5 28.5 18" fill="none" stroke="#183654" stroke-width="3.6" stroke-linecap="round"/>
+          <path d="M 20.5 24 Q 25.5 23.5 28.5 18" fill="none" stroke="#5EB4F5" stroke-width="1.9" stroke-linecap="round"/>
+          <!-- Blend curve (Gold S-curve) -->
+          <path d="M 11.5 8 C 19.5 7.5, 12.5 24.5, 20.5 24" fill="none" stroke="#6B3A00" stroke-width="3.8" stroke-linecap="round"/>
+          <path d="M 11.5 8 C 19.5 7.5, 12.5 24.5, 20.5 24" fill="none" stroke="#FFB833" stroke-width="2.1" stroke-linecap="round"/>
+          <!-- Anchor nodes -->
+          <circle cx="11.5" cy="8" r="2.2" fill="#10B981" stroke="#064E3B" stroke-width="1"/>
+          <circle cx="20.5" cy="24" r="2.2" fill="#10B981" stroke="#064E3B" stroke-width="1"/>
+        </svg>
+      </dark>
+    </icon>
+    <icon guid="e765652d-83aa-9c04-03c4-c05ee4447088" name="FreeformCurveFillet.svg">
+      <light>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <!-- Dashed original corner -->
+          <path d="M 8 15 L 8 7 L 17 7" fill="none" stroke="#64748B" stroke-width="1.25" stroke-dasharray="2.2 2" stroke-linecap="round" stroke-linejoin="round"/>
+          <!-- Input curve 1 -->
+          <path d="M 8 27 L 8 16.5" fill="none" stroke="#183654" stroke-width="3.6" stroke-linecap="round"/>
+          <path d="M 8 27 L 8 16.5" fill="none" stroke="#5EB4F5" stroke-width="1.9" stroke-linecap="round"/>
+          <!-- Input curve 2 -->
+          <path d="M 17.5 7 L 28 7" fill="none" stroke="#183654" stroke-width="3.6" stroke-linecap="round"/>
+          <path d="M 17.5 7 L 28 7" fill="none" stroke="#5EB4F5" stroke-width="1.9" stroke-linecap="round"/>
+          <!-- Fillet arc -->
+          <path d="M 8 16.5 A 9.5 9.5 0 0 1 17.5 7" fill="none" stroke="#6B3A00" stroke-width="4.0" stroke-linecap="round"/>
+          <path d="M 8 16.5 A 9.5 9.5 0 0 1 17.5 7" fill="none" stroke="#FFB833" stroke-width="2.2" stroke-linecap="round"/>
+          <!-- Tangency dots -->
+          <circle cx="8" cy="16.5" r="2.0" fill="#EF4444" stroke="#7F1D1D" stroke-width="0.9"/>
+          <circle cx="17.5" cy="7" r="2.0" fill="#EF4444" stroke="#7F1D1D" stroke-width="0.9"/>
+        </svg>
+      </light>
+      <dark>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <!-- Dashed original corner -->
+          <path d="M 8 15 L 8 7 L 17 7" fill="none" stroke="#94A3B8" stroke-width="1.25" stroke-dasharray="2.2 2" stroke-linecap="round" stroke-linejoin="round"/>
+          <!-- Input curve 1 -->
+          <path d="M 8 27 L 8 16.5" fill="none" stroke="#183654" stroke-width="3.6" stroke-linecap="round"/>
+          <path d="M 8 27 L 8 16.5" fill="none" stroke="#5EB4F5" stroke-width="1.9" stroke-linecap="round"/>
+          <!-- Input curve 2 -->
+          <path d="M 17.5 7 L 28 7" fill="none" stroke="#183654" stroke-width="3.6" stroke-linecap="round"/>
+          <path d="M 17.5 7 L 28 7" fill="none" stroke="#5EB4F5" stroke-width="1.9" stroke-linecap="round"/>
+          <!-- Fillet arc -->
+          <path d="M 8 16.5 A 9.5 9.5 0 0 1 17.5 7" fill="none" stroke="#6B3A00" stroke-width="4.0" stroke-linecap="round"/>
+          <path d="M 8 16.5 A 9.5 9.5 0 0 1 17.5 7" fill="none" stroke="#FFB833" stroke-width="2.2" stroke-linecap="round"/>
+          <!-- Tangency dots -->
+          <circle cx="8" cy="16.5" r="2.0" fill="#EF4444" stroke="#7F1D1D" stroke-width="0.9"/>
+          <circle cx="17.5" cy="7" r="2.0" fill="#EF4444" stroke="#7F1D1D" stroke-width="0.9"/>
+        </svg>
+      </dark>
+    </icon>
+    <icon guid="fb3f9d24-15b9-04eb-eaca-1df88ee92169" name="FreeformCurvePlanarize.svg">
+      <light>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-plancrv-plane" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#5EEAD4" stop-opacity="0.38"/>
+              <stop offset="100%" stop-color="#0D9488" stop-opacity="0.18"/>
+            </linearGradient>
+          </defs>
+          <!-- Target plane -->
+          <path d="M 3 21.5 L 14.5 16 L 29 21.5 L 17.5 27.5 Z" fill="url(#fb-plancrv-plane)" stroke="#0D9488" stroke-width="1.25" stroke-linejoin="round"/>
+          <!-- 3D wavy input curve above -->
+          <path d="M 5.5 11.5 C 10 4.5, 19 15.5, 26.5 7.5" fill="none" stroke="#183654" stroke-width="3.2" stroke-linecap="round"/>
+          <path d="M 5.5 11.5 C 10 4.5, 19 15.5, 26.5 7.5" fill="none" stroke="#5EB4F5" stroke-width="1.7" stroke-linecap="round"/>
+          <!-- Projection arrow -->
+          <path d="M 16 12.2 L 16 19.2" fill="none" stroke="#10B981" stroke-width="1.6" stroke-linecap="round"/>
+          <path d="M 13.7 17 L 16 19.6 L 18.3 17" fill="none" stroke="#10B981" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          <!-- Flattened planar curve on plane -->
+          <path d="M 7.5 22.5 Q 16 19.8 24.5 22.2" fill="none" stroke="#6B3A00" stroke-width="3.6" stroke-linecap="round"/>
+          <path d="M 7.5 22.5 Q 16 19.8 24.5 22.2" fill="none" stroke="#FFB833" stroke-width="2.0" stroke-linecap="round"/>
+        </svg>
+      </light>
+      <dark>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-plancrv-plane" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#5EEAD4" stop-opacity="0.38"/>
+              <stop offset="100%" stop-color="#0D9488" stop-opacity="0.18"/>
+            </linearGradient>
+          </defs>
+          <!-- Target plane -->
+          <path d="M 3 21.5 L 14.5 16 L 29 21.5 L 17.5 27.5 Z" fill="url(#fb-plancrv-plane)" stroke="#0D9488" stroke-width="1.25" stroke-linejoin="round"/>
+          <!-- 3D wavy input curve above -->
+          <path d="M 5.5 11.5 C 10 4.5, 19 15.5, 26.5 7.5" fill="none" stroke="#183654" stroke-width="3.2" stroke-linecap="round"/>
+          <path d="M 5.5 11.5 C 10 4.5, 19 15.5, 26.5 7.5" fill="none" stroke="#5EB4F5" stroke-width="1.7" stroke-linecap="round"/>
+          <!-- Projection arrow -->
+          <path d="M 16 12.2 L 16 19.2" fill="none" stroke="#10B981" stroke-width="1.6" stroke-linecap="round"/>
+          <path d="M 13.7 17 L 16 19.6 L 18.3 17" fill="none" stroke="#10B981" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          <!-- Flattened planar curve on plane -->
+          <path d="M 7.5 22.5 Q 16 19.8 24.5 22.2" fill="none" stroke="#6B3A00" stroke-width="3.6" stroke-linecap="round"/>
+          <path d="M 7.5 22.5 Q 16 19.8 24.5 22.2" fill="none" stroke="#FFB833" stroke-width="2.0" stroke-linecap="round"/>
+        </svg>
+      </dark>
+    </icon>
+  </icons>
+  <bitmaps>
+    <small_bitmap item_width="0" item_height="0" />
+    <normal_bitmap item_width="0" item_height="0" />
+    <large_bitmap item_width="0" item_height="0" />
+  </bitmaps>
+  <scripts />
+</RhinoUI>

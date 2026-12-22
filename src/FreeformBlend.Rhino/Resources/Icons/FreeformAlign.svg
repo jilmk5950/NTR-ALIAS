@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="fb-align-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8BD0FF"/>
+      <stop offset="100%" stop-color="#3579BF"/>
+    </linearGradient>
+    <linearGradient id="fb-align-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFE082"/>
+      <stop offset="100%" stop-color="#E68615"/>
+    </linearGradient>
+  </defs>
+  <!-- Master surface (Left) -->
+  <path d="M 3.5 9.5 L 14.5 6 L 14.5 22 L 3.5 25.5 Z" fill="url(#fb-align-blue)" stroke="#183654" stroke-width="1.4" stroke-linejoin="round"/>
+  <path d="M 3.5 17.5 L 14.5 14" fill="none" stroke="#1E4B7A" stroke-width="0.9" opacity="0.7"/>
+  <!-- Slave surface (Right) -->
+  <path d="M 16.5 6.8 C 21 5.8, 24.5 7.5, 28.5 10.5 L 28.5 25.5 C 24.5 22.8, 21 21.2, 16.5 22.2 Z" fill="url(#fb-align-gold)" stroke="#6B3A00" stroke-width="1.4" stroke-linejoin="round"/>
+  <path d="M 16.5 14.5 C 21 13.6, 24.5 15.2, 28.5 18" fill="none" stroke="#8C4D00" stroke-width="0.9" opacity="0.75"/>
+  <!-- Alignment arrow -->
+  <path d="M 24 14.5 L 12 14.5" fill="none" stroke="#065F46" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="M 24 14.5 L 12 14.5" fill="none" stroke="#10B981" stroke-width="1.8" stroke-linecap="round"/>
+  <path d="M 15.2 11.2 L 11.2 14.5 L 15.2 17.8" fill="none" stroke="#065F46" stroke-width="3.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 15.2 11.2 L 11.2 14.5 L 15.2 17.8" fill="none" stroke="#10B981" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

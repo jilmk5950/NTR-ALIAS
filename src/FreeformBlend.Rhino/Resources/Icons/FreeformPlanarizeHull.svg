@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="fb-planhull-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8BD0FF"/>
+      <stop offset="100%" stop-color="#3579BF"/>
+    </linearGradient>
+    <linearGradient id="fb-planhull-plane" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#5EEAD4" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#0D9488" stop-opacity="0.18"/>
+    </linearGradient>
+  </defs>
+  <!-- Target reference plane -->
+  <path d="M 3 21.5 L 15 16.5 L 29 21.5 L 17 27.5 Z" fill="url(#fb-planhull-plane)" stroke="#0D9488" stroke-width="1.25" stroke-linejoin="round"/>
+  <!-- Curved surface above -->
+  <path d="M 4.5 13.5 Q 15 6 26.5 11.5 L 25 18 Q 14.5 13 5.5 19.5 Z" fill="url(#fb-planhull-blue)" stroke="#183654" stroke-width="1.35" stroke-linejoin="round" opacity="0.92"/>
+  <!-- Highlighted Hull line and CVs -->
+  <path d="M 6 12.5 L 12.5 8.8 L 19.5 8.5 L 25.8 11.2" fill="none" stroke="#F59E0B" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="4.5" y="11" width="3" height="3" fill="#EF4444" stroke="#7F1D1D" stroke-width="0.9"/>
+  <rect x="11" y="7.3" width="3" height="3" fill="#EF4444" stroke="#7F1D1D" stroke-width="0.9"/>
+  <rect x="18" y="7" width="3" height="3" fill="#EF4444" stroke="#7F1D1D" stroke-width="0.9"/>
+  <rect x="24.3" y="9.7" width="3" height="3" fill="#EF4444" stroke="#7F1D1D" stroke-width="0.9"/>
+  <!-- Projection arrow -->
+  <path d="M 16 14.5 L 16 21.2" fill="none" stroke="#10B981" stroke-width="1.5" stroke-linecap="round"/>
+  <path d="M 13.8 19.2 L 16 21.6 L 18.2 19.2" fill="none" stroke="#10B981" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="fb-square-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFE082"/>
+      <stop offset="100%" stop-color="#E68615"/>
+    </linearGradient>
+  </defs>
+  <!-- 4-sided surface patch -->
+  <path d="M 6.5 8.5 Q 16 4.5 25.5 7.5 Q 27.5 16 24.5 24.5 Q 15.5 27.5 5.5 23.5 Q 4 15.5 6.5 8.5 Z" fill="url(#fb-square-gold)" stroke="#183654" stroke-width="1.65" stroke-linejoin="round"/>
+  <!-- U/V isoparms -->
+  <path d="M 5.6 16 Q 15.5 14 26.2 15.8" fill="none" stroke="#7C4300" stroke-width="1.05" stroke-linecap="round"/>
+  <path d="M 16 6.2 Q 15 15.5 15.2 25.8" fill="none" stroke="#7C4300" stroke-width="1.05" stroke-linecap="round"/>
+  <!-- 4 boundary corner nodes -->
+  <rect x="4.8" y="6.8" width="3.4" height="3.4" rx="0.8" fill="#3B82C4" stroke="#183654" stroke-width="1"/>
+  <rect x="23.8" y="5.8" width="3.4" height="3.4" rx="0.8" fill="#3B82C4" stroke="#183654" stroke-width="1"/>
+  <rect x="22.8" y="22.8" width="3.4" height="3.4" rx="0.8" fill="#3B82C4" stroke="#183654" stroke-width="1"/>
+  <rect x="3.8" y="21.8" width="3.4" height="3.4" rx="0.8" fill="#3B82C4" stroke="#183654" stroke-width="1"/>
+</svg>

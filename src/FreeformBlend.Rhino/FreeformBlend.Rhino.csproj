@@ -17,4 +17,11 @@
   <ItemGroup>
     <ProjectReference Include="..\FreeformBlend.Core\FreeformBlend.Core.csproj" />
   </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="Resources\FreeformBlend.rui">
+      <Link>FreeformBlend.rui</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
 </Project>
