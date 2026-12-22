@@ -4,6 +4,7 @@ using FreeformBlend.Core.Align;
 using FreeformBlend.Core.Extend;
 using FreeformBlend.Core.Fillet;
 using FreeformBlend.Core.Models;
+using FreeformBlend.Core.PlanarizeHull;
 using FreeformBlend.Core.Solver;
 using FreeformBlend.Core.Square;
 using FreeformBlend.Rhino.Interaction;
@@ -782,6 +783,48 @@ public sealed class FreeformBlendPlugin : PlugIn
         Settings.SetBool("ExtendPref.InterContinuityCheck", interContinuityCheck);
         Settings.SetBool("ExtendPref.ShowControlPolygon", showControlPolygon);
         Settings.SetDouble("ExtendPref.DragSensitivity", System.Math.Clamp(dragSensitivity, 0.0, 100.0));
+    }
+
+    /// <summary>
+    /// Reads persisted UI and tool preferences for FreeformPlanarizeHull (defaults to ViewBased plane).
+    /// </summary>
+    public PlanarizeHullParameters ReadPlanarizeHullPreferences()
+    {
+        return new PlanarizeHullParameters
+        {
+            Type = (PlanarizeHullType)System.Math.Clamp(
+                Settings.GetInteger("PlanarizeHullPref.Type", (int)PlanarizeHullType.Single), 0, 3),
+            PlaneMode = (PlanarizePlaneMode)System.Math.Clamp(
+                Settings.GetInteger("PlanarizeHullPref.PlaneMode", (int)PlanarizePlaneMode.ViewBased), 0, 1),
+            IncludeEdges = Settings.GetBool("PlanarizeHullPref.IncludeEdges", false),
+            Iterations = System.Math.Clamp(
+                Settings.GetInteger("PlanarizeHullPref.Iterations", PlanarizeHullParameters.DefaultIterations),
+                PlanarizeHullParameters.MinIterations,
+                PlanarizeHullParameters.MaxIterations),
+            ProjectVector = (PlanarizeProjectVector)System.Math.Clamp(
+                Settings.GetInteger("PlanarizeHullPref.ProjectVector", (int)PlanarizeProjectVector.Adaptive), 0, 2),
+            ProxyDisplay = Settings.GetBool("PlanarizeHullPref.ProxyDisplay", true),
+            CheckDeviation = Settings.GetBool("PlanarizeHullPref.CheckDeviation", false),
+            ShowPlane = Settings.GetBool("PlanarizeHullPref.ShowPlane", false)
+        };
+    }
+
+    /// <summary>
+    /// Persists UI and tool preferences for FreeformPlanarizeHull across sessions.
+    /// </summary>
+    public void SavePlanarizeHullPreferences(PlanarizeHullParameters p)
+    {
+        if (p is null)
+            return;
+
+        Settings.SetInteger("PlanarizeHullPref.Type", (int)p.Type);
+        Settings.SetInteger("PlanarizeHullPref.PlaneMode", (int)p.PlaneMode);
+        Settings.SetBool("PlanarizeHullPref.IncludeEdges", p.IncludeEdges);
+        Settings.SetInteger("PlanarizeHullPref.Iterations", p.EffectiveIterations);
+        Settings.SetInteger("PlanarizeHullPref.ProjectVector", (int)p.ProjectVector);
+        Settings.SetBool("PlanarizeHullPref.ProxyDisplay", p.ProxyDisplay);
+        Settings.SetBool("PlanarizeHullPref.CheckDeviation", p.CheckDeviation);
+        Settings.SetBool("PlanarizeHullPref.ShowPlane", p.ShowPlane);
     }
 
     private static FilletSectionType SanitizeFilletSectionType(int raw) =>
