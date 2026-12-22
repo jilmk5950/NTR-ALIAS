@@ -14,6 +14,8 @@ public static class CurveBlendSolver
 {
     private const double MinFormFactor = 0.1;
     private const double MaxFormFactor = 2.0;
+    private const double MinLeadRatio = 0.20;
+    private const double MaxLeadRatio = 5.00;
     private const double MinShape = 0.05;
     private const double MaxShape = 5.0;
     private const double MinMeusnierDenom = 0.15;
@@ -386,11 +388,12 @@ public static class CurveBlendSolver
     {
         double[] hullWeights;
         double a1, a2;
+        double lead = SanitizeScalar(parameters.LeadRatio, 1.0, MinLeadRatio, MaxLeadRatio);
 
         if (effectiveControl == CurveBlendControlMode.FormFactor)
         {
             double ff = SanitizeScalar(parameters.FormFactor, 1.0, MinFormFactor, MaxFormFactor);
-            hullWeights = SingleSpanBlendSolver.ComputeFormFactorHullWeights(degree, ff);
+            hullWeights = SingleSpanBlendSolver.ComputeFormFactorHullWeights(degree, ff, lead);
             double aSym = SolveBaselineArmLength(
                 t1, k1, t2, k2, degree, chordLen, hullWeights, b11, b21, b22, b32, b33);
             a1 = aSym;
@@ -398,11 +401,18 @@ public static class CurveBlendSolver
         }
         else
         {
-            // Shape mode: uniform baseline weights w == 1 (exact equivalence to FormFactor == 1.0 when symmetric),
-            // generalized cleanly for asymmetric (k1 != k2) continuities.
-            hullWeights = new double[degree];
-            for (int i = 0; i < degree; i++)
-                hullWeights[i] = 1.0;
+            // Shape mode: uniform baseline weights w == 1 when LeadRatio == 1.0 (exact equivalence to FormFactor == 1.0
+            // when symmetric), generalized cleanly via ComputeFormFactorHullWeights(degree, 1.0, lead) when LeadRatio != 1.0.
+            if (System.Math.Abs(lead - 1.0) <= 1e-6)
+            {
+                hullWeights = new double[degree];
+                for (int i = 0; i < degree; i++)
+                    hullWeights[i] = 1.0;
+            }
+            else
+            {
+                hullWeights = SingleSpanBlendSolver.ComputeFormFactorHullWeights(degree, 1.0, lead);
+            }
 
             double aBase = SolveBaselineArmLength(
                 t1, k1, t2, k2, degree, chordLen, hullWeights, b11, b21, b22, b32, b33);

@@ -37,8 +37,18 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
     // --- Tab 1: Fillet ---
     // 1. Fillet Type / Size
     private readonly DropDown _constructionType = ControlWindowPrimitives.CreateCompactDropDown("Radius", "Chord");
+    // Explicit dropdown ordering matches Alias 2026 UI while preserving wire enum values (G2CurvatureArc = 5).
+    private static readonly FilletSectionType[] SectionTypes =
+    [
+        FilletSectionType.G0Chamfer,
+        FilletSectionType.G1Circular,
+        FilletSectionType.G1Tangent,
+        FilletSectionType.G2Curvature,
+        FilletSectionType.G2CurvatureArc,
+        FilletSectionType.G3Curvature
+    ];
     private readonly DropDown _sectionType = ControlWindowPrimitives.CreateCompactDropDown(
-        "G0 Chamfer", "G1 Circular", "G1 Tangent", "G2 Curvature", "G3 Curvature");
+        "G0 Chamfer", "G1 Circular", "G1 Tangent", "G2 Curvature", "G2 Curvature/Arc", "G3 Curvature");
 
     private readonly Panel _curvatureSidePanel = new();
     private readonly DropDown _curvatureSide = ControlWindowPrimitives.CreateCompactDropDown(
@@ -74,11 +84,38 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
         Text = "Eff. FF: 1.00"
     };
 
-    // Form Factor row (visible for G1T/G2/G3 when not in Both mode)
+    // Form Factor row (visible for G1T/G2/G2Arc/G3 when not in Both mode)
     private readonly Panel _formFactorPanel = new();
     private readonly Slider _formFactorSlider = ControlWindowPrimitives.CreateSmoothSlider(10, 200, 20);
     private readonly NumericStepper _formFactorNum = ControlWindowPrimitives.CreateStepper(
         0.10, 2.00, 0.05, 2, 60, "Alias Form Factor [0.10..2.00] (1.0 = balanced; lower = sharper, higher = flatter)");
+
+    // Bias & Lead rows (symmetric log sliders [-100..+100] <-> [0.20..5.00], 0 == 1.00)
+    private readonly Panel _biasPanel = new();
+    private readonly Slider _biasSlider = ControlWindowPrimitives.CreateSmoothSlider(-100, 100, 25);
+    private readonly NumericStepper _biasNum = ControlWindowPrimitives.CreateStepper(
+        CurveFilletParameters.MinBiasLead, CurveFilletParameters.MaxBiasLead, 0.05, 2, 60,
+        "Asymmetric contact offset ratio Side 1 / Side 2 [0.20..5.00] (1.0 = symmetric)");
+
+    private readonly Panel _leadPanel = new();
+    private readonly Slider _leadSlider = ControlWindowPrimitives.CreateSmoothSlider(-100, 100, 25);
+    private readonly NumericStepper _leadNum = ControlWindowPrimitives.CreateStepper(
+        CurveFilletParameters.MinBiasLead, CurveFilletParameters.MaxBiasLead, 0.05, 2, 60,
+        "Asymmetric shoulder fullness ratio Side 1 / Side 2 [0.20..5.00] (1.0 = balanced)");
+
+    // Use Minimum Radius safety panel (Chord construction + FormFactor sections)
+    private readonly Panel _minRadiusPanel = new();
+    private readonly CheckBox _useMinRadiusCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Use Minimum Radius",
+        "Automatically increase Form Factor when measured curvature radius drops below Minimum Radius");
+    private readonly NumericStepper _minRadiusNum = ControlWindowPrimitives.CreateStepper(
+        0.01, 100000.0, 0.25, 3, 66, "Minimum allowed curvature radius");
+    private readonly Label _minRadiusStatusLabel = new()
+    {
+        Font = ControlWindowPrimitives.DiagFont,
+        TextColor = ControlWindowPrimitives.MutedTextColor,
+        Text = "Min R: —"
+    };
 
     // 2. Fillet Plane
     private readonly DropDown _planeMode = ControlWindowPrimitives.CreateCompactDropDown("Automatic", "Specify");
@@ -95,10 +132,13 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
     // 3. Explicit Control
     private readonly CheckBox _explicitControlCheck = ControlWindowPrimitives.CreateCheckBox(
         "Explicit Control",
-        "Elevate single-span Bezier curve to an explicit degree up to 9");
+        "Specify explicit curve degree (up to 9) and span count (for G2 Curvature/Arc)");
     private readonly Panel _explicitPanel = new();
     private readonly NumericStepper _degreeNum = ControlWindowPrimitives.CreateStepper(
-        1, 9, 1, 0, 52, "Single-span Bezier curve degree [min..9]");
+        1, 9, 1, 0, 50, "Curve degree [min..9]");
+    private readonly Panel _spansHostPanel = new();
+    private readonly NumericStepper _spansNum = ControlWindowPrimitives.CreateStepper(
+        1, 3, 1, 0, 48, "Span count for G2 Curvature/Arc (1 = single-span Bezier; 2 or 3 = multi-span arc core)");
 
     // 4. Trim (Blend-style per-side checkboxes, no TrimType dropdown)
     private readonly CheckBox _trimSide1Check = ControlWindowPrimitives.CreateCheckBox(
@@ -178,13 +218,13 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
 
         _allSteppers =
         [
-            _sizeNum, _bothOffsetNum, _bothCenterRadNum, _formFactorNum,
-            _degreeNum, _combDensityNum, _combScaleNum, _dragSensNum
+            _sizeNum, _bothOffsetNum, _bothCenterRadNum, _formFactorNum, _biasNum, _leadNum, _minRadiusNum,
+            _degreeNum, _spansNum, _combDensityNum, _combScaleNum, _dragSensNum
         ];
 
         _allSpaceControls = new Control[]
         {
-            _explicitControlCheck, _trimSide1Check, _trimSide2Check,
+            _useMinRadiusCheck, _explicitControlCheck, _trimSide1Check, _trimSide2Check,
             _showCombCheck, _showCvHullCheck, _showLabelsCheck, _createHistoryCheck
         }.Concat(_vectorPanel.TrackedSpaceConsumingControls).ToArray();
 
@@ -326,6 +366,35 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
         _formFactorPanel.Content = ControlWindowPrimitives.MakeSliderRow("Form Fact.", _formFactorSlider, _formFactorNum, 62);
         stack.Items.Add(_formFactorPanel);
 
+        _biasPanel.Content = ControlWindowPrimitives.MakeSliderRow("Bias", _biasSlider, _biasNum, 62);
+        stack.Items.Add(_biasPanel);
+
+        _leadPanel.Content = ControlWindowPrimitives.MakeSliderRow("Lead", _leadSlider, _leadNum, 62);
+        stack.Items.Add(_leadPanel);
+
+        _minRadiusPanel.Content = new StackLayout
+        {
+            Orientation = Orientation.Vertical,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Spacing = 2,
+            Padding = new Padding(2, 1, 0, 1),
+            Items =
+            {
+                new TableLayout
+                {
+                    Spacing = new Size(4, 0),
+                    Rows =
+                    {
+                        new TableRow(
+                            new TableCell(_useMinRadiusCheck, true),
+                            new TableCell(_minRadiusNum, false))
+                    }
+                },
+                _minRadiusStatusLabel
+            }
+        };
+        stack.Items.Add(_minRadiusPanel);
+
         // 2. Fillet Plane
         stack.Items.Add(ControlWindowPrimitives.MakeSectionHeader("Fillet Plane"));
         stack.Items.Add(ControlWindowPrimitives.MakeLabeledRow("Plane Mode", _planeMode, 74));
@@ -346,6 +415,16 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
         // 3. Explicit Control
         stack.Items.Add(ControlWindowPrimitives.MakeSectionHeader("Explicit Control"));
         stack.Items.Add(_explicitControlCheck);
+        _spansHostPanel.Content = new TableLayout
+        {
+            Spacing = new Size(4, 0),
+            Rows =
+            {
+                new TableRow(
+                    new TableCell(ControlWindowPrimitives.MakeLeftLabel("Spans", 38), false),
+                    new TableCell(_spansNum, false))
+            }
+        };
         _explicitPanel.Content = new TableLayout
         {
             Spacing = new Size(4, 0),
@@ -353,9 +432,10 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
             Rows =
             {
                 new TableRow(
-                    new TableCell(ControlWindowPrimitives.MakeLeftLabel("Degree", 52), false),
+                    new TableCell(ControlWindowPrimitives.MakeLeftLabel("Degree", 46), false),
                     new TableCell(_degreeNum, false),
-                    new TableCell(null, true))
+                    new TableCell(null, true),
+                    new TableCell(_spansHostPanel, false))
             }
         };
         stack.Items.Add(_explicitPanel);
@@ -438,6 +518,7 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
         _sectionType.SelectedIndexChanged += (_, _) =>
         {
             if (_suppressEvents) return;
+            UpdateExplicitSpansBounds(resetToDefault: true);
             ClampDegreeToCurrentMinimum();
             SyncSizeControlFromActiveMode();
             UpdateConditionalVisibility();
@@ -447,6 +528,7 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
         _curvatureSide.SelectedIndexChanged += (_, _) =>
         {
             if (_suppressEvents) return;
+            UpdateExplicitSpansBounds(resetToDefault: false);
             ClampDegreeToCurrentMinimum();
             EmitChanged();
         };
@@ -527,6 +609,16 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
         };
 
         BindLinearSliderAndStepper(_formFactorSlider, _formFactorNum, 100.0);
+        BindLogSliderAndStepper(_biasSlider, _biasNum);
+        BindLogSliderAndStepper(_leadSlider, _leadNum);
+
+        _useMinRadiusCheck.CheckedChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            UpdateConditionalVisibility();
+            EmitChanged();
+        };
+        _minRadiusNum.ValueChanged += (_, _) => EmitStepperChanged();
 
         // Fillet Plane controls
         _planeMode.SelectedIndexChanged += (_, _) =>
@@ -554,11 +646,18 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
         _explicitControlCheck.CheckedChanged += (_, _) =>
         {
             if (_suppressEvents) return;
+            UpdateExplicitSpansBounds(resetToDefault: false);
             ClampDegreeToCurrentMinimum();
             UpdateConditionalVisibility();
             EmitChanged();
         };
         _degreeNum.ValueChanged += (_, _) => EmitStepperChanged();
+        _spansNum.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            ClampDegreeToCurrentMinimum();
+            EmitStepperChanged();
+        };
 
         // Trim checkboxes
         _trimSide1Check.CheckedChanged += (_, _) => EmitChanged();
@@ -604,7 +703,7 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
         var p = _definition.Parameters;
 
         _constructionType.SelectedIndex = System.Math.Clamp((int)p.ConstructionType, 0, 1);
-        _sectionType.SelectedIndex = System.Math.Clamp((int)p.SectionType, 0, 4);
+        _sectionType.SelectedIndex = SectionTypeToIndex(p.SectionType);
         _curvatureSide.SelectedIndex = System.Math.Clamp((int)p.CurvatureSide, 0, 2);
         _specifyMode.SelectedIndex = System.Math.Clamp((int)p.SpecifyMode, 0, 2);
         _chordalType.SelectedIndex = System.Math.Clamp((int)p.ChordalType, 0, 1);
@@ -620,12 +719,22 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
         SyncAdaptiveSlider(_bothCenterRadSlider, _bothCenterRadNum.Value, ref _bothCenterSliderMax);
 
         SetLinearSliderAndStepper(_formFactorSlider, _formFactorNum, p.FormFactor, 100.0);
+        SetLogSliderAndStepper(_biasSlider, _biasNum, p.Bias);
+        SetLogSliderAndStepper(_leadSlider, _leadNum, p.Lead);
+        _useMinRadiusCheck.Checked = p.UseMinimumRadius;
+        _minRadiusNum.Value = System.Math.Clamp(p.MinimumRadius, _minRadiusNum.MinValue, _minRadiusNum.MaxValue);
 
         _planeMode.SelectedIndex = System.Math.Clamp((int)p.PlaneMode, 0, 1);
         _vectorPanel.SetSpec(p.PlaneVector, resolvedPlaneNormal);
         _manipIndicatorLabel.Visible = p.PlaneMode == CurveFilletPlaneMode.Specify && p.IsManipVector;
 
         _explicitControlCheck.Checked = p.ExplicitControl;
+        int defaultSpans = p.DefaultSpans();
+        _spansNum.MinValue = 1;
+        _spansNum.MaxValue = System.Math.Max(1, defaultSpans);
+        _spansNum.Increment = System.Math.Max(1, defaultSpans - 1);
+        _spansNum.Value = p.EffectiveSpans();
+
         int minDeg = p.MinimumDegree();
         _degreeNum.MinValue = minDeg;
         _degreeNum.MaxValue = CurveFilletParameters.MaxExplicitDegree;
@@ -665,6 +774,7 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
             _statusLabel.Text = "Curve Fillet solve failed";
             _diagnosticsLabel.Text = error ?? "Unable to solve Curve Fillet.";
             _effFormFactorLabel.Text = "Eff. FF: —";
+            _minRadiusStatusLabel.Text = "Min R: —";
             return;
         }
 
@@ -672,11 +782,16 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
             _vectorPanel.UpdateResolvedReadout(output.FilletPlaneNormal);
 
         int deg = output.EffectiveDegree;
-        int cvCount = deg + 1;
+        int spans = System.Math.Max(1, output.EffectiveSpans);
+        int cvCount = output.ControlPoints.Length > 0 ? output.ControlPoints.Length : (deg + 1);
+        string spanPrefix = spans > 1 ? $"{spans}-Span" : "Single-Span";
         string centerRText = double.IsFinite(output.MeasuredCenterRadius) && output.MeasuredCenterRadius < 1e7
             ? $"{output.MeasuredCenterRadius:F3}"
             : "∞";
-        _statusLabel.Text = $"Single-Span Deg {deg} ({cvCount} CVs) | Center R: {centerRText} | FF: {output.EffectiveFormFactor:F2}";
+        string minRText = double.IsFinite(output.MeasuredMinRadius) && output.MeasuredMinRadius > 0.0 && output.MeasuredMinRadius < 1e7
+            ? $"{output.MeasuredMinRadius:F3}"
+            : "∞";
+        _statusLabel.Text = $"{spanPrefix} Deg {deg} ({cvCount} CVs) | Center R: {centerRText} | Min R: {minRText}";
 
         _effFormFactorLabel.Text = output.CenterRadiusAchieved
             ? $"Eff. FF: {output.EffectiveFormFactor:F2} (Center R: {centerRText} ✓)"
@@ -690,10 +805,22 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
         if (p.IsBothSpecifyActive && !output.CenterRadiusAchieved)
         {
             string warn = $"Center R {p.CenterRadius:F3} out of reachable range [{output.ReachableMinCenterRadius:F3}..{output.ReachableMaxCenterRadius:F3}]";
+            _minRadiusStatusLabel.Text = $"Measured Min R: {minRText} (at t={output.MeasuredMinRadiusT:F2})";
             _diagnosticsLabel.Text = $"{s1Line}\n{s2Line}\n{warn}";
+        }
+        else if (p.SupportsMinimumRadius && p.UseMinimumRadius)
+        {
+            string minState = output.MinRadiusAchieved
+                ? (output.MinRadiusAdjusted
+                    ? $"Min R: {minRText} ✓ (Auto FF={output.EffectiveFormFactor:F2})"
+                    : $"Min R: {minRText} ✓")
+                : $"Min R: {minRText} < {p.MinimumRadius:F3} ✗ (FF={output.EffectiveFormFactor:F2})";
+            _minRadiusStatusLabel.Text = minState;
+            _diagnosticsLabel.Text = $"{s1Line}\n{s2Line}\n{minState}";
         }
         else
         {
+            _minRadiusStatusLabel.Text = $"Measured Min R: {minRText} (at t={output.MeasuredMinRadiusT:F2})";
             _diagnosticsLabel.Text = $"{s1Line}\n{s2Line}";
         }
     }
@@ -729,21 +856,38 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
             : $"Trimming is disabled because {sideLabel} is a surface edge (only free curves can be trimmed)";
     }
 
+    private static int SectionTypeToIndex(FilletSectionType section)
+    {
+        int idx = Array.IndexOf(SectionTypes, section);
+        return idx >= 0 ? idx : Array.IndexOf(SectionTypes, FilletSectionType.G1Circular);
+    }
+
+    private static FilletSectionType IndexToSectionType(int index) =>
+        SectionTypes[System.Math.Clamp(index, 0, SectionTypes.Length - 1)];
+
     private void UpdateConditionalVisibility()
     {
         var construction = (CurveFilletConstructionType)System.Math.Clamp(_constructionType.SelectedIndex, 0, 1);
-        var section = (FilletSectionType)System.Math.Clamp(_sectionType.SelectedIndex, 0, 4);
+        var section = IndexToSectionType(_sectionType.SelectedIndex);
         var specify = (CurveFilletSpecifyMode)System.Math.Clamp(_specifyMode.SelectedIndex, 0, 2);
         var chordal = (CurveFilletChordalType)System.Math.Clamp(_chordalType.SelectedIndex, 0, 1);
 
-        bool supportsFormFactor = section is FilletSectionType.G1Tangent or FilletSectionType.G2Curvature or FilletSectionType.G3Curvature;
-        bool supportsCurvatureSide = section is FilletSectionType.G2Curvature or FilletSectionType.G3Curvature;
+        var probe = new CurveFilletParameters
+        {
+            ConstructionType = construction,
+            SectionType = section,
+            SpecifyMode = specify
+        };
+        bool supportsFormFactor = probe.SupportsFormFactor;
+        bool supportsCurvatureSide = probe.SupportsCurvatureSide;
+        bool supportsLead = probe.SupportsLead;
+        bool supportsMinRadius = probe.SupportsMinimumRadius;
         bool isRadius = construction == CurveFilletConstructionType.Radius;
-        bool isBoth = isRadius && supportsFormFactor && specify == CurveFilletSpecifyMode.Both;
+        bool isBoth = probe.IsBothSpecifyActive;
 
         _curvatureSidePanel.Visible = supportsCurvatureSide;
 
-        // Specify (Radius + G1T/G2/G3) vs Chordal Type (Chord)
+        // Specify (Radius + G1T/G2/G2Arc/G3) vs Chordal Type (Chord)
         if (isRadius)
         {
             _specifyPanel.Visible = supportsFormFactor;
@@ -764,6 +908,10 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
         _singleSizePanel.Visible = !isBoth;
         _bothSizePanel.Visible = isBoth;
         _formFactorPanel.Visible = supportsFormFactor && !isBoth;
+        _biasPanel.Visible = true;
+        _leadPanel.Visible = supportsLead;
+        _minRadiusPanel.Visible = supportsMinRadius;
+        _minRadiusNum.Enabled = _useMinRadiusCheck.Checked == true;
 
         // Fillet Plane
         bool planeSpecify = _planeMode.SelectedIndex == (int)CurveFilletPlaneMode.Specify;
@@ -772,6 +920,7 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
 
         // Explicit Control
         _explicitPanel.Visible = _explicitControlCheck.Checked == true;
+        _spansHostPanel.Visible = section == FilletSectionType.G2CurvatureArc;
 
         // Curvature Comb options
         _combOptionsPanel.Visible = _showCombCheck.Checked == true;
@@ -800,10 +949,10 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
         _suppressEvents = true;
 
         var construction = (CurveFilletConstructionType)System.Math.Clamp(_constructionType.SelectedIndex, 0, 1);
-        var section = (FilletSectionType)System.Math.Clamp(_sectionType.SelectedIndex, 0, 4);
+        var section = IndexToSectionType(_sectionType.SelectedIndex);
         var specify = (CurveFilletSpecifyMode)System.Math.Clamp(_specifyMode.SelectedIndex, 0, 2);
 
-        bool supportsFF = section is FilletSectionType.G1Tangent or FilletSectionType.G2Curvature or FilletSectionType.G3Curvature;
+        bool supportsFF = new CurveFilletParameters { SectionType = section }.SupportsFormFactor;
         double val;
         if (construction == CurveFilletConstructionType.Chord)
             val = _definition.Parameters.ChordLength;
@@ -824,12 +973,45 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
         _suppressEvents = prev;
     }
 
+    private void UpdateExplicitSpansBounds(bool resetToDefault)
+    {
+        var section = IndexToSectionType(_sectionType.SelectedIndex);
+        var curvSide = (FilletCurvatureSides)System.Math.Clamp(_curvatureSide.SelectedIndex, 0, 2);
+        int defaultSpans = new CurveFilletParameters { SectionType = section, CurvatureSide = curvSide }.DefaultSpans();
+
+        bool prev = _suppressEvents;
+        _suppressEvents = true;
+        _spansNum.MinValue = 1;
+        _spansNum.MaxValue = System.Math.Max(1, defaultSpans);
+        _spansNum.Increment = System.Math.Max(1, defaultSpans - 1);
+
+        if (section != FilletSectionType.G2CurvatureArc)
+        {
+            _spansNum.Value = 1;
+        }
+        else if (resetToDefault || _spansNum.Value > 1)
+        {
+            _spansNum.Value = defaultSpans;
+        }
+        else
+        {
+            _spansNum.Value = 1;
+        }
+
+        _suppressEvents = prev;
+    }
+
     private void ClampDegreeToCurrentMinimum()
     {
+        var section = IndexToSectionType(_sectionType.SelectedIndex);
         var tempParams = _definition.Parameters with
         {
-            SectionType = (FilletSectionType)System.Math.Clamp(_sectionType.SelectedIndex, 0, 4),
-            CurvatureSide = (FilletCurvatureSides)System.Math.Clamp(_curvatureSide.SelectedIndex, 0, 2)
+            SectionType = section,
+            CurvatureSide = (FilletCurvatureSides)System.Math.Clamp(_curvatureSide.SelectedIndex, 0, 2),
+            ExplicitControl = _explicitControlCheck.Checked == true,
+            Spans = section == FilletSectionType.G2CurvatureArc
+                ? (int)System.Math.Clamp(System.Math.Round(_spansNum.Value), 1, 3)
+                : 1
         };
         int minDeg = tempParams.MinimumDegree();
 
@@ -881,6 +1063,56 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
             _suppressEvents = false;
             EmitStepperChanged();
         };
+    }
+
+    private void BindLogSliderAndStepper(Slider slider, NumericStepper stepper)
+    {
+        slider.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            stepper.Value = System.Math.Clamp(LogSliderToValue(slider.Value), stepper.MinValue, stepper.MaxValue);
+            _suppressEvents = false;
+            EmitSliderDragging();
+        };
+
+        slider.MouseUp += (_, _) => _sliderSettleGuard.CompleteNow();
+
+        stepper.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            slider.Value = System.Math.Clamp(ValueToLogSlider(stepper.Value), slider.MinValue, slider.MaxValue);
+            _suppressEvents = false;
+            EmitStepperChanged();
+        };
+    }
+
+    private static int ValueToLogSlider(double value)
+    {
+        double clamped = System.Math.Clamp(value, CurveFilletParameters.MinBiasLead, CurveFilletParameters.MaxBiasLead);
+        return (int)System.Math.Clamp(
+            System.Math.Round(100.0 * System.Math.Log(clamped) / System.Math.Log(5.0)),
+            -100,
+            100);
+    }
+
+    private static double LogSliderToValue(int sliderPos)
+    {
+        int clamped = System.Math.Clamp(sliderPos, -100, 100);
+        if (clamped == 0)
+            return 1.0;
+        return System.Math.Clamp(
+            System.Math.Pow(5.0, clamped / 100.0),
+            CurveFilletParameters.MinBiasLead,
+            CurveFilletParameters.MaxBiasLead);
+    }
+
+    private static void SetLogSliderAndStepper(Slider slider, NumericStepper stepper, double value)
+    {
+        double clamped = System.Math.Clamp(value, stepper.MinValue, stepper.MaxValue);
+        stepper.Value = clamped;
+        slider.Value = System.Math.Clamp(ValueToLogSlider(clamped), slider.MinValue, slider.MaxValue);
     }
 
     private static void SetLinearSliderAndStepper(Slider slider, NumericStepper stepper, double value, double scale)
@@ -1003,14 +1235,20 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
     private void SyncDefinitionFromControls()
     {
         var construction = (CurveFilletConstructionType)System.Math.Clamp(_constructionType.SelectedIndex, 0, 1);
-        var section = (FilletSectionType)System.Math.Clamp(_sectionType.SelectedIndex, 0, 4);
+        var section = IndexToSectionType(_sectionType.SelectedIndex);
         var curvSide = (FilletCurvatureSides)System.Math.Clamp(_curvatureSide.SelectedIndex, 0, 2);
         var specify = (CurveFilletSpecifyMode)System.Math.Clamp(_specifyMode.SelectedIndex, 0, 2);
         var chordal = (CurveFilletChordalType)System.Math.Clamp(_chordalType.SelectedIndex, 0, 1);
         var planeMode = (CurveFilletPlaneMode)System.Math.Clamp(_planeMode.SelectedIndex, 0, 1);
 
-        bool supportsFF = section is FilletSectionType.G1Tangent or FilletSectionType.G2Curvature or FilletSectionType.G3Curvature;
-        bool isBoth = construction == CurveFilletConstructionType.Radius && supportsFF && specify == CurveFilletSpecifyMode.Both;
+        var probe = new CurveFilletParameters
+        {
+            ConstructionType = construction,
+            SectionType = section,
+            SpecifyMode = specify
+        };
+        bool supportsFF = probe.SupportsFormFactor;
+        bool isBoth = probe.IsBothSpecifyActive;
 
         double radius = _definition.Parameters.Radius;
         double centerRadius = _definition.Parameters.CenterRadius;
@@ -1034,6 +1272,10 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
             radius = System.Math.Clamp(_sizeNum.Value, 0.01, 100000.0);
         }
 
+        int spans = section == FilletSectionType.G2CurvatureArc
+            ? (int)System.Math.Clamp(System.Math.Round(_spansNum.Value), 1, 3)
+            : 1;
+
         var nextParams = _definition.Parameters with
         {
             ConstructionType = construction,
@@ -1045,10 +1287,15 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
             CenterRadius = centerRadius,
             ChordLength = chordLength,
             FormFactor = System.Math.Clamp(_formFactorNum.Value, CurveFilletParameters.MinFormFactor, CurveFilletParameters.MaxFormFactor),
+            Bias = System.Math.Clamp(_biasNum.Value, CurveFilletParameters.MinBiasLead, CurveFilletParameters.MaxBiasLead),
+            Lead = System.Math.Clamp(_leadNum.Value, CurveFilletParameters.MinBiasLead, CurveFilletParameters.MaxBiasLead),
+            UseMinimumRadius = _useMinRadiusCheck.Checked == true,
+            MinimumRadius = System.Math.Clamp(_minRadiusNum.Value, 0.01, 100000.0),
             PlaneMode = planeMode,
             PlaneVector = _vectorPanel.Spec,
             ExplicitControl = _explicitControlCheck.Checked == true,
-            Degree = (int)System.Math.Clamp(System.Math.Round(_degreeNum.Value), 1, CurveFilletParameters.MaxExplicitDegree)
+            Degree = (int)System.Math.Clamp(System.Math.Round(_degreeNum.Value), 1, CurveFilletParameters.MaxExplicitDegree),
+            Spans = spans
         };
 
         int minDeg = nextParams.MinimumDegree();

@@ -69,11 +69,22 @@ public sealed class RhinoCurveFilletOutput : IDisposable
 
     public CurveContinuityMetrics Metrics => SolveResult.Metrics;
     public int EffectiveDegree => SolveResult.EffectiveDegree;
+    public int EffectiveSpans => SolveResult.EffectiveSpans;
     public double MeasuredCenterRadius => SolveResult.MeasuredCenterRadius;
     public double EffectiveFormFactor => SolveResult.EffectiveFormFactor;
     public bool CenterRadiusAchieved => SolveResult.CenterRadiusAchieved;
     public double ReachableMinCenterRadius => SolveResult.ReachableMinCenterRadius;
     public double ReachableMaxCenterRadius => SolveResult.ReachableMaxCenterRadius;
+    public double MeasuredMinRadius => SolveResult.MeasuredMinRadius;
+    public double MeasuredMinRadiusT => SolveResult.MeasuredMinRadiusT;
+    public Point3d? MeasuredMinRadiusPoint => SolveResult.MeasuredMinRadiusPoint is { } p
+        ? RhinoEdgeSampler.ToPoint3d(p)
+        : null;
+    public Vector3d? MeasuredMinRadiusNormal => SolveResult.MeasuredMinRadiusNormal is { } n
+        ? RhinoEdgeSampler.ToVector3d(n)
+        : null;
+    public bool MinRadiusAdjusted => SolveResult.MinRadiusAdjusted;
+    public bool MinRadiusAchieved => SolveResult.MinRadiusAchieved;
 
     public void Dispose()
     {
@@ -206,7 +217,7 @@ public static class CurveFilletSolveService
                 if (!CurveFilletContactSolver.TrySolveContacts(
                         origCurve1, origCurve2, pick1, pick2, filletPlane,
                         parameters.ConstructionType, parameters.ChordalType, sizeVal, tol,
-                        out contact, out error) || contact is null)
+                        out contact, out error, parameters.Bias) || contact is null)
                 {
                     return false;
                 }
@@ -355,7 +366,7 @@ public static class CurveFilletSolveService
             if (!CurveFilletContactSolver.TrySolveContacts(
                     origCurve1, origCurve2, pick1, pick2, filletPlane,
                     CurveFilletConstructionType.Radius, CurveFilletChordalType.ChordalLength, rOff, tol,
-                    out cSol, out _) || cSol is null)
+                    out cSol, out _, parameters.Bias) || cSol is null)
             {
                 return false;
             }
@@ -509,6 +520,7 @@ public static class CurveFilletSolveService
             {
                 Curve = localBestResult.Curve,
                 EffectiveDegree = localBestResult.EffectiveDegree,
+                EffectiveSpans = localBestResult.EffectiveSpans,
                 Metrics = localBestResult.Metrics,
                 Side1DepartureTangent = localBestResult.Side1DepartureTangent,
                 Side2DepartureTangent = localBestResult.Side2DepartureTangent,
@@ -516,7 +528,13 @@ public static class CurveFilletSolveService
                 MeasuredCenterRadius = localBestResult.MeasuredCenterRadius,
                 CenterRadiusAchieved = false,
                 ReachableMinCenterRadius = localBestResult.ReachableMinCenterRadius,
-                ReachableMaxCenterRadius = localBestResult.ReachableMaxCenterRadius
+                ReachableMaxCenterRadius = localBestResult.ReachableMaxCenterRadius,
+                MeasuredMinRadius = localBestResult.MeasuredMinRadius,
+                MeasuredMinRadiusT = localBestResult.MeasuredMinRadiusT,
+                MeasuredMinRadiusPoint = localBestResult.MeasuredMinRadiusPoint,
+                MeasuredMinRadiusNormal = localBestResult.MeasuredMinRadiusNormal,
+                MinRadiusAdjusted = localBestResult.MinRadiusAdjusted,
+                MinRadiusAchieved = localBestResult.MinRadiusAchieved
             };
         }
 

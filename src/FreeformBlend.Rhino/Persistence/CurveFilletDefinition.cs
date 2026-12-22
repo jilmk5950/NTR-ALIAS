@@ -251,6 +251,10 @@ public sealed class CurveFilletDefinition
         d.Set("CenterRadius", p.CenterRadius);
         d.Set("ChordLength", p.ChordLength);
         d.Set("FormFactor", p.FormFactor);
+        d.Set("Bias", ClampFinite(p.Bias, CurveFilletParameters.MinBiasLead, CurveFilletParameters.MaxBiasLead, 1.0));
+        d.Set("Lead", ClampFinite(p.Lead, CurveFilletParameters.MinBiasLead, CurveFilletParameters.MaxBiasLead, 1.0));
+        d.Set("UseMinimumRadius", p.UseMinimumRadius);
+        d.Set("MinimumRadius", ClampFinite(p.MinimumRadius, 1e-3, 1e6, 2.0));
 
         d.Set("PlaneMode", (int)p.PlaneMode);
         d.Set("PlaneVectorMode", (int)p.PlaneVector.Mode);
@@ -261,6 +265,7 @@ public sealed class CurveFilletDefinition
 
         d.Set("ExplicitControl", p.ExplicitControl);
         d.Set("Degree", p.Degree);
+        d.Set("Spans", System.Math.Clamp(p.Spans, 1, 3));
 
         d.Set("TrimSide1", TrimSide1);
         d.Set("TrimSide2", TrimSide2);
@@ -318,7 +323,7 @@ public sealed class CurveFilletDefinition
             Parameters = new CurveFilletParameters
             {
                 ConstructionType = (CurveFilletConstructionType)System.Math.Clamp(d.GetInteger("ConstructionType", (int)CurveFilletConstructionType.Radius), 0, 1),
-                SectionType = (FilletSectionType)System.Math.Clamp(d.GetInteger("SectionType", (int)FilletSectionType.G1Circular), 0, 4),
+                SectionType = (FilletSectionType)System.Math.Clamp(d.GetInteger("SectionType", (int)FilletSectionType.G1Circular), 0, 5),
                 CurvatureSide = (FilletCurvatureSides)System.Math.Clamp(d.GetInteger("CurvatureSide", (int)FilletCurvatureSides.Both), 0, 2),
                 SpecifyMode = (CurveFilletSpecifyMode)System.Math.Clamp(d.GetInteger("SpecifyMode", (int)CurveFilletSpecifyMode.TangentOffset), 0, 2),
                 ChordalType = (CurveFilletChordalType)System.Math.Clamp(d.GetInteger("ChordalType", (int)CurveFilletChordalType.ChordalLength), 0, 1),
@@ -326,6 +331,10 @@ public sealed class CurveFilletDefinition
                 CenterRadius = ClampFinite(d.GetDouble("CenterRadius", 5.0), 1e-4, 1e6, 5.0),
                 ChordLength = ClampFinite(d.GetDouble("ChordLength", 5.0), 1e-4, 1e6, 5.0),
                 FormFactor = ClampFinite(d.GetDouble("FormFactor", 1.0), CurveFilletParameters.MinFormFactor, CurveFilletParameters.MaxFormFactor, 1.0),
+                Bias = ClampFinite(d.GetDouble("Bias", 1.0), CurveFilletParameters.MinBiasLead, CurveFilletParameters.MaxBiasLead, 1.0),
+                Lead = ClampFinite(d.GetDouble("Lead", 1.0), CurveFilletParameters.MinBiasLead, CurveFilletParameters.MaxBiasLead, 1.0),
+                UseMinimumRadius = d.GetBool("UseMinimumRadius", false),
+                MinimumRadius = ClampFinite(d.GetDouble("MinimumRadius", 2.0), 1e-3, 1e6, 2.0),
                 PlaneMode = (CurveFilletPlaneMode)System.Math.Clamp(d.GetInteger("PlaneMode", (int)CurveFilletPlaneMode.Automatic), 0, 1),
                 PlaneVector = new AlignVectorSpec
                 {
@@ -336,7 +345,8 @@ public sealed class CurveFilletDefinition
                 },
                 IsManipVector = d.GetBool("IsManipVector", false),
                 ExplicitControl = d.GetBool("ExplicitControl", false),
-                Degree = System.Math.Clamp(d.GetInteger("Degree", 5), 1, CurveFilletParameters.MaxExplicitDegree)
+                Degree = System.Math.Clamp(d.GetInteger("Degree", 5), 1, CurveFilletParameters.MaxExplicitDegree),
+                Spans = System.Math.Clamp(d.GetInteger("Spans", 1), 1, 3)
             }
         };
 

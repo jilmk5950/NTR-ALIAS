@@ -173,7 +173,8 @@ public static class CurveFilletContactSolver
         double sizeValue,
         double modelTolerance,
         out CurveFilletContactSolution? solution,
-        out string? error)
+        out string? error,
+        double bias = 1.0)
     {
         solution = null;
         error = null;
@@ -196,10 +197,16 @@ public static class CurveFilletContactSolver
             return false;
         }
 
+        double clampedBias = System.Math.Clamp(double.IsFinite(bias) ? bias : 1.0, 0.20, 5.00);
+        bool hasBias = System.Math.Abs(clampedBias - 1.0) > 1e-5;
+
         double tol = System.Math.Max(modelTolerance, 1e-6);
         double len1 = origCurve1.GetLength();
         double len2 = origCurve2.GetLength();
-        double extLen = System.Math.Max(sizeValue * 3.5, System.Math.Max(len1, len2) * 0.6);
+        double sizeExt = hasBias
+            ? sizeValue * 3.5 * System.Math.Max(System.Math.Sqrt(clampedBias), 1.0 / System.Math.Sqrt(clampedBias))
+            : sizeValue * 3.5;
+        double extLen = System.Math.Max(sizeExt, System.Math.Max(len1, len2) * 0.6);
 
         Curve? work3d1 = null;
         Curve? work3d2 = null;
@@ -267,53 +274,209 @@ public static class CurveFilletContactSolver
             double t1Sol = t1Seed;
             double t2Sol = t2Seed;
 
-            if (constructionType == CurveFilletConstructionType.Radius)
+            if (!hasBias)
             {
-                solved = SolveNewton2x2(
-                    proj1, proj2, filletPlane,
-                    t1Seed, t2Seed,
-                    (t1, t2) => EvalRadiusResidual(proj1, proj2, filletPlane, t1, t2, s1, s2, rot1, rot2, sizeValue),
-                    System.Math.Max(1e-9 * sizeValue, 1e-9),
-                    out t1Sol, out t2Sol);
-
-                // Fallback seed: try slightly shorter/longer step if the first seed stalled on a tight curve.
-                if (!solved)
+                // Zero-regression path when Bias == 1.0: execute exact symmetric solver untouched.
+                if (constructionType == CurveFilletConstructionType.Radius)
                 {
-                    double[] scales = { 0.5, 1.5, 0.25 };
-                    foreach (double sc in scales)
+                    solved = SolveNewton2x2(
+                        proj1, proj2, filletPlane,
+                        t1Seed, t2Seed,
+                        (t1, t2) => EvalRadiusResidual(proj1, proj2, filletPlane, t1, t2, s1, s2, rot1, rot2, sizeValue),
+                        System.Math.Max(1e-9 * sizeValue, 1e-9),
+                        out t1Sol, out t2Sol);
+
+                    // Fallback seed: try slightly shorter/longer step if the first seed stalled on a tight curve.
+                    if (!solved)
                     {
-                        double aSeed = StepAlongCurve(proj1, t1Q, -s1, d0 * sc);
-                        double bSeed = StepAlongCurve(proj2, t2Q, -s2, d0 * sc);
-                        if (SolveNewton2x2(
-                                proj1, proj2, filletPlane,
-                                aSeed, bSeed,
-                                (t1, t2) => EvalRadiusResidual(proj1, proj2, filletPlane, t1, t2, s1, s2, rot1, rot2, sizeValue),
-                                System.Math.Max(1e-7 * sizeValue, 1e-7),
-                                out t1Sol, out t2Sol))
+                        double[] scales = { 0.5, 1.5, 0.25 };
+                        foreach (double sc in scales)
                         {
-                            solved = true;
-                            break;
+                            double aSeed = StepAlongCurve(proj1, t1Q, -s1, d0 * sc);
+                            double bSeed = StepAlongCurve(proj2, t2Q, -s2, d0 * sc);
+                            if (SolveNewton2x2(
+                                    proj1, proj2, filletPlane,
+                                    aSeed, bSeed,
+                                    (t1, t2) => EvalRadiusResidual(proj1, proj2, filletPlane, t1, t2, s1, s2, rot1, rot2, sizeValue),
+                                    System.Math.Max(1e-7 * sizeValue, 1e-7),
+                                    out t1Sol, out t2Sol))
+                            {
+                                solved = true;
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            else if (chordalType == CurveFilletChordalType.ChordalLength)
-            {
-                solved = SolveNewton2x2(
-                    proj1, proj2, filletPlane,
-                    t1Seed, t2Seed,
-                    (t1, t2) => EvalChordalResidual(proj1, proj2, filletPlane, t1, t2, s1, s2, sizeValue),
-                    System.Math.Max(1e-8 * sizeValue * sizeValue, 1e-9),
-                    out t1Sol, out t2Sol);
+                else if (chordalType == CurveFilletChordalType.ChordalLength)
+                {
+                    solved = SolveNewton2x2(
+                        proj1, proj2, filletPlane,
+                        t1Seed, t2Seed,
+                        (t1, t2) => EvalChordalResidual(proj1, proj2, filletPlane, t1, t2, s1, s2, sizeValue),
+                        System.Math.Max(1e-8 * sizeValue * sizeValue, 1e-9),
+                        out t1Sol, out t2Sol);
+                }
+                else
+                {
+                    solved = SolveNewton2x2(
+                        proj1, proj2, filletPlane,
+                        t1Seed, t2Seed,
+                        (t1, t2) => EvalTangentLengthResidual(proj1, proj2, filletPlane, t1, t2, s1, s2, sizeValue),
+                        System.Math.Max(1e-8 * sizeValue, 1e-9),
+                        out t1Sol, out t2Sol);
+                }
             }
             else
             {
-                solved = SolveNewton2x2(
-                    proj1, proj2, filletPlane,
-                    t1Seed, t2Seed,
-                    (t1, t2) => EvalTangentLengthResidual(proj1, proj2, filletPlane, t1, t2, s1, s2, sizeValue),
-                    System.Math.Max(1e-8 * sizeValue, 1e-9),
-                    out t1Sol, out t2Sol);
+                double biasScale1 = System.Math.Sqrt(clampedBias);
+                double biasScale2 = 1.0 / biasScale1;
+
+                if (constructionType == CurveFilletConstructionType.Radius)
+                {
+                    bool symSolved = SolveNewton2x2(
+                        proj1, proj2, filletPlane,
+                        t1Seed, t2Seed,
+                        (t1, t2) => EvalRadiusResidual(proj1, proj2, filletPlane, t1, t2, s1, s2, rot1, rot2, sizeValue),
+                        System.Math.Max(1e-9 * sizeValue, 1e-9),
+                        out double t1Sym, out double t2Sym);
+
+                    if (!symSolved)
+                    {
+                        double[] scales = { 0.5, 1.5, 0.25 };
+                        foreach (double sc in scales)
+                        {
+                            double aSeed = StepAlongCurve(proj1, t1Q, -s1, d0 * sc);
+                            double bSeed = StepAlongCurve(proj2, t2Q, -s2, d0 * sc);
+                            if (SolveNewton2x2(
+                                    proj1, proj2, filletPlane,
+                                    aSeed, bSeed,
+                                    (t1, t2) => EvalRadiusResidual(proj1, proj2, filletPlane, t1, t2, s1, s2, rot1, rot2, sizeValue),
+                                    System.Math.Max(1e-7 * sizeValue, 1e-7),
+                                    out t1Sym, out t2Sym))
+                            {
+                                symSolved = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (symSolved)
+                    {
+                        Point2d c1Sym = ToPlane2d(filletPlane, proj1.PointAt(t1Sym));
+                        Point2d c2Sym = ToPlane2d(filletPlane, proj2.PointAt(t2Sym));
+                        Vector2d u1Sym = EvalUnitTangent2d(proj1, filletPlane, t1Sym) * s1;
+                        Vector2d u2Sym = EvalUnitTangent2d(proj2, filletPlane, t2Sym) * s2;
+
+                        Point2d qSym;
+                        double arm1;
+                        double arm2;
+                        if (TryIntersectLines2d(c1Sym, u1Sym, c2Sym, u2Sym, out Point2d qInt, out double aSym, out double bSym) &&
+                            aSym > 1e-7 && bSym > 1e-7 && aSym < sizeValue * 1e4 && bSym < sizeValue * 1e4)
+                        {
+                            qSym = qInt;
+                            arm1 = aSym;
+                            arm2 = bSym;
+                        }
+                        else
+                        {
+                            qSym = corner2d;
+                            arm1 = System.Math.Max(qSym.DistanceTo(c1Sym), tol * 5.0);
+                            arm2 = System.Math.Max(qSym.DistanceTo(c2Sym), tol * 5.0);
+                        }
+
+                        double targetD1 = arm1 * biasScale1;
+                        double targetD2 = arm2 * biasScale2;
+                        t1Sol = SolveBiasedArmParameter(proj1, filletPlane, t1Q, t1Sym, s1, qSym, arm1, targetD1, tol);
+                        t2Sol = SolveBiasedArmParameter(proj2, filletPlane, t2Q, t2Sym, s2, qSym, arm2, targetD2, tol);
+                        solved = true;
+                    }
+                    else
+                    {
+                        // Fallback when large radius + bias exceeds symmetric rolling-ball reach: solve biased tangent arms directly.
+                        double len1Target = d0 * biasScale1;
+                        double len2Target = d0 * biasScale2;
+                        double aSeed = StepAlongCurve(proj1, t1Q, -s1, len1Target);
+                        double bSeed = StepAlongCurve(proj2, t2Q, -s2, len2Target);
+                        solved = SolveNewton2x2(
+                            proj1, proj2, filletPlane,
+                            aSeed, bSeed,
+                            (t1, t2) => EvalBiasedTangentLengthResidual(proj1, proj2, filletPlane, corner2d, t1, t2, s1, s2, len1Target, len2Target),
+                            System.Math.Max(1e-8 * sizeValue, 1e-9),
+                            out t1Sol, out t2Sol);
+                    }
+                }
+                else if (chordalType == CurveFilletChordalType.ChordalLength)
+                {
+                    double cos2Alpha = System.Math.Cos(2.0 * System.Math.Clamp(halfAngleRad, 1e-3, 0.5 * System.Math.PI - 1e-3));
+                    double denomSq = System.Math.Max(clampedBias + (1.0 / clampedBias) - 2.0 * cos2Alpha, 1e-6);
+                    double kChord = sizeValue / System.Math.Sqrt(denomSq);
+                    double d1Chord = kChord * biasScale1;
+                    double d2Chord = kChord * biasScale2;
+
+                    double t1BiasSeed = StepAlongCurve(proj1, t1Q, -s1, d1Chord);
+                    double t2BiasSeed = StepAlongCurve(proj2, t2Q, -s2, d2Chord);
+
+                    solved = SolveNewton2x2(
+                        proj1, proj2, filletPlane,
+                        t1BiasSeed, t2BiasSeed,
+                        (t1, t2) => EvalBiasedChordalResidual(proj1, proj2, filletPlane, corner2d, t1, t2, s1, s2, sizeValue, biasScale1, biasScale2),
+                        System.Math.Max(1e-8 * sizeValue, 1e-9),
+                        out t1Sol, out t2Sol);
+
+                    if (!solved)
+                    {
+                        double[] scales = { 0.5, 1.5, 0.25 };
+                        foreach (double sc in scales)
+                        {
+                            double aSeed = StepAlongCurve(proj1, t1Q, -s1, d1Chord * sc);
+                            double bSeed = StepAlongCurve(proj2, t2Q, -s2, d2Chord * sc);
+                            if (SolveNewton2x2(
+                                    proj1, proj2, filletPlane,
+                                    aSeed, bSeed,
+                                    (t1, t2) => EvalBiasedChordalResidual(proj1, proj2, filletPlane, corner2d, t1, t2, s1, s2, sizeValue, biasScale1, biasScale2),
+                                    System.Math.Max(1e-7 * sizeValue, 1e-8),
+                                    out t1Sol, out t2Sol))
+                            {
+                                solved = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    double len1Target = sizeValue * biasScale1;
+                    double len2Target = sizeValue * biasScale2;
+                    double t1BiasSeed = StepAlongCurve(proj1, t1Q, -s1, len1Target);
+                    double t2BiasSeed = StepAlongCurve(proj2, t2Q, -s2, len2Target);
+
+                    solved = SolveNewton2x2(
+                        proj1, proj2, filletPlane,
+                        t1BiasSeed, t2BiasSeed,
+                        (t1, t2) => EvalBiasedTangentLengthResidual(proj1, proj2, filletPlane, corner2d, t1, t2, s1, s2, len1Target, len2Target),
+                        System.Math.Max(1e-8 * sizeValue, 1e-9),
+                        out t1Sol, out t2Sol);
+
+                    if (!solved)
+                    {
+                        double[] scales = { 0.5, 1.5, 0.25 };
+                        foreach (double sc in scales)
+                        {
+                            double aSeed = StepAlongCurve(proj1, t1Q, -s1, len1Target * sc);
+                            double bSeed = StepAlongCurve(proj2, t2Q, -s2, len2Target * sc);
+                            if (SolveNewton2x2(
+                                    proj1, proj2, filletPlane,
+                                    aSeed, bSeed,
+                                    (t1, t2) => EvalBiasedTangentLengthResidual(proj1, proj2, filletPlane, corner2d, t1, t2, s1, s2, len1Target, len2Target),
+                                    System.Math.Max(1e-7 * sizeValue, 1e-8),
+                                    out t1Sol, out t2Sol))
+                            {
+                                solved = true;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
 
             if (!solved)
@@ -584,6 +747,180 @@ public static class CurveFilletContactSolver
             return (1e6, 1e6);
 
         return (a - tangentLength, b - tangentLength);
+    }
+
+    private static (double F1, double F2) EvalBiasedChordalResidual(
+        Curve proj1,
+        Curve proj2,
+        Plane plane,
+        Point2d corner2d,
+        double t1,
+        double t2,
+        double s1,
+        double s2,
+        double chordLength,
+        double biasScale1,
+        double biasScale2)
+    {
+        Point2d c1 = ToPlane2d(plane, proj1.PointAt(t1));
+        Point2d c2 = ToPlane2d(plane, proj2.PointAt(t2));
+        Vector2d u1 = EvalUnitTangent2d(proj1, plane, t1) * s1;
+        Vector2d u2 = EvalUnitTangent2d(proj2, plane, t2) * s2;
+
+        double f1 = c1.DistanceTo(c2) - chordLength;
+        EvalTangentArmDistances(c1, u1, c2, u2, corner2d, out double arm1, out double arm2);
+        double f2 = arm1 * biasScale2 - arm2 * biasScale1;
+        return (f1, f2);
+    }
+
+    private static (double F1, double F2) EvalBiasedTangentLengthResidual(
+        Curve proj1,
+        Curve proj2,
+        Plane plane,
+        Point2d corner2d,
+        double t1,
+        double t2,
+        double s1,
+        double s2,
+        double len1Target,
+        double len2Target)
+    {
+        Point2d c1 = ToPlane2d(plane, proj1.PointAt(t1));
+        Point2d c2 = ToPlane2d(plane, proj2.PointAt(t2));
+        Vector2d u1 = EvalUnitTangent2d(proj1, plane, t1) * s1;
+        Vector2d u2 = EvalUnitTangent2d(proj2, plane, t2) * s2;
+
+        EvalTangentArmDistances(c1, u1, c2, u2, corner2d, out double arm1, out double arm2);
+        return (arm1 - len1Target, arm2 - len2Target);
+    }
+
+    private static void EvalTangentArmDistances(
+        Point2d c1,
+        Vector2d u1,
+        Point2d c2,
+        Vector2d u2,
+        Point2d corner2d,
+        out double arm1,
+        out double arm2)
+    {
+        double aCorner = (corner2d.X - c1.X) * u1.X + (corner2d.Y - c1.Y) * u1.Y;
+        double bCorner = (corner2d.X - c2.X) * u2.X + (corner2d.Y - c2.Y) * u2.Y;
+
+        double det = -u1.X * u2.Y + u1.Y * u2.X;
+        double absDet = System.Math.Abs(det);
+        if (absDet > 1e-4 &&
+            TryIntersectLines2d(c1, u1, c2, u2, out _, out double aInt, out double bInt) &&
+            aInt > 0.0 && bInt > 0.0)
+        {
+            if (absDet >= 1e-2)
+            {
+                arm1 = aInt;
+                arm2 = bInt;
+                return;
+            }
+
+            double w = (absDet - 1e-4) / (1e-2 - 1e-4);
+            arm1 = aCorner + w * (aInt - aCorner);
+            arm2 = bCorner + w * (bInt - bCorner);
+            return;
+        }
+
+        arm1 = aCorner;
+        arm2 = bCorner;
+    }
+
+    private static double SolveBiasedArmParameter(
+        Curve proj,
+        Plane plane,
+        double tCorner,
+        double tSym,
+        double depSign,
+        Point2d qSym,
+        double symDist,
+        double targetDist,
+        double tol)
+    {
+        Interval dom = proj.Domain;
+        bool isClosed = proj.IsClosed;
+        double deltaDist = targetDist - symDist;
+        double stepSign = deltaDist >= 0.0 ? -depSign : depSign;
+        double tArcSeed = StepAlongCurve(proj, tSym, stepSign, System.Math.Abs(deltaDist));
+
+        double tMin = dom.T0;
+        double tMax = dom.T1;
+        if (!isClosed)
+        {
+            // Keep solved parameter strictly on the active (-depSign) side of tCorner so quadrant never flips.
+            if (depSign > 0.0 && tSym < tCorner)
+            {
+                double guard = System.Math.Min(dom.Length * 1e-7, 0.1 * (tCorner - tSym));
+                tMax = System.Math.Max(dom.T0, tCorner - guard);
+            }
+            else if (depSign < 0.0 && tSym > tCorner)
+            {
+                double guard = System.Math.Min(dom.Length * 1e-7, 0.1 * (tSym - tCorner));
+                tMin = System.Math.Min(dom.T1, tCorner + guard);
+            }
+
+            tArcSeed = System.Math.Clamp(tArcSeed, tMin, tMax);
+        }
+
+        double t = tArcSeed;
+        double convTol = System.Math.Max(1e-9 * targetDist, 1e-9);
+        double maxStep = dom.Length * 0.20;
+
+        for (int iter = 0; iter < 16; iter++)
+        {
+            Point2d c = ToPlane2d(plane, proj.PointAt(t));
+            double dist = c.DistanceTo(qSym);
+            double f = dist - targetDist;
+            if (System.Math.Abs(f) <= convTol)
+                return t;
+
+            if (dist <= 1e-12)
+                return tArcSeed;
+
+            Vector3d d3 = proj.DerivativeAt(t, 1) is { Length: >= 2 } ders && ders[1].Length > 1e-12
+                ? ders[1]
+                : proj.TangentAt(t);
+            double cpx = Vector3d.Multiply(d3, plane.XAxis);
+            double cpy = Vector3d.Multiply(d3, plane.YAxis);
+            double speed2d = System.Math.Sqrt(cpx * cpx + cpy * cpy);
+            if (speed2d <= 1e-12)
+                return tArcSeed;
+
+            double df = ((c.X - qSym.X) * cpx + (c.Y - qSym.Y) * cpy) / dist;
+
+            // Moving in -depSign must increase distance from qSym; if the curve curls back inward, keep the arc-stepped seed.
+            if (df * (-depSign) <= 1e-6 * speed2d)
+                return tArcSeed;
+
+            double step = System.Math.Clamp(-f / df, -maxStep, maxStep);
+            double curAbsF = System.Math.Abs(f);
+            double alpha = 1.0;
+            bool accepted = false;
+
+            for (int ls = 0; ls < 10; ls++)
+            {
+                double cand = isClosed
+                    ? WrapOrClamp(t + alpha * step, dom, true)
+                    : System.Math.Clamp(t + alpha * step, tMin, tMax);
+                double candF = ToPlane2d(plane, proj.PointAt(cand)).DistanceTo(qSym) - targetDist;
+                if (double.IsFinite(candF) && System.Math.Abs(candF) < curAbsF)
+                {
+                    t = cand;
+                    accepted = true;
+                    break;
+                }
+                alpha *= 0.5;
+            }
+
+            if (!accepted)
+                break;
+        }
+
+        double finalErr = System.Math.Abs(ToPlane2d(plane, proj.PointAt(t)).DistanceTo(qSym) - targetDist);
+        return finalErr <= System.Math.Max(tol * 2.0, targetDist * 1e-3) ? t : tArcSeed;
     }
 
     private static bool SolveNewton2x2(

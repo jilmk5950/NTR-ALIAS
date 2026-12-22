@@ -670,7 +670,7 @@ public sealed class FreeformBlendPlugin : PlugIn
         def.Parameters = p with
         {
             ConstructionType = (CurveFilletConstructionType)System.Math.Clamp(Settings.GetInteger("CurveFilletPref.ConstructionType", (int)p.ConstructionType), 0, 1),
-            SectionType = (FilletSectionType)System.Math.Clamp(Settings.GetInteger("CurveFilletPref.SectionType", (int)p.SectionType), 0, 4),
+            SectionType = (FilletSectionType)System.Math.Clamp(Settings.GetInteger("CurveFilletPref.SectionType", (int)p.SectionType), 0, 5),
             CurvatureSide = (FilletCurvatureSides)System.Math.Clamp(Settings.GetInteger("CurveFilletPref.CurvatureSide", (int)p.CurvatureSide), 0, 2),
             SpecifyMode = (CurveFilletSpecifyMode)System.Math.Clamp(Settings.GetInteger("CurveFilletPref.SpecifyMode", (int)p.SpecifyMode), 0, 2),
             ChordalType = (CurveFilletChordalType)System.Math.Clamp(Settings.GetInteger("CurveFilletPref.ChordalType", (int)p.ChordalType), 0, 1),
@@ -678,9 +678,14 @@ public sealed class FreeformBlendPlugin : PlugIn
             CenterRadius = System.Math.Clamp(Settings.GetDouble("CurveFilletPref.CenterRadius", p.CenterRadius), 1e-4, 1e6),
             ChordLength = System.Math.Clamp(Settings.GetDouble("CurveFilletPref.ChordLength", p.ChordLength), 1e-4, 1e6),
             FormFactor = System.Math.Clamp(Settings.GetDouble("CurveFilletPref.FormFactor", p.FormFactor), CurveFilletParameters.MinFormFactor, CurveFilletParameters.MaxFormFactor),
+            Bias = System.Math.Clamp(Settings.GetDouble("CurveFilletPref.Bias", p.Bias), CurveFilletParameters.MinBiasLead, CurveFilletParameters.MaxBiasLead),
+            Lead = System.Math.Clamp(Settings.GetDouble("CurveFilletPref.Lead", p.Lead), CurveFilletParameters.MinBiasLead, CurveFilletParameters.MaxBiasLead),
+            UseMinimumRadius = Settings.GetBool("CurveFilletPref.UseMinimumRadius", p.UseMinimumRadius),
+            MinimumRadius = System.Math.Clamp(Settings.GetDouble("CurveFilletPref.MinimumRadius", p.MinimumRadius), 1e-3, 1e6),
             PlaneMode = (CurveFilletPlaneMode)System.Math.Clamp(Settings.GetInteger("CurveFilletPref.PlaneMode", (int)p.PlaneMode), 0, 1),
             ExplicitControl = Settings.GetBool("CurveFilletPref.ExplicitControl", p.ExplicitControl),
-            Degree = System.Math.Clamp(Settings.GetInteger("CurveFilletPref.Degree", p.Degree), 1, CurveFilletParameters.MaxExplicitDegree)
+            Degree = System.Math.Clamp(Settings.GetInteger("CurveFilletPref.Degree", p.Degree), 1, CurveFilletParameters.MaxExplicitDegree),
+            Spans = System.Math.Clamp(Settings.GetInteger("CurveFilletPref.Spans", p.Spans), 1, 3)
         };
     }
 
@@ -720,9 +725,14 @@ public sealed class FreeformBlendPlugin : PlugIn
         Settings.SetDouble("CurveFilletPref.CenterRadius", System.Math.Clamp(p.CenterRadius, 1e-4, 1e6));
         Settings.SetDouble("CurveFilletPref.ChordLength", System.Math.Clamp(p.ChordLength, 1e-4, 1e6));
         Settings.SetDouble("CurveFilletPref.FormFactor", System.Math.Clamp(p.FormFactor, CurveFilletParameters.MinFormFactor, CurveFilletParameters.MaxFormFactor));
+        Settings.SetDouble("CurveFilletPref.Bias", System.Math.Clamp(p.Bias, CurveFilletParameters.MinBiasLead, CurveFilletParameters.MaxBiasLead));
+        Settings.SetDouble("CurveFilletPref.Lead", System.Math.Clamp(p.Lead, CurveFilletParameters.MinBiasLead, CurveFilletParameters.MaxBiasLead));
+        Settings.SetBool("CurveFilletPref.UseMinimumRadius", p.UseMinimumRadius);
+        Settings.SetDouble("CurveFilletPref.MinimumRadius", System.Math.Clamp(p.MinimumRadius, 1e-3, 1e6));
         Settings.SetInteger("CurveFilletPref.PlaneMode", (int)p.PlaneMode);
         Settings.SetBool("CurveFilletPref.ExplicitControl", p.ExplicitControl);
         Settings.SetInteger("CurveFilletPref.Degree", System.Math.Clamp(p.Degree, 1, CurveFilletParameters.MaxExplicitDegree));
+        Settings.SetInteger("CurveFilletPref.Spans", System.Math.Clamp(p.Spans, 1, 3));
     }
 
     /// <summary>

@@ -300,6 +300,9 @@ public sealed class CurveFilletDisplayConduit : DisplayConduit, IDisposable
                 UnionCombPoints(ref bbox, output.Side2CombExtension, scale, maxH);
             }
 
+            if (output.MeasuredMinRadiusPoint is { IsValid: true } minPt)
+                bbox.Union(minPt);
+
             if (bbox.IsValid)
             {
                 bbox.Inflate(System.Math.Max(bbox.Diagonal.Length * 0.12, 1.0));
@@ -403,11 +406,68 @@ public sealed class CurveFilletDisplayConduit : DisplayConduit, IDisposable
             // 3. Fillet Plane 3D Normal Manipulator when PlaneMode == Specify.
             if (def.Parameters.PlaneMode == CurveFilletPlaneMode.Specify)
                 DrawFilletPlaneManipulator(e.Display, vp, def, output);
+
+            // 4. Global Minimum Radius highlight marker (when Curvature Comb is visible or Use Minimum Radius alerts).
+            var p = def.Parameters;
+            bool showMinRAlert = p.SupportsMinimumRadius && p.UseMinimumRadius && (!output.MinRadiusAchieved || output.MinRadiusAdjusted);
+            if ((def.ShowCurvatureComb || showMinRAlert) &&
+                output.MeasuredMinRadiusPoint is { IsValid: true } minPt &&
+                double.IsFinite(output.MeasuredMinRadius) &&
+                output.MeasuredMinRadius < 1e7)
+            {
+                DrawMinRadiusHighlight(e.Display, vp, def, output, minPt);
+            }
         }
         catch
         {
             // Never throw out of Rhino's native DisplayConduit.DrawForeground callback.
         }
+    }
+
+    private static void DrawMinRadiusHighlight(
+        DisplayPipeline display,
+        RhinoViewport vp,
+        CurveFilletDefinition def,
+        RhinoCurveFilletOutput output,
+        Point3d minPt)
+    {
+        if (!minPt.IsValid || !ConduitPrimitives.IsPointInFrontOfNearPlane(vp, minPt))
+            return;
+
+        var p = def.Parameters;
+        bool failedTarget = p.SupportsMinimumRadius && p.UseMinimumRadius && !output.MinRadiusAchieved;
+        bool adjustedTarget = p.SupportsMinimumRadius && p.UseMinimumRadius && output.MinRadiusAdjusted && output.MinRadiusAchieved;
+
+        Color accent = failedTarget
+            ? Color.FromArgb(235, 55, 55)
+            : (adjustedTarget ? Color.FromArgb(255, 155, 30) : Color.FromArgb(255, 205, 45));
+        Color textColor = failedTarget ? Color.White : Color.Black;
+
+        display.DrawPoint(minPt, PointStyle.RoundControlPoint, 9, accent);
+
+        Point3d labelPt = minPt;
+        if (output.MeasuredMinRadiusNormal is { IsValid: true } rawNrm)
+        {
+            Vector3d nrm = rawNrm;
+            if (nrm.Unitize())
+            {
+                double vecLen = ComputeHandleWorldLength(vp, minPt, System.Math.Max(output.MeasuredMinRadius * 0.25, 0.5), 32.0);
+                Point3d tip = minPt + nrm * vecLen;
+                display.DrawLine(minPt, tip, accent, 3);
+                if (ConduitPrimitives.IsPointInFrontOfNearPlane(vp, tip))
+                    display.DrawArrowHead(tip, nrm, accent, 12.0, 0.0);
+                labelPt = tip + nrm * (vecLen * 0.18);
+            }
+        }
+
+        string tag = failedTarget
+            ? $"MinR={output.MeasuredMinRadius:F2} < {p.MinimumRadius:F2} ✗"
+            : (adjustedTarget
+                ? $"MinR={output.MeasuredMinRadius:F2} ✓ (Auto FF)"
+                : $"MinR={output.MeasuredMinRadius:F2} (t={output.MeasuredMinRadiusT:F2})");
+
+        if (ConduitPrimitives.IsPointInFrontOfNearPlane(vp, labelPt))
+            display.DrawDot(labelPt, tag, accent, textColor);
     }
 
     protected override void DrawOverlay(DrawEventArgs e)

@@ -21,8 +21,22 @@ public sealed class BSplineCurveData
 
     public bool IsRational => Weights != null;
     public int Count => ControlPoints.Length;
-    public int Spans => Count - Degree;
+    public int Spans => CountDistinctSpans(Knots, Degree, Count);
     public bool IsSingleSpan => Spans == 1;
+
+    private static int CountDistinctSpans(double[]? knots, int degree, int count)
+    {
+        if (knots is null || knots.Length < count + degree + 1 || count <= degree)
+            return System.Math.Max(1, count - degree);
+
+        int spans = 0;
+        for (int i = degree; i < count; i++)
+        {
+            if (knots[i + 1] - knots[i] > 1e-12)
+                spans++;
+        }
+        return System.Math.Max(1, spans);
+    }
 }
 
 /// <summary>
@@ -478,6 +492,11 @@ public sealed record CurveBlendParameters
 
     public CurveBlendControlMode BlendControl { get; init; } = CurveBlendControlMode.Shape;
     public double FormFactor { get; init; } = 1.0;
+
+    /// <summary>
+    /// Asymmetric Side 1 vs Side 2 boundary hull-weight ratio in [0.20, 5.00] (1.0 = symmetric).
+    /// </summary>
+    public double LeadRatio { get; init; } = 1.0;
 
     public bool LockShapeControls { get; init; } = true;
     public double Side1Shape { get; init; } = 1.0;

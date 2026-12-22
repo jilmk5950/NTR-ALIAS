@@ -38,20 +38,42 @@ public sealed class CurveFilletEditSession : IInteractiveToolSession, IDisposabl
         {
             if (ReferenceEquals(x, y)) return true;
             if (x is null || y is null) return false;
-            return x.Parameters == y.Parameters
+            return AreParametersEqual(x.Parameters, y.Parameters)
                 && System.Math.Abs(x.Side1PickParamT - y.Side1PickParamT) <= 1e-6
                 && System.Math.Abs(x.Side2PickParamT - y.Side2PickParamT) <= 1e-6
                 && x.TrimSide1 == y.TrimSide1
                 && x.TrimSide2 == y.TrimSide2;
         }
 
-        public int GetHashCode(CurveFilletDefinition obj) =>
-            HashCode.Combine(
-                obj.Parameters.ConstructionType,
-                obj.Parameters.SectionType,
-                obj.Parameters.Radius,
-                obj.TrimSide1,
-                obj.TrimSide2);
+        public int GetHashCode(CurveFilletDefinition obj)
+        {
+            var p = obj.Parameters;
+            var hc = new HashCode();
+            hc.Add(p.ConstructionType);
+            hc.Add(p.SectionType);
+            hc.Add(p.Radius);
+            hc.Add(p.Bias);
+            hc.Add(p.Lead);
+            hc.Add(p.Spans);
+            hc.Add(p.UseMinimumRadius);
+            hc.Add(p.MinimumRadius);
+            hc.Add(obj.TrimSide1);
+            hc.Add(obj.TrimSide2);
+            return hc.ToHashCode();
+        }
+
+        private static bool AreParametersEqual(CurveFilletParameters a, CurveFilletParameters b)
+        {
+            if (ReferenceEquals(a, b))
+                return true;
+
+            return a == b
+                && System.Math.Abs(a.Bias - b.Bias) <= 1e-9
+                && System.Math.Abs(a.Lead - b.Lead) <= 1e-9
+                && a.Spans == b.Spans
+                && a.UseMinimumRadius == b.UseMinimumRadius
+                && System.Math.Abs(a.MinimumRadius - b.MinimumRadius) <= 1e-9;
+        }
     }
 
     private readonly RhinoDoc _doc;
@@ -831,13 +853,19 @@ public sealed class CurveFilletEditSession : IInteractiveToolSession, IDisposabl
             return;
 
         var p = _definition.Parameters;
+        int spans = System.Math.Max(1, outp.EffectiveSpans);
+        string spanLabel = spans > 1 ? $"{spans}-Span" : "Single-Span";
+        int cvCount = outp.ControlPoints.Length > 0 ? outp.ControlPoints.Length : (outp.EffectiveDegree + 1);
         string centerR = double.IsFinite(outp.MeasuredCenterRadius) && outp.MeasuredCenterRadius < 1e7
             ? $"{outp.MeasuredCenterRadius:F3}"
             : "inf";
+        string minR = double.IsFinite(outp.MeasuredMinRadius) && outp.MeasuredMinRadius > 0.0 && outp.MeasuredMinRadius < 1e7
+            ? $"{outp.MeasuredMinRadius:F3}"
+            : "inf";
         RhinoApp.WriteLine(
             $"FreeformCurveFillet [{p.ConstructionType} / {p.SectionType}] " +
-            $"Single-Span Deg {outp.EffectiveDegree} ({outp.EffectiveDegree + 1} CVs) | " +
-            $"CenterR={centerR} | FF={outp.EffectiveFormFactor:F2} | " +
+            $"{spanLabel} Deg {outp.EffectiveDegree} ({cvCount} CVs) | " +
+            $"CenterR={centerR} | MinR={minR} | FF={outp.EffectiveFormFactor:F2} | " +
             $"S1(G0={outp.Metrics.Side1.PositionError:F4}, G1={outp.Metrics.Side1.TangentAngleDeg:F3}°) " +
             $"S2(G0={outp.Metrics.Side2.PositionError:F4}, G1={outp.Metrics.Side2.TangentAngleDeg:F3}°)");
     }

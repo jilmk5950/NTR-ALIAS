@@ -1330,7 +1330,7 @@ public static class FilletSectionSolver
         return new[] { b0, b1, b2, b3, b4, b5 };
     }
 
-    private sealed class G2ArcTripleKnotLayout
+    internal sealed class G2ArcTripleKnotLayout
     {
         public required int VDegree { get; init; }
         public required int VCount { get; init; }
@@ -2088,7 +2088,7 @@ public static class FilletSectionSolver
         };
     }
 
-    private static double ComputeSingleGreville(int index, int degree, double[] knots)
+    internal static double ComputeSingleGreville(int index, int degree, double[] knots)
     {
         double sum = 0.0;
         for (int r = 1; r <= degree; r++)
@@ -2096,7 +2096,7 @@ public static class FilletSectionSolver
         return sum / degree;
     }
 
-    private readonly struct G2Arc2DSolution
+    internal readonly struct G2Arc2DSolution
     {
         public required bool Valid { get; init; }
         public required double ArcRadius { get; init; }
@@ -2145,7 +2145,7 @@ public static class FilletSectionSolver
     /// Gauss-Legendre quadrature. Returns the circle center's normal offset <paramref name="hDist"/>
     /// from the parent tangent line, tangent advance <paramref name="xOff"/> from contact point, and shoulder arc length.
     /// </summary>
-    private static void EvaluateClothoidShoulder(
+    internal static void EvaluateClothoidShoulder(
         double radius,
         double alpha,
         double kappaWall,
@@ -2232,7 +2232,7 @@ public static class FilletSectionSolver
         }
     }
 
-    private static G2Arc2DSolution SolveG2Arc2DGeometry(
+    internal static G2Arc2DSolution SolveG2Arc2DGeometry(
         double chord,
         double t1x, double t1y,
         double t2x, double t2y,
@@ -2836,7 +2836,7 @@ public static class FilletSectionSolver
     /// Computes the exact 6x6 change-of-basis matrix mapping a degree-5 Bezier curve M[0..5] on
     /// [vStart, vEnd] to the 6 active B-spline control points B[arcStartCtrl .. arcStartCtrl + 5].
     /// </summary>
-    private static double[,] BuildArcSpanBezierToBSplineMatrix(
+    internal static double[,] BuildArcSpanBezierToBSplineMatrix(
         int vCount,
         int vDeg,
         double[] vKnots,
@@ -2886,7 +2886,7 @@ public static class FilletSectionSolver
     /// - Exact midpoint position on the circle (M(0.5) = A_mid)
     /// - Near-zero tangent acceleration (mu ~= 2 * lambda) and &lt; 0.02% curvature variation up to 90°.
     /// </summary>
-    private static void SolveOptimalDegree5CircularArcParams(double arcAngle, out double lambda, out double mu)
+    internal static void SolveOptimalDegree5CircularArcParams(double arcAngle, out double lambda, out double mu)
     {
         double phi = System.Math.Clamp(arcAngle, 1e-4, System.Math.PI - 0.02);
         double psi = 0.5 * phi;
