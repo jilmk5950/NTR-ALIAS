@@ -24,7 +24,6 @@ namespace FreeformBlend.Rhino.Interaction;
 public sealed class ExtendEditSession : IInteractiveToolSession, IDisposable
 {
     private const long FastDragThrottleMs = 16;
-    private const long AnalysisDragThrottleMs = 55;
 
     private sealed class ExtendParametersComparer : IEqualityComparer<ExtendParameters>
     {
@@ -190,26 +189,6 @@ public sealed class ExtendEditSession : IInteractiveToolSession, IDisposable
                     _conduit.HiddenOriginalObjectIds.Add(helper.LivePreviewId);
             }
         }
-    }
-
-    private bool HasAnyActiveVisualAnalysisMode()
-    {
-        foreach (var helper in _previewHelpers.Values)
-        {
-            if (helper.LivePreviewId != Guid.Empty &&
-                LivePreviewObjectHelper.CaptureActiveAnalysisModes(_doc, helper.LivePreviewId).Count > 0)
-            {
-                return true;
-            }
-        }
-
-        for (int i = 0; i < _solveService.Targets.Count; i++)
-        {
-            if (LivePreviewObjectHelper.CaptureActiveAnalysisModes(_doc, _solveService.Targets[i].ObjectId).Count > 0)
-                return true;
-        }
-
-        return false;
     }
 
     private void RemoveStalePreviewHelpers()
@@ -419,9 +398,7 @@ public sealed class ExtendEditSession : IInteractiveToolSession, IDisposable
 
     private void ApplyThrottledDragUpdate(bool fromViewport)
     {
-        bool needsLiveAnalysis = HasAnyActiveVisualAnalysisMode();
-        long throttleMs = needsLiveAnalysis ? AnalysisDragThrottleMs : FastDragThrottleMs;
-        if (_dragThrottle.ElapsedMilliseconds < throttleMs)
+        if (_dragThrottle.ElapsedMilliseconds < FastDragThrottleMs)
         {
             _pendingReleaseRecompute = true;
             return;
@@ -429,15 +406,15 @@ public sealed class ExtendEditSession : IInteractiveToolSession, IDisposable
 
         _dragThrottle.Restart();
         _isInInteractiveDrag = true;
-        _pendingReleaseRecompute = !needsLiveAnalysis;
+        _pendingReleaseRecompute = true;
 
         if (fromViewport)
             _dialog.SyncDragValuesOnly(_parameters);
 
-        // When no Zebra/EMap/Curvature analysis mode is active, hide the stale live preview Brep
-        // during drag and render the 60fps Conduit shaded mesh instead (zero doc.Objects.Replace overhead).
-        SyncHiddenOriginalIds(alsoHideLivePreviews: !needsLiveAnalysis);
-        Recompute(syncLiveDocument: needsLiveAnalysis);
+        // Always hide the live preview Brep during drag (even with Zebra/EMap active) and render
+        // the lightweight 60fps Conduit shaded mesh; real Brep & analysis meshes sync once on release.
+        SyncHiddenOriginalIds(alsoHideLivePreviews: true);
+        Recompute(syncLiveDocument: false);
     }
 
     private void OnDragCompleted()
