@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
 using FreeformBlend.Core.Align;
+using FreeformBlend.Core.Extend;
 using FreeformBlend.Core.Fillet;
 using FreeformBlend.Core.Models;
 using FreeformBlend.Core.Solver;
@@ -742,6 +743,45 @@ public sealed class FreeformBlendPlugin : PlugIn
     {
         var defaults = new CurveFilletDefinition();
         SaveCurveFilletUserPreferences(defaults, markToolOptionsSaved: false);
+    }
+
+    /// <summary>Reads the persisted Chain Select preference for FreeformExtend.</summary>
+    public bool GetExtendChainSelectPreference() =>
+        Settings.GetBool("ExtendPref.ChainSelect", false);
+
+    /// <summary>
+    /// Reads persisted UI and tool preferences for FreeformExtend (Along Edge).
+    /// </summary>
+    public void ReadExtendPreferences(
+        out ExtendMeasurementMode measurement,
+        out bool chainSelect,
+        out bool interContinuityCheck,
+        out bool showControlPolygon,
+        out double dragSensitivity)
+    {
+        measurement = (ExtendMeasurementMode)System.Math.Clamp(
+            Settings.GetInteger("ExtendPref.Measurement", (int)ExtendMeasurementMode.Distance), 0, 1);
+        chainSelect = Settings.GetBool("ExtendPref.ChainSelect", false);
+        interContinuityCheck = Settings.GetBool("ExtendPref.InterContinuityCheck", false);
+        showControlPolygon = Settings.GetBool("ExtendPref.ShowControlPolygon", false);
+        dragSensitivity = System.Math.Clamp(Settings.GetDouble("ExtendPref.DragSensitivity", 0.0), 0.0, 100.0);
+    }
+
+    /// <summary>
+    /// Persists lightweight UI and tool preferences for FreeformExtend (Along Edge).
+    /// </summary>
+    public void SaveExtendPreferences(
+        ExtendMeasurementMode measurement,
+        bool chainSelect,
+        bool interContinuityCheck,
+        bool showControlPolygon,
+        double dragSensitivity)
+    {
+        Settings.SetInteger("ExtendPref.Measurement", (int)measurement);
+        Settings.SetBool("ExtendPref.ChainSelect", chainSelect);
+        Settings.SetBool("ExtendPref.InterContinuityCheck", interContinuityCheck);
+        Settings.SetBool("ExtendPref.ShowControlPolygon", showControlPolygon);
+        Settings.SetDouble("ExtendPref.DragSensitivity", System.Math.Clamp(dragSensitivity, 0.0, 100.0));
     }
 
     private static FilletSectionType SanitizeFilletSectionType(int raw) =>
