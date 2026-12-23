@@ -472,28 +472,15 @@ public sealed class FilletDisplayConduit : DisplayConduit, IDisposable
             if (output.ContactCurve2 is not null)
                 e.Display.DrawCurve(output.ContactCurve2, Side2YellowColor, 3);
 
-            // 4. Optional CV control hull.
+            // 4. Optional CV control hull (opaque pass with depth testing for unoccluded front CVs;
+            //    a translucent X-ray pass is drawn in DrawOverlay so occluded CVs remain cleanly visible).
             if (def.ShowControlPolygon)
             {
-                if (output.SolveResult.PatchSurfaces is { Count: > 1 } patches)
-                {
-                    foreach (var patch in patches)
-                    {
-                        ConduitPrimitives.DrawControlHull(
-                            e.Display,
-                            patch,
-                            ConduitPrimitives.DefaultHullColor,
-                            ConduitPrimitives.DefaultCvColor);
-                    }
-                }
-                else
-                {
-                    ConduitPrimitives.DrawControlHull(
-                        e.Display,
-                        output.SolveResult.Surface,
-                        ConduitPrimitives.DefaultHullColor,
-                        ConduitPrimitives.DefaultCvColor);
-                }
+                DrawFilletControlHull(
+                    e.Display,
+                    output,
+                    ConduitPrimitives.DefaultHullColor,
+                    ConduitPrimitives.DefaultCvColor);
             }
 
             // 5. Alias 2025.1 Cross-Section Curvature Comb (fillet + parent surface extensions).
@@ -767,6 +754,25 @@ public sealed class FilletDisplayConduit : DisplayConduit, IDisposable
             if (Definition is not { } def || Output is not { } output)
                 return;
 
+            // Translucent X-ray CV control hull pass drawn above shaded surfaces so occluded CVs
+            // stay visible with clear front/back depth distinction, while remaining beneath 2D HUD pills.
+            if (def.ShowControlPolygon)
+            {
+                e.Display.EnableDepthTesting(false);
+                try
+                {
+                    DrawFilletControlHull(
+                        e.Display,
+                        output,
+                        Color.FromArgb(115, ConduitPrimitives.DefaultHullColor),
+                        Color.FromArgb(145, ConduitPrimitives.DefaultCvColor));
+                }
+                finally
+                {
+                    e.Display.EnableDepthTesting(true);
+                }
+            }
+
             if (def.ShowContinuityLabels)
             {
                 DrawSideContinuityPill(e.Display, isSide1: true);
@@ -783,6 +789,23 @@ public sealed class FilletDisplayConduit : DisplayConduit, IDisposable
         catch
         {
             // Never throw out of Rhino's native DisplayConduit.DrawOverlay callback.
+        }
+    }
+
+    private static void DrawFilletControlHull(
+        DisplayPipeline display,
+        RhinoFilletOutput output,
+        Color hullColor,
+        Color cvColor)
+    {
+        if (output.SolveResult.PatchSurfaces is { Count: > 1 } patches)
+        {
+            foreach (var patch in patches)
+                ConduitPrimitives.DrawControlHull(display, patch, hullColor, cvColor);
+        }
+        else
+        {
+            ConduitPrimitives.DrawControlHull(display, output.SolveResult.Surface, hullColor, cvColor);
         }
     }
 
