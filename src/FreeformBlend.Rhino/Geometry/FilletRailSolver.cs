@@ -590,7 +590,16 @@ public static class FilletRailSolver
         if (srfInt is not null)
             return srfInt;
 
-        // 4. Final fallback for gapped/non-intersecting surfaces: sample closest-point midline along the longest shared span.
+        // 4. Fallback for wider-gap non-intersecting surfaces: try inward offset intersection first to close the gap,
+        //    then fall back to closest-point midline.
+        if (parameters.ConstructionType != FilletConstructionType.Radius)
+        {
+            double probeOffset = System.Math.Max(nominalSize * 0.7, tol * 20.0);
+            Curve? gapOffInt = TryIntersectOffsetFaceSets(set1, set2, probeOffset, intTol, useExtended: true);
+            if (gapOffInt is not null)
+                return gapOffInt;
+        }
+
         return BuildClosestPointMidlineFallback(set1, set2);
     }
 
@@ -796,6 +805,10 @@ public static class FilletRailSolver
         tStart = curve.Domain.T0;
         tEnd = curve.Domain.T1;
 
+        var faceSamples = SampleSetBoundaryPoints(set);
+        if (faceSamples.Count == 0)
+            return false;
+
         var tVals = new double[probes];
         var valid = new bool[probes];
 
@@ -809,7 +822,7 @@ public static class FilletRailSolver
             Point3d pt = curve.PointAt(t);
             Vector3d tan = curve.TangentAt(t);
             if (!tan.Unitize()) tan = Vector3d.XAxis;
-            valid[i] = IsPointLongitudinallyWithinSet(set, pt, tan, tol);
+            valid[i] = IsPointLongitudinallyWithinSet(faceSamples, pt, tan, tol);
         }
 
         // Find the longest contiguous valid run.
@@ -849,7 +862,7 @@ public static class FilletRailSolver
                 Point3d pt = curve.PointAt(mid);
                 Vector3d tan = curve.TangentAt(mid);
                 if (!tan.Unitize()) tan = Vector3d.XAxis;
-                if (IsPointLongitudinallyWithinSet(set, pt, tan, tol))
+                if (IsPointLongitudinallyWithinSet(faceSamples, pt, tan, tol))
                     hi = mid;
                 else
                     lo = mid;
@@ -869,7 +882,7 @@ public static class FilletRailSolver
                 Point3d pt = curve.PointAt(mid);
                 Vector3d tan = curve.TangentAt(mid);
                 if (!tan.Unitize()) tan = Vector3d.XAxis;
-                if (IsPointLongitudinallyWithinSet(set, pt, tan, tol))
+                if (IsPointLongitudinallyWithinSet(faceSamples, pt, tan, tol))
                     lo = mid;
                 else
                     hi = mid;
@@ -880,78 +893,73 @@ public static class FilletRailSolver
         return tEnd > tStart + 1e-7;
     }
 
+    private static List<(Point3d[] Points, BoundingBox Bounds, double MaxReach)> SampleSetBoundaryPoints(ResolvedFilletFaceSet set)
+    {
+        var list = new List<(Point3d[], BoundingBox, double)>(set.Faces.Count);
+        foreach (var rf in set.Faces)
+        {
+            var pts = new List<Point3d>(68);
+            foreach (int edgeIdx in rf.Face.AdjacentEdges())
+            {
+                if (edgeIdx < 0 || edgeIdx >= rf.SourceBrep.Edges.Count)
+                    continue;
+                BrepEdge edge = rf.SourceBrep.Edges[edgeIdx];
+                const int edgeSamples = 17;
+                for (int k = 0; k < edgeSamples; k++)
+                {
+                    double f = (double)k / (edgeSamples - 1);
+                    double t = edge.Domain.ParameterAt(f);
+                    Point3d p = edge.PointAt(t);
+                    if (p.IsValid)
+                        pts.Add(p);
+                }
+            }
+
+            Point3d mid = rf.Face.PointAt(rf.Face.Domain(0).Mid, rf.Face.Domain(1).Mid);
+            if (mid.IsValid)
+                pts.Add(mid);
+
+            if (pts.Count > 0)
+            {
+                BoundingBox box = rf.WorldBounds;
+                double diag = box.IsValid ? System.Math.Max(box.Diagonal.Length, 1.0) : 10.0;
+                list.Add((pts.ToArray(), box, diag * 1.25));
+            }
+        }
+        return list;
+    }
+
     /// <summary>
-    /// Accurately checks whether <paramref name="pt"/> falls within the longitudinal span of at least one
-    /// face in <paramref name="set"/> along <paramref name="spineTangent"/> (handling gapped surfaces and
-    /// offset rolling-ball spines cleanly without being fooled by UnderlyingSurface.ClosestPoint clamping).
+    /// Accurately checks whether the cross-section plane <c>(pt, spineTangent)</c> intersects the longitudinal
+    /// extent of at least one real BrepFace in the set. Immune to small surface gaps and curved boundary edges.
     /// </summary>
     private static bool IsPointLongitudinallyWithinSet(
-        ResolvedFilletFaceSet set,
+        List<(Point3d[] Points, BoundingBox Bounds, double MaxReach)> faceSamples,
         Point3d pt,
         Vector3d spineTangent,
         double tol)
     {
         double lagTol = System.Math.Max(tol * 15.0, 0.015);
 
-        foreach (var rf in set.Faces)
+        foreach (var (pts, box, maxReach) in faceSamples)
         {
-            if (!rf.ExtendedSurface.ClosestPoint(pt, out double uExt, out double vExt))
-                continue;
-            Point3d pExt = rf.ExtendedSurface.PointAt(uExt, vExt);
-
-            if (!rf.UnderlyingSurface.ClosestPoint(pt, out double uF, out double vF))
+            if (box.IsValid && box.ClosestPoint(pt).DistanceTo(pt) > maxReach)
                 continue;
 
-            Interval uDom = rf.Face.Domain(0);
-            Interval vDom = rf.Face.Domain(1);
-            double uClamp = System.Math.Clamp(uF, uDom.T0, uDom.T1);
-            double vClamp = System.Math.Clamp(vF, vDom.T0, vDom.T1);
-            Point3d pFace = rf.UnderlyingSurface.PointAt(uClamp, vClamp);
-
-            // If pExt continues past the end of the face along spineTangent while pFace clamps at the end boundary,
-            // longitudinalLag will exceed lagTol. Perpendicular offsets (radius or small gaps) have zero lag.
-            double longitudinalLag = System.Math.Abs(Vector3d.Multiply(pExt - pFace, spineTangent));
-            if (longitudinalLag > lagTol)
-                continue;
-
-            // For trimmed faces, also verify the clamped point is not longitudinally past an oblique trim edge.
-            if (rf.Face.IsPointOnFace(uClamp, vClamp) == PointFaceRelation.Exterior)
+            double minSigned = double.MaxValue;
+            double maxSigned = double.MinValue;
+            for (int i = 0; i < pts.Length; i++)
             {
-                Point3d closestEdgePt = FindClosestPointOnFaceEdges(rf, pFace);
-                if (closestEdgePt.IsValid &&
-                    System.Math.Abs(Vector3d.Multiply(pExt - closestEdgePt, spineTangent)) > lagTol)
-                {
-                    continue;
-                }
+                double s = Vector3d.Multiply(pts[i] - pt, spineTangent);
+                if (s < minSigned) minSigned = s;
+                if (s > maxSigned) maxSigned = s;
             }
 
-            return true;
+            if (minSigned <= lagTol && maxSigned >= -lagTol)
+                return true;
         }
 
         return false;
-    }
-
-    private static Point3d FindClosestPointOnFaceEdges(ResolvedFilletFace rf, Point3d query)
-    {
-        Point3d best = Point3d.Unset;
-        double bestDistSq = double.MaxValue;
-        foreach (int edgeIdx in rf.Face.AdjacentEdges())
-        {
-            if (edgeIdx < 0 || edgeIdx >= rf.SourceBrep.Edges.Count)
-                continue;
-            BrepEdge edge = rf.SourceBrep.Edges[edgeIdx];
-            if (edge.ClosestPoint(query, out double t))
-            {
-                Point3d ep = edge.PointAt(t);
-                double dSq = ep.DistanceToSquared(query);
-                if (dSq < bestDistSq)
-                {
-                    bestDistSq = dSq;
-                    best = ep;
-                }
-            }
-        }
-        return best;
     }
 
     private static double ComputeSpineArcDistance(Curve curve, double tA, double tB)
@@ -2125,8 +2133,25 @@ public static class FilletRailSolver
 
         // First locate theoretical corner Q where S1 and S2 meet on the marching plane (rolling ball with R = 0).
         Point3d corner = planeOrigin;
-        if (SolveRollingBallNewton(f1, idx1, u1, v1, f2, idx2, u2, v2,
-                planeOrigin, planeTangent, uNorm, tangentLength, 0.0, tol, out RawStation zeroSt))
+        bool foundCorner = SolveRollingBallNewton(f1, idx1, u1, v1, f2, idx2, u2, v2,
+            planeOrigin, planeTangent, uNorm, tangentLength, 0.0, tol, out RawStation zeroSt);
+        if (!foundCorner)
+        {
+            Point3d p1Init = f1.ExtendedSurface.PointAt(u1, v1);
+            Vector3d n1Init = f1.EvaluateOrientedNormal(u1, v1, useExtended: true);
+            Point3d p2Init = f2.ExtendedSurface.PointAt(u2, v2);
+            Vector3d n2Init = f2.EvaluateOrientedNormal(u2, v2, useExtended: true);
+            Point3d estCorner = ComputeTangentPlaneCorner(p1Init, n1Init, p2Init, n2Init, planeOrigin);
+            corner = estCorner;
+            if (f1.ExtendedSurface.ClosestPoint(estCorner, out double cu1, out double cv1) &&
+                f2.ExtendedSurface.ClosestPoint(estCorner, out double cu2, out double cv2) &&
+                SolveRollingBallNewton(f1, idx1, cu1, cv1, f2, idx2, cu2, cv2,
+                    estCorner, planeTangent, uNorm, tangentLength, 0.0, tol, out zeroSt))
+            {
+                foundCorner = true;
+            }
+        }
+        if (foundCorner)
         {
             corner = 0.5 * (zeroSt.P1 + zeroSt.P2);
             u1 = zeroSt.U1; v1 = zeroSt.V1;
@@ -2208,8 +2233,28 @@ public static class FilletRailSolver
             double du = (-r0 * j11 + r1 * j01) / det;
             double dv = (-j00 * r1 + j10 * r0) / det;
 
-            u = System.Math.Clamp(u + du, uDom.T0, uDom.T1);
-            v = System.Math.Clamp(v + dv, vDom.T0, vDom.T1);
+            double curRes = System.Math.Sqrt(r0 * r0 + r1 * r1);
+            double alpha = 1.0;
+            bool accepted = false;
+            for (int ls = 0; ls < 6; ls++)
+            {
+                double nu = System.Math.Clamp(u + alpha * du, uDom.T0, uDom.T1);
+                double nv = System.Math.Clamp(v + alpha * dv, vDom.T0, vDom.T1);
+                Point3d np = rf.ExtendedSurface.PointAt(nu, nv);
+                Vector3d nd = np - corner;
+                double nr0 = Vector3d.Multiply(nd, planeTangent);
+                double nr1 = nd.Length - targetDist;
+                if (System.Math.Sqrt(nr0 * nr0 + nr1 * nr1) < curRes)
+                {
+                    u = nu;
+                    v = nv;
+                    accepted = true;
+                    break;
+                }
+                alpha *= 0.5;
+            }
+            if (!accepted)
+                break;
         }
     }
 
