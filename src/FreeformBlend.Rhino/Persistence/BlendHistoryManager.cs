@@ -734,10 +734,7 @@ public static class BlendHistoryManager
                 }
             }
 
-            if (trackedEntries.Count == 0)
-                return;
-
-            for (int depth = 0; depth < MaxCascadeDepth && frontier.Count > 0; depth++)
+            for (int depth = 0; trackedEntries.Count > 0 && depth < MaxCascadeDepth && frontier.Count > 0; depth++)
             {
                 var nextFrontier = new HashSet<Guid>();
 
