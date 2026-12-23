@@ -263,63 +263,202 @@ public static class FilletRailSolver
                     return false;
                 }
 
-                // March base stations along activeSpine (warm-starting Center Radius smoothly from station to station).
+                // March base stations along activeSpine.
+                // For open fillets, march outward from the overlap midpoint so station 0 never starts
+                // on a far extended-surface boundary wall or curled extrapolation branch.
                 var marchedStations = new RawStation[nStations];
-                bool hasPrev = false;
-                RawStation prev = default;
-
-                for (int i = 0; i < nStations; i++)
+                if (isClosedLoop)
                 {
-                    double uNorm = (double)i / (nStations - 1);
-                    if (isClosedLoop && i == nStations - 1 && hasPrev)
+                    bool hasPrev = false;
+                    RawStation prev = default;
+
+                    for (int i = 0; i < nStations; i++)
                     {
-                        // Enforce exact periodic closure by repeating station 0 at uNorm = 1.0.
-                        var closure = marchedStations[0];
-                        closure.NormalizedU = 1.0;
-                        marchedStations[i] = closure;
-                        continue;
+                        double uNorm = (double)i / (nStations - 1);
+                        if (i == nStations - 1 && hasPrev)
+                        {
+                            var closure = marchedStations[0];
+                            closure.NormalizedU = 1.0;
+                            marchedStations[i] = closure;
+                            continue;
+                        }
+
+                        if (!activeSpine.NormalizedLengthParameter(uNorm, out double tSpine))
+                            tSpine = activeSpine.Domain.ParameterAt(uNorm);
+
+                        if (!TrySolveStationAtSpineParam(
+                                set1, set2, activeSpine, tSpine, uNorm,
+                                parameters, specify, tol,
+                                variableSizeEvaluator, centerRadiusEvaluator,
+                                hasPrev ? prev : null,
+                                out RawStation solved, out error))
+                        {
+                            return false;
+                        }
+
+                        marchedStations[i] = solved;
+                        prev = solved;
+                        hasPrev = true;
+                    }
+                }
+                else
+                {
+                    var spineParams = new double[nStations];
+                    for (int i = 0; i < nStations; i++)
+                    {
+                        double uNorm = (double)i / (nStations - 1);
+                        if (!activeSpine.NormalizedLengthParameter(uNorm, out double tSp))
+                            tSp = activeSpine.Domain.ParameterAt(uNorm);
+                        spineParams[i] = tSp;
                     }
 
-                    if (!activeSpine.NormalizedLengthParameter(uNorm, out double tSpine))
-                        tSpine = activeSpine.Domain.ParameterAt(uNorm);
-
-                    Point3d planeOrigin = activeSpine.PointAt(tSpine);
-                    Vector3d planeTangent = activeSpine.TangentAt(tSpine);
-                    if (!planeTangent.Unitize())
-                        planeTangent = Vector3d.XAxis;
-
-                    double targetSize = EvalTargetSize(parameters, uNorm, variableSizeEvaluator);
-                    targetSize = System.Math.Max(targetSize, tol * 5.0);
-
-                    if (!TryInitializeStation(
-                            set1, set2, planeOrigin, planeTangent, hasPrev ? prev : null,
-                            out ResolvedFilletFace f1, out int idx1, out double u1, out double v1,
-                            out ResolvedFilletFace f2, out int idx2, out double u2, out double v2))
+                    // Locate the station closest to the midpoint of the shared overlap range [tOverlapStart, tOverlapEnd].
+                    Point3d overlapMidPt = rawExtendedSpine.PointAt(0.5 * (tOverlapStart + tOverlapEnd));
+                    int midIdx = nStations / 2;
+                    double bestMidDist = double.MaxValue;
+                    for (int i = 0; i < nStations; i++)
                     {
-                        error = $"Failed to project guide station {i} onto input surface sets.";
+                        double d = activeSpine.PointAt(spineParams[i]).DistanceTo(overlapMidPt);
+                        if (d < bestMidDist)
+                        {
+                            bestMidDist = d;
+                            midIdx = i;
+                        }
+                    }
+
+                    // Map overlap endpoints into activeSpine parameter space so we know which stations lie in outer extension zones.
+                    double tActOverlapStart = activeSpine.Domain.T0;
+                    double tActOverlapEnd = activeSpine.Domain.T1;
+                    if (activeSpine.ClosestPoint(rawExtendedSpine.PointAt(tOverlapStart), out double tOs))
+                        tActOverlapStart = tOs;
+                    if (activeSpine.ClosestPoint(rawExtendedSpine.PointAt(tOverlapEnd), out double tOe))
+                        tActOverlapEnd = tOe;
+                    if (tActOverlapStart > tActOverlapEnd)
+                        (tActOverlapStart, tActOverlapEnd) = (tActOverlapEnd, tActOverlapStart);
+                    double overlapParamPad = System.Math.Max(activeSpine.Domain.Length * 0.01, 1e-6);
+
+                    if (!TrySolveStationAtSpineParam(
+                            set1, set2, activeSpine, spineParams[midIdx], (double)midIdx / (nStations - 1),
+                            parameters, specify, tol,
+                            variableSizeEvaluator, centerRadiusEvaluator,
+                            prev: null,
+                            out RawStation midSolved, out error))
+                    {
                         return false;
                     }
 
-                    double? prevEffRadius = hasPrev ? prev.EffectiveRadius : null;
-                    bool ok = SolveSingleStation(
-                        set1, set2,
-                        f1, idx1, u1, v1,
-                        f2, idx2, u2, v2,
-                        planeOrigin, planeTangent,
-                        uNorm, targetSize, parameters, specify, tol,
-                        centerRadiusEvaluator,
-                        prevEffRadius,
-                        out RawStation solved);
+                    marchedStations[midIdx] = midSolved;
+                    int validLo = midIdx;
+                    int validHi = midIdx;
 
-                    if (!ok)
+                    // March forward from midIdx to nStations - 1.
+                    for (int i = midIdx + 1; i < nStations; i++)
                     {
-                        error = $"Fillet rail solver failed to converge at station u={uNorm:F2} (size={targetSize:F3}). Try a smaller size or flip quadrant normals.";
-                        return false;
+                        double uNorm = (double)i / (nStations - 1);
+                        bool ok = TrySolveStationAtSpineParam(
+                            set1, set2, activeSpine, spineParams[i], uNorm,
+                            parameters, specify, tol,
+                            variableSizeEvaluator, centerRadiusEvaluator,
+                            marchedStations[i - 1],
+                            out RawStation solved, out string? stepErr);
+
+                        if (!ok)
+                        {
+                            // Retry cold-start once before giving up.
+                            ok = TrySolveStationAtSpineParam(
+                                set1, set2, activeSpine, spineParams[i], uNorm,
+                                parameters, specify, tol,
+                                variableSizeEvaluator, centerRadiusEvaluator,
+                                prev: null,
+                                out solved, out stepErr);
+                        }
+
+                        if (!ok)
+                        {
+                            // If we are already beyond the real shared overlap (in an outer extension probe zone),
+                            // stop gracefully at the last converged station instead of failing the entire fillet.
+                            if (spineParams[i] > tActOverlapEnd - overlapParamPad)
+                                break;
+
+                            error = stepErr;
+                            return false;
+                        }
+
+                        marchedStations[i] = solved;
+                        validHi = i;
                     }
 
-                    marchedStations[i] = solved;
-                    prev = solved;
-                    hasPrev = true;
+                    // March backward from midIdx to 0.
+                    for (int i = midIdx - 1; i >= 0; i--)
+                    {
+                        double uNorm = (double)i / (nStations - 1);
+                        bool ok = TrySolveStationAtSpineParam(
+                            set1, set2, activeSpine, spineParams[i], uNorm,
+                            parameters, specify, tol,
+                            variableSizeEvaluator, centerRadiusEvaluator,
+                            marchedStations[i + 1],
+                            out RawStation solved, out string? stepErr);
+
+                        if (!ok)
+                        {
+                            ok = TrySolveStationAtSpineParam(
+                                set1, set2, activeSpine, spineParams[i], uNorm,
+                                parameters, specify, tol,
+                                variableSizeEvaluator, centerRadiusEvaluator,
+                                prev: null,
+                                out solved, out stepErr);
+                        }
+
+                        if (!ok)
+                        {
+                            if (spineParams[i] < tActOverlapStart + overlapParamPad)
+                                break;
+
+                            error = stepErr;
+                            return false;
+                        }
+
+                        marchedStations[i] = solved;
+                        validLo = i;
+                    }
+
+                    // If outer extension stations were clipped at an extended-surface domain wall,
+                    // trim activeSpine and compact marchedStations to the converged sub-range [validLo, validHi].
+                    if (validLo > 0 || validHi < nStations - 1)
+                    {
+                        if (validHi - validLo < 4)
+                        {
+                            error = "Fillet rail solver converged on too few stations along the active range.";
+                            return false;
+                        }
+
+                        Curve? trimmedActive = activeSpine.Trim(spineParams[validLo], spineParams[validHi]);
+                        if (trimmedActive is not null && trimmedActive.IsValid && trimmedActive.GetLength() > tol)
+                        {
+                            activeSpine.Dispose();
+                            activeSpine = trimmedActive;
+                        }
+
+                        var validSlice = new RawStation[validHi - validLo + 1];
+                        for (int k = 0; k < validSlice.Length; k++)
+                        {
+                            var st = marchedStations[validLo + k];
+                            st.NormalizedU = (double)k / (validSlice.Length - 1);
+                            validSlice[k] = st;
+                        }
+
+                        var compacted = new RawStation[nStations];
+                        for (int i = 0; i < nStations; i++)
+                        {
+                            double u = (double)i / (nStations - 1);
+                            SampleRailSide(validSlice, u, isSide1: true, out ResolvedFilletFace rf1, out int idx1, out double u1, out double v1, out Point3d p1, out Vector3d n1, out double ts1);
+                            SampleRailSide(validSlice, u, isSide1: false, out ResolvedFilletFace rf2, out int idx2, out double u2, out double v2, out Point3d p2, out Vector3d n2, out double ts2);
+                            double effR = EstimateEffectiveRadiusFromContacts(p1, n1, p2, n2, out Point3d center);
+                            Point3d spinePt = ComputeTangentPlaneCorner(p1, n1, p2, n2, 0.5 * (p1 + p2));
+                            compacted[i] = PackStation(rf1, idx1, u1, v1, p1, n1, rf2, idx2, u2, v2, p2, n2, spinePt, center, u, 0.5 * (ts1 + ts2), effR);
+                        }
+                        marchedStations = compacted;
+                    }
                 }
 
                 // Apply Start / End rail range control for open fillets (closed loops skip open-end flow control).
@@ -336,6 +475,7 @@ public static class FilletRailSolver
                         t1Start, t1End,
                         t2Start, t2End,
                         tExtendStart, tExtendEnd,
+                        extMarginWorld,
                         parameters.ModifyRange && r0 > 1e-4,
                         parameters.ModifyRange && r1 < 1.0 - 1e-4,
                         tol);
@@ -1012,6 +1152,7 @@ public static class FilletRailSolver
         double t1Start, double t1End,
         double t2Start, double t2End,
         double tExtendStart, double tExtendEnd,
+        double extMarginWorld,
         bool startRangeTrimmed,
         bool endRangeTrimmed,
         double tol)
@@ -1020,14 +1161,15 @@ public static class FilletRailSolver
         if (n < 2)
             return marched;
 
+        double activeLen = System.Math.Max(activeSpine.GetLength(), 1e-6);
+
         double MapSpineParamToFraction(double tRaw)
         {
             Point3d pt = rawExtendedSpine.PointAt(System.Math.Clamp(tRaw, rawExtendedSpine.Domain.T0, rawExtendedSpine.Domain.T1));
             if (activeSpine.ClosestPoint(pt, out double tAct))
             {
-                double total = System.Math.Max(activeSpine.GetLength(), 1e-6);
                 double partial = ComputeSpineArcDistance(activeSpine, activeSpine.Domain.T0, tAct);
-                return System.Math.Clamp(partial / total, 0.0, 1.0);
+                return System.Math.Clamp(partial / activeLen, 0.0, 1.0);
             }
             return 0.0;
         }
@@ -1043,8 +1185,14 @@ public static class FilletRailSolver
         double f1End = endRangeTrimmed ? 1.0 : FindRailFaceBoundaryFraction(marched, set1, isSide1: true, isStart: false, MapSpineParamToFraction(t1End), tol);
         double f2End = endRangeTrimmed ? 1.0 : FindRailFaceBoundaryFraction(marched, set2, isSide1: false, isStart: false, MapSpineParamToFraction(t2End), tol);
 
-        ComputeEndRailFractions(startFlow, isStart: true, fOverlap0, fExt0, f1Start, f2Start, out double s1Start, out double s2Start);
-        ComputeEndRailFractions(endFlow, isStart: false, fOverlap1, fExt1, f1End, f2End, out double s1End, out double s2End);
+        // Compute contact-rail-based Extend targets so oblique corners far from the contact rails
+        // cannot drag Extend far beyond both surfaces into empty space.
+        double extMarginFrac = System.Math.Clamp(extMarginWorld / activeLen, 0.0, 0.45);
+        double fRailExt0 = ComputeRailExtendFraction(isStart: true, f1Start, f2Start, fExt0, extMarginFrac);
+        double fRailExt1 = ComputeRailExtendFraction(isStart: false, f1End, f2End, fExt1, extMarginFrac);
+
+        ComputeEndRailFractions(startFlow, isStart: true, fOverlap0, fRailExt0, f1Start, f2Start, out double s1Start, out double s2Start);
+        ComputeEndRailFractions(endFlow, isStart: false, fOverlap1, fRailExt1, f1End, f2End, out double s1End, out double s2End);
 
         // Enforce valid strictly increasing intervals on both rails.
         if (s1End <= s1Start + 0.02) { s1Start = 0.0; s1End = 1.0; }
@@ -1077,6 +1225,38 @@ public static class FilletRailSolver
         }
 
         return result;
+    }
+
+    private static double ComputeRailExtendFraction(
+        bool isStart,
+        double f1Boundary,
+        double f2Boundary,
+        double fallbackSpineExt,
+        double extMarginFrac)
+    {
+        double fLonger = isStart
+            ? System.Math.Min(f1Boundary, f2Boundary)
+            : System.Math.Max(f1Boundary, f2Boundary);
+        double fShorter = isStart
+            ? System.Math.Max(f1Boundary, f2Boundary)
+            : System.Math.Min(f1Boundary, f2Boundary);
+
+        double staggerFrac = System.Math.Abs(fShorter - fLonger);
+        if (staggerFrac > extMarginFrac * 0.25)
+        {
+            // Staggered contact rails: extend cleanly to the longer side's real boundary.
+            return System.Math.Clamp(fLonger, 0.0, 1.0);
+        }
+
+        // Flush contact rails: extend outward beyond both rails by extMarginFrac (bounded by active spine).
+        double target = isStart
+            ? System.Math.Max(0.0, fLonger - extMarginFrac)
+            : System.Math.Min(1.0, fLonger + extMarginFrac);
+
+        // Preserve fallbackSpineExt when it is already within a reasonable neighborhood of target.
+        if (isStart)
+            return System.Math.Clamp(System.Math.Max(target, fallbackSpineExt), 0.0, fLonger);
+        return System.Math.Clamp(System.Math.Min(target, fallbackSpineExt), fLonger, 1.0);
     }
 
     private static void ComputeEndRailFractions(
@@ -1395,6 +1575,77 @@ public static class FilletRailSolver
         return pts.Count >= 2 ? (Curve.CreateInterpolatedCurve(pts, 3) ?? new PolylineCurve(pts)) : null;
     }
 
+    private static bool TrySolveStationAtSpineParam(
+        ResolvedFilletFaceSet set1,
+        ResolvedFilletFaceSet set2,
+        Curve activeSpine,
+        double tSpine,
+        double uNorm,
+        FilletParameters parameters,
+        FilletSpecifyMode specify,
+        double tol,
+        Func<double, double>? variableSizeEvaluator,
+        Func<FilletRailStation, double, double>? centerRadiusEvaluator,
+        RawStation? prev,
+        out RawStation solved,
+        out string? error)
+    {
+        solved = default;
+        error = null;
+
+        Point3d planeOrigin = activeSpine.PointAt(tSpine);
+        Vector3d planeTangent = activeSpine.TangentAt(tSpine);
+        if (!planeTangent.Unitize())
+            planeTangent = Vector3d.XAxis;
+
+        double targetSize = EvalTargetSize(parameters, uNorm, variableSizeEvaluator);
+        targetSize = System.Math.Max(targetSize, tol * 5.0);
+
+        if (!TryInitializeStation(
+                set1, set2, planeOrigin, planeTangent, prev,
+                out ResolvedFilletFace f1, out int idx1, out double u1, out double v1,
+                out ResolvedFilletFace f2, out int idx2, out double u2, out double v2))
+        {
+            error = $"Failed to project guide station u={uNorm:F2} onto input surface sets.";
+            return false;
+        }
+
+        double? prevEffRadius = prev.HasValue ? prev.Value.EffectiveRadius : null;
+        bool ok = SolveSingleStation(
+            set1, set2,
+            f1, idx1, u1, v1,
+            f2, idx2, u2, v2,
+            planeOrigin, planeTangent,
+            uNorm, targetSize, parameters, specify, tol,
+            centerRadiusEvaluator,
+            prevEffRadius,
+            out solved);
+
+        if (!ok && !prev.HasValue &&
+            set1.TryFindClosestFace(planeOrigin, useExtended: false, out var uf1, out int uidx1, out double uu1, out double uv1, out _) && uf1 is not null &&
+            set2.TryFindClosestFace(planeOrigin, useExtended: false, out var uf2, out int uidx2, out double uu2, out double uv2, out _) && uf2 is not null)
+        {
+            // Retry once seeded from the unextended real surfaces to escape curled extended-surface branches.
+            ok = SolveSingleStation(
+                set1, set2,
+                uf1, uidx1, uu1, uv1,
+                uf2, uidx2, uu2, uv2,
+                planeOrigin, planeTangent,
+                uNorm, targetSize, parameters, specify, tol,
+                centerRadiusEvaluator,
+                prevEffRadius,
+                out solved);
+        }
+
+        if (!ok)
+        {
+            error = $"Fillet rail solver failed to converge at station u={uNorm:F2} (size={targetSize:F3}). Try a smaller size or flip quadrant normals.";
+            return false;
+        }
+
+        return true;
+    }
+
     private static bool TryInitializeStation(
         ResolvedFilletFaceSet set1,
         ResolvedFilletFaceSet set2,
@@ -1411,13 +1662,13 @@ public static class FilletRailSolver
             ? prev.Value.P2 + planeTangent * Vector3d.Multiply(planeOrigin - prev.Value.SpinePoint, planeTangent)
             : planeOrigin;
 
-        if (!set1.TryFindClosestFace(seed1, useExtended: true, out var rf1, out idx1, out u1, out v1, out _) || rf1 is null)
+        if (!TryProjectSeedPreferRealBranch(set1, seed1, prev is null, out var rf1, out idx1, out u1, out v1) || rf1 is null)
         {
             f1 = null!; f2 = null!; idx2 = -1; u2 = v2 = 0.0;
             return false;
         }
 
-        if (!set2.TryFindClosestFace(seed2, useExtended: true, out var rf2, out idx2, out u2, out v2, out _) || rf2 is null)
+        if (!TryProjectSeedPreferRealBranch(set2, seed2, prev is null, out var rf2, out idx2, out u2, out v2) || rf2 is null)
         {
             f1 = null!; f2 = null!;
             return false;
@@ -1425,6 +1676,40 @@ public static class FilletRailSolver
 
         f1 = rf1;
         f2 = rf2;
+        return true;
+    }
+
+    private static bool TryProjectSeedPreferRealBranch(
+        ResolvedFilletFaceSet set,
+        Point3d seed,
+        bool isColdStart,
+        out ResolvedFilletFace? face,
+        out int faceIdx,
+        out double u,
+        out double v)
+    {
+        if (!set.TryFindClosestFace(seed, useExtended: true, out face, out faceIdx, out u, out v, out Point3d extPt) || face is null)
+            return false;
+
+        if (isColdStart &&
+            set.TryFindClosestFace(seed, useExtended: false, out var realFace, out int realIdx, out double ru, out double rv, out Point3d realPt) &&
+            realFace is not null)
+        {
+            Vector3d extN = face.EvaluateOrientedNormal(u, v, useExtended: true);
+            Vector3d realN = realFace.EvaluateOrientedNormal(ru, rv, useExtended: false);
+            double dExt = seed.DistanceTo(extPt);
+            double dReal = seed.DistanceTo(realPt);
+
+            // Reject curled far-extrapolated branches whose normal flips relative to the real face at similar distance.
+            if (Vector3d.Multiply(extN, realN) < 0.2 && dReal <= System.Math.Max(dExt * 1.35, dExt + 1.0))
+            {
+                face = realFace;
+                faceIdx = realIdx;
+                u = ru;
+                v = rv;
+            }
+        }
+
         return true;
     }
 
