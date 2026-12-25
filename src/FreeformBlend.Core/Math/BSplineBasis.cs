@@ -36,6 +36,44 @@ public static class BSplineBasis
     }
 
     /// <summary>
+    /// Creates a clamped knot vector on [0, 1] with interior knot multiplicity chosen to preserve exact C2
+    /// inter-patch continuity (multiplicity = degree - 2 for degree >= 4) when decomposed into <paramref name="spans"/>
+    /// single-span Bezier patches, bounded so the total control point count never exceeds <paramref name="maxControlPoints"/>.
+    /// </summary>
+    public static double[] CreateClampedC2BezierKnots(int degree, int spans, int maxControlPoints)
+    {
+        if (degree < 1) throw new ArgumentOutOfRangeException(nameof(degree));
+        if (spans < 1) throw new ArgumentOutOfRangeException(nameof(spans));
+
+        if (spans <= 1 || degree <= 3)
+            return CreateClampedUniformKnots(degree, spans);
+
+        int targetMult = degree - 2;
+        int maxAllowedMult = System.Math.Max(1, (maxControlPoints - degree - 1) / (spans - 1));
+        int mult = System.Math.Clamp(targetMult, 1, maxAllowedMult);
+        if (mult <= 1)
+            return CreateClampedUniformKnots(degree, spans);
+
+        int nCtrl = degree + 1 + (spans - 1) * mult;
+        var knots = new double[nCtrl + degree + 1];
+        for (int i = 0; i <= degree; i++)
+            knots[i] = 0.0;
+
+        int write = degree + 1;
+        for (int s = 1; s < spans; s++)
+        {
+            double val = (double)s / spans;
+            for (int m = 0; m < mult; m++)
+                knots[write++] = val;
+        }
+
+        for (int i = write; i < knots.Length; i++)
+            knots[i] = 1.0;
+
+        return knots;
+    }
+
+    /// <summary>
     /// Finds the knot span index i such that knots[i] <= u < knots[i+1] (clamped at the upper boundary).
     /// </summary>
     public static int FindSpan(int nCtrl, int degree, double[] knots, double u)

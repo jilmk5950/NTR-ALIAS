@@ -128,8 +128,8 @@ public static class SingleSpanBlendSolver
         int bestUDeg = clampedBaseUDeg;
         int bestSpans = clampedMinSpans;
         double bestScore = ComputeNormalizedToleranceScore(refFirst, side1, side2, evalParams, positionTolerance);
-        double prevScore = bestScore;
         int lastFailSpan = clampedMinSpans;
+        int stagnantSteps = 0;
 
         int[] presetProbes = { 2, 4, 8, 12, 16, 24, 32 };
         var probes = new List<int>(presetProbes.Length + 2);
@@ -157,6 +157,7 @@ public static class SingleSpanBlendSolver
                 multiUDeg, span, clampedBaseVDeg, clampedBaseVSpans);
             double candScore = ComputeNormalizedToleranceScore(cand, side1, side2, evalParams, positionTolerance);
 
+            bool improvedMeaningfully = candScore < bestScore * 0.95;
             if (candScore < bestScore)
             {
                 bestScore = candScore;
@@ -195,10 +196,16 @@ public static class SingleSpanBlendSolver
                         multiUDeg, hi, clampedBaseVDeg, clampedBaseVSpans);
             }
 
-            if (candScore >= prevScore * 0.95)
+            // Never bail out early on low span counts (e.g. span=2 on high-turn >180° horseshoe arcs where
+            // error can briefly fluctuate non-monotonically before converging rapidly at 4..16 spans).
+            if (improvedMeaningfully)
+                stagnantSteps = 0;
+            else
+                stagnantSteps++;
+
+            if (span >= 8 && stagnantSteps >= 2 && bestScore <= 5.0)
                 break;
 
-            prevScore = candScore;
             lastFailSpan = span;
         }
 
@@ -241,7 +248,7 @@ public static class SingleSpanBlendSolver
 
             if (target >= ContinuityOrder.G1)
                 ratio = System.Math.Max(ratio, m.MaxTangentAngleDeg / 0.1);
-            if (target >= ContinuityOrder.G2 && m.MaxCurvatureAbsoluteError > 1e-3)
+            if (target >= ContinuityOrder.G2 && m.MaxCurvatureAbsoluteError > 1e-4)
                 ratio = System.Math.Max(ratio, m.MaxCurvatureAliasError / 0.05);
             if (target >= ContinuityOrder.G3)
                 ratio = System.Math.Max(ratio, m.MaxCurvatureRateError / 0.02);
@@ -287,9 +294,6 @@ public static class SingleSpanBlendSolver
         vSpans = System.Math.Clamp(vSpans, 1, MaxExplicitSpans);
 
         int vCount = vDegree + vSpans;
-        int uCount = uDegree + uSpans;
-
-        var uKnots = BSplineBasis.CreateClampedUniformKnots(uDegree, uSpans);
         var vKnots = BSplineBasis.CreateClampedUniformKnots(vDegree, vSpans);
         double[] grevilleV = ComputeGrevilleAbscissae(vCount, vDegree, vKnots);
 
@@ -316,6 +320,28 @@ public static class SingleSpanBlendSolver
         var exactG0Src2 = parameters.UseExactCvToCv ? GetExactG0Source(side2) : null;
         bool exactG0_1 = !exact1 && CanUseExactG0(exactG0Src1, uDegree, uSpans);
         bool exactG0_2 = !exact2 && CanUseExactG0(exactG0Src2, uDegree, uSpans);
+
+        bool useC2BezierUKnots = parameters.ExplicitControl && parameters.BezierSurfaces
+            && uSpans > 1 && uDegree >= 4
+            && !exact1 && !exact2 && !exactG0_1 && !exactG0_2 && !isCustomVsr
+            && side1.UntrimmedStrip is null && side2.UntrimmedStrip is null;
+        var uKnots = useC2BezierUKnots
+            ? BSplineBasis.CreateClampedC2BezierKnots(
+                uDegree, uSpans, System.Math.Max(uDegree + uSpans, (sampleCount * 3) / 4))
+            : BSplineBasis.CreateClampedUniformKnots(uDegree, uSpans);
+        int uCount = uKnots.Length - uDegree - 1;
+
+        // Optimize shared monotone U-parameterization (Joint Hoschek) for explicit non-exact rails so
+        // curves with varying curvature/speed do not waste polynomial DOFs fighting tangential parameterization.
+        EdgeBoundaryInput workSide1 = side1;
+        EdgeBoundaryInput workSide2 = side2;
+        if (parameters.ExplicitControl && !exact1 && !exact2 && !exactG0_1 && !exactG0_2 && !isCustomVsr
+            && side1.UntrimmedStrip is null && side2.UntrimmedStrip is null
+            && sampleCount >= uCount + 4)
+        {
+            double optD3 = ComputeRow0AutoD3Fairing(uDegree, uSpans, uCount);
+            OptimizeJointRailParameters(side1, side2, uDegree, uKnots, optD3, out workSide1, out workSide2);
+        }
 
         // Determine whether each exact side can use exact linear-lambda(u) Bernstein product
         // (requires single-span target UDegree >= parent AlongDegree + 1 and varying scale along U).
@@ -354,10 +380,10 @@ public static class SingleSpanBlendSolver
         double s2EndAng = isCustomVsr ? parameters.CustomSide2EndAngleDeg : 0.0;
 
         Vec3[]? precomputedDir1 = (!exact1 || useFormFactorRatio)
-            ? EdgeAligner.ComputeDepartureDirections(side1, side2, parameters.StartAlign, parameters.EndAlign, parameters.ProjectPlaneNormal, s1StartAng, s1EndAng)
+            ? EdgeAligner.ComputeDepartureDirections(workSide1, workSide2, parameters.StartAlign, parameters.EndAlign, parameters.ProjectPlaneNormal, s1StartAng, s1EndAng)
             : null;
         Vec3[]? precomputedDir2 = (!exact2 || useFormFactorRatio)
-            ? EdgeAligner.ComputeDepartureDirections(side2, side1, parameters.StartAlign, parameters.EndAlign, parameters.ProjectPlaneNormal, s2StartAng, s2EndAng)
+            ? EdgeAligner.ComputeDepartureDirections(workSide2, workSide1, parameters.StartAlign, parameters.EndAlign, parameters.ProjectPlaneNormal, s2StartAng, s2EndAng)
             : null;
 
         // Precompute FormFactor hull lengths at Start, Mid, and End for single-exact / linear-lambda sides.
@@ -433,7 +459,7 @@ public static class SingleSpanBlendSolver
 
             FillDifferentialBoundaryRows(
                 controlPoints, fixedRows,
-                side1, side2, parameters,
+                workSide1, workSide2, parameters,
                 c1, c2, !exact1, !exact2,
                 uDegree, uSpans, uKnots, vCount,
                 grevilleV, b11, b21, b22, b31, b32, b33,
@@ -447,7 +473,7 @@ public static class SingleSpanBlendSolver
         // Step 2: Solve free interior V-rows directly on the CV net (bending-energy fairing + Alias Crown).
         SolveFreeControlNetRows(
             controlPoints, fixedRows, grevilleV, vDegree, vKnots,
-            side1.Samples, side2.Samples, parameters,
+            workSide1.Samples, workSide2.Samples, parameters,
             startConnectPlane, endConnectPlane);
 
         // Snapshot pre-offset CV net so interactive Custom (VSR) CV dragging has zero cumulative drift.
@@ -490,7 +516,7 @@ public static class SingleSpanBlendSolver
             ControlPoints = controlPoints
         };
 
-        var (m1, m2) = ContinuityAnalyzer.Analyze(surface, side1.Samples, side2.Samples);
+        var (m1, m2) = ContinuityAnalyzer.Analyze(surface, workSide1.Samples, workSide2.Samples);
 
         return new BlendSolveResult
         {
@@ -1770,10 +1796,10 @@ public static class SingleSpanBlendSolver
         }
 
         // Never apply D2 fairing regularization to G0 contact rows (0 / last), as shrinking CVs toward the chord breaks G0!
-        // For non-exact high-degree (Deg >= 6) Row 0, apply zero-cubic-bias D3 anti-Runge regularization instead.
+        // For non-exact high-degree single-span Row 0, apply light zero-cubic-bias D3 anti-Runge regularization.
         void FitAndStoreRow(int rowIdx, double rowFairing, double rowAutoD3 = 0.0)
         {
-            var fitted = BSplineBasis.FitCurvePinnedEnds(uParams, rowSamples[rowIdx], uDegree, uSpans, rowFairing, rowAutoD3);
+            var fitted = BSplineBasis.FitCurvePinnedEnds(uParams, rowSamples[rowIdx], uDegree, uKnots, rowFairing, rowAutoD3);
             for (int i = 0; i < uCount; i++)
                 controlPoints[i, rowIdx] = fitted[i];
             fixedRows[rowIdx] = true;
@@ -1782,20 +1808,22 @@ public static class SingleSpanBlendSolver
         int effC1 = c1 >= 3 && !hasB33 ? (hasB22 ? 2 : 1) : (c1 == 2 && !hasB22 ? 1 : c1);
         int effC2 = c2 >= 3 && !hasB33 ? (hasB22 ? 2 : 1) : (c2 == 2 && !hasB22 ? 1 : c2);
 
-        double row0AutoD3 = ComputeRow0AutoD3Fairing(uDegree, uCount);
-        double normalAutoFairing = ComputeNormalAutoFairing(uDegree, uCount);
+        double row0AutoD3 = ComputeRow0AutoD3Fairing(uDegree, uSpans, uCount);
+        double normalAutoFairing = ComputeNormalAutoFairing(uDegree, uSpans, uCount);
         double[] grevilleU = ComputeGrevilleAbscissae(uCount, uDegree, uKnots);
 
-        // Degree-adaptive anti-oscillation fairing floor for Deg >= 5 on non-exact inner rows when using LSQ path.
-        double highDegFloor = uDegree switch
-        {
-            <= 4 => 0.0,
-            5 => 5e-5,
-            6 => 2e-4,
-            7 => 8e-4,
-            8 => 2e-3,
-            _ => 5e-3
-        };
+        // Degree-adaptive anti-oscillation fairing floor for single-span high-degree LSQ fallback only;
+        // multi-span B-splines have local support and must not be penalized when adding degree/spans.
+        double highDegFloor = uSpans > 1
+            ? 0.0
+            : uDegree switch
+            {
+                <= 5 => 0.0,
+                6 => 2e-5,
+                7 => 8e-5,
+                8 => 2e-4,
+                _ => 5e-4
+            };
 
         void SolveNonExactInnerRowsByColumnPrior(
             EdgeBoundaryInput side,
@@ -2680,7 +2708,7 @@ public static class SingleSpanBlendSolver
                 ReMatchSideContinuity(
                     controlPoints, side1, uDegree, uKnots,
                     isSide2: false, c1, b11, b21, b22, b31, b32, b33,
-                    normalFairingWeight: ComputeNormalAutoFairing(uDegree, uCount),
+                    normalFairingWeight: ComputeNormalAutoFairing(uDegree, uSpans, uCount),
                     allowLowDegree3DRelaxation: uDegree <= 5);
             }
 
@@ -2689,7 +2717,7 @@ public static class SingleSpanBlendSolver
                 ReMatchSideContinuity(
                     controlPoints, side2, uDegree, uKnots,
                     isSide2: true, c2, b11, b21, b22, b31, b32, b33,
-                    normalFairingWeight: ComputeNormalAutoFairing(uDegree, uCount),
+                    normalFairingWeight: ComputeNormalAutoFairing(uDegree, uSpans, uCount),
                     allowLowDegree3DRelaxation: uDegree <= 5);
             }
         }
@@ -3088,30 +3116,174 @@ public static class SingleSpanBlendSolver
         return res;
     }
 
-    private static double ComputeRow0AutoD3Fairing(int uDegree, int uCount)
+    private static double ComputeRow0AutoD3Fairing(int uDegree, int uSpans, int uCount)
     {
-        if (uCount < 4 || uDegree <= 6)
+        // Multi-span B-splines have local basis support and do not suffer global polynomial Runge oscillation;
+        // applying D3 regularization on multi-span curves degrades G0 accuracy as degree increases.
+        if (uSpans > 1 || uCount < 4 || uDegree <= 6)
             return 0.0;
 
         return uDegree switch
         {
-            7 => 2e-5,
-            8 => 8e-5,
-            _ => 2.5e-4
+            7 => 1e-6,
+            8 => 3e-6,
+            _ => 8e-6
         };
     }
 
-    private static double ComputeNormalAutoFairing(int uDegree, int uCount)
+    private static double ComputeNormalAutoFairing(int uDegree, int uSpans, int uCount)
     {
-        if (uCount < 3 || uDegree <= 5)
+        if (uSpans > 1 || uCount < 3 || uDegree <= 5)
             return 0.0;
 
         return uDegree switch
         {
-            6 => 5e-5,
-            7 => 1.5e-4,
-            8 => 3e-4,
-            _ => 6e-4
+            6 => 2e-6,
+            7 => 6e-6,
+            8 => 1.5e-5,
+            _ => 3e-5
+        };
+    }
+
+    /// <summary>
+    /// Computes an optimal shared monotone U-parameterization (Joint Hoschek parameter correction)
+    /// for a pair of non-exact contact rails so varying curvature or arc-length speed does not waste
+    /// polynomial degrees of freedom. Only accepts the reparameterization when it strictly lowers
+    /// the worst G0 fitting error across both rails.
+    /// </summary>
+    private static void OptimizeJointRailParameters(
+        EdgeBoundaryInput side1,
+        EdgeBoundaryInput side2,
+        int uDegree,
+        double[] uKnots,
+        double row0AutoD3,
+        out EdgeBoundaryInput optSide1,
+        out EdgeBoundaryInput optSide2)
+    {
+        optSide1 = side1;
+        optSide2 = side2;
+
+        int n = side1.Samples.Length;
+        if (n < 5)
+            return;
+
+        var pts1 = new Vec3[n];
+        var pts2 = new Vec3[n];
+        var baseU = new double[n];
+        for (int i = 0; i < n; i++)
+        {
+            pts1[i] = side1.Samples[i].Position;
+            pts2[i] = side2.Samples[i].Position;
+            baseU[i] = side1.Samples[i].NormalizedU;
+        }
+
+        double EvaluateFitError(double[] uVec, out BSplineCurveData c1, out BSplineCurveData c2)
+        {
+            var cp1 = BSplineBasis.FitCurvePinnedEnds(uVec, pts1, uDegree, uKnots, 0.0, row0AutoD3);
+            var cp2 = BSplineBasis.FitCurvePinnedEnds(uVec, pts2, uDegree, uKnots, 0.0, row0AutoD3);
+            c1 = new BSplineCurveData { Degree = uDegree, Knots = uKnots, ControlPoints = cp1 };
+            c2 = new BSplineCurveData { Degree = uDegree, Knots = uKnots, ControlPoints = cp2 };
+
+            double maxErr = 0.0;
+            for (int i = 0; i < n; i++)
+            {
+                BSplineBasis.EvaluateCurve(c1, uVec[i], out Vec3 q1, out _, out _, out _);
+                BSplineBasis.EvaluateCurve(c2, uVec[i], out Vec3 q2, out _, out _, out _);
+                double e1 = Vec3.Distance(q1, pts1[i]);
+                double e2 = Vec3.Distance(q2, pts2[i]);
+                if (e1 > maxErr) maxErr = e1;
+                if (e2 > maxErr) maxErr = e2;
+            }
+            return maxErr;
+        }
+
+        double baseErr = EvaluateFitError(baseU, out _, out _);
+        if (baseErr <= 1e-6)
+            return;
+
+        // Seed with combined chord-length parameterization of Side 1 and Side 2.
+        var workU = new double[n];
+        double totalChord = 0.0;
+        for (int i = 1; i < n; i++)
+        {
+            totalChord += 0.5 * (Vec3.Distance(pts1[i - 1], pts1[i]) + Vec3.Distance(pts2[i - 1], pts2[i]));
+            workU[i] = totalChord;
+        }
+        if (totalChord <= 1e-9)
+            return;
+        for (int i = 1; i < n - 1; i++)
+            workU[i] /= totalChord;
+        workU[0] = 0.0;
+        workU[n - 1] = 1.0;
+
+        double bestErr = baseErr;
+        double[]? bestU = null;
+
+        const int maxIterations = 6;
+        var nextU = new double[n];
+        for (int iter = 0; iter < maxIterations; iter++)
+        {
+            double err = EvaluateFitError(workU, out var c1, out var c2);
+            if (err < bestErr * 0.995)
+            {
+                bestErr = err;
+                bestU = (double[])workU.Clone();
+                if (bestErr <= 1e-6)
+                    break;
+            }
+
+            if (iter == maxIterations - 1)
+                break;
+
+            nextU[0] = 0.0;
+            nextU[n - 1] = 1.0;
+            for (int i = 1; i < n - 1; i++)
+            {
+                BSplineBasis.EvaluateCurve(c1, workU[i], out Vec3 q1, out Vec3 d1, out _, out _);
+                BSplineBasis.EvaluateCurve(c2, workU[i], out Vec3 q2, out Vec3 d2, out _, out _);
+                Vec3 r1 = pts1[i] - q1;
+                Vec3 r2 = pts2[i] - q2;
+                double den = d1.LengthSquared + d2.LengthSquared;
+                double cand = workU[i];
+                if (den > 1e-12)
+                {
+                    double du = (Vec3.Dot(r1, d1) + Vec3.Dot(r2, d2)) / den;
+                    cand = workU[i] + 0.75 * du;
+                }
+                double lo = 0.5 * (workU[i - 1] + workU[i]);
+                double hi = 0.5 * (workU[i] + workU[i + 1]);
+                nextU[i] = System.Math.Clamp(cand, lo, hi);
+            }
+
+            Array.Copy(nextU, workU, n);
+        }
+
+        if (bestU is null || bestErr >= baseErr * 0.98)
+            return;
+
+        var newS1 = new EdgeSample[n];
+        var newS2 = new EdgeSample[n];
+        for (int i = 0; i < n; i++)
+        {
+            newS1[i] = side1.Samples[i] with { NormalizedU = bestU[i] };
+            newS2[i] = side2.Samples[i] with { NormalizedU = bestU[i] };
+        }
+
+        optSide1 = new EdgeBoundaryInput
+        {
+            Samples = newS1,
+            UntrimmedStrip = side1.UntrimmedStrip,
+            ExactCurve = side1.ExactCurve,
+            AdjacentStartTangent = side1.AdjacentStartTangent,
+            AdjacentEndTangent = side1.AdjacentEndTangent
+        };
+        optSide2 = new EdgeBoundaryInput
+        {
+            Samples = newS2,
+            UntrimmedStrip = side2.UntrimmedStrip,
+            ExactCurve = side2.ExactCurve,
+            AdjacentStartTangent = side2.AdjacentStartTangent,
+            AdjacentEndTangent = side2.AdjacentEndTangent
         };
     }
 

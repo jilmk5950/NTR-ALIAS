@@ -378,6 +378,118 @@ public static class FilletSurfaceSetResolver
     }
 
     /// <summary>
+    /// Computes clean interior 3D anchor points and unified unit surface normals on Set 1 (Pink) and Set 2 (Yellow)
+    /// for interactive pre-solve direction confirmation arrows (handles trimmed holes and multi-face chains safely).
+    /// </summary>
+    public static bool TryComputeDirectionArrowAnchors(
+        RhinoDoc doc,
+        IReadOnlyList<FilletFaceRef> side1,
+        IReadOnlyList<FilletFaceRef> side2,
+        bool flipSide1,
+        bool flipSide2,
+        out Point3d origin1,
+        out Vector3d normal1,
+        out Point3d origin2,
+        out Vector3d normal2,
+        out double arrowWorldHint)
+    {
+        origin1 = Point3d.Unset;
+        normal1 = Vector3d.ZAxis;
+        origin2 = Point3d.Unset;
+        normal2 = Vector3d.ZAxis;
+        arrowWorldHint = 4.0;
+
+        if (doc is null || side1.Count == 0 || side2.Count == 0)
+            return false;
+
+        using var set1 = Resolve(doc, side1, flipNormal: flipSide1, extensionFactor: 0.0);
+        using var set2 = Resolve(doc, side2, flipNormal: flipSide2, extensionFactor: 0.0);
+        if (set1.Faces.Count == 0 || set2.Faces.Count == 0)
+            return false;
+
+        Point3d approxC1 = set1.CombinedBounds.IsValid ? set1.CombinedBounds.Center : ComputeSetCenter(set1, out _);
+        Point3d approxC2 = set2.CombinedBounds.IsValid ? set2.CombinedBounds.Center : ComputeSetCenter(set2, out _);
+
+        bool ok1 = TryFindInteriorSetArrowAnchor(set1, approxC2, out origin1, out normal1);
+        bool ok2 = TryFindInteriorSetArrowAnchor(set2, ok1 ? origin1 : approxC1, out origin2, out normal2);
+
+        BoundingBox combined = set1.CombinedBounds;
+        combined.Union(set2.CombinedBounds);
+        double diag = combined.IsValid ? combined.Diagonal.Length : 20.0;
+        arrowWorldHint = System.Math.Clamp(diag * 0.12, 1.0, 25.0);
+
+        return ok1 && ok2;
+    }
+
+    private static bool TryFindInteriorSetArrowAnchor(
+        ResolvedFilletFaceSet set,
+        Point3d oppositeRefPoint,
+        out Point3d anchor,
+        out Vector3d normal)
+    {
+        anchor = Point3d.Unset;
+        normal = Vector3d.ZAxis;
+
+        if (set.Faces.Count == 0)
+            return false;
+
+        // Collect strictly-interior candidate points across the set (prioritizing the middle face of a chain)
+        // so faces with central trim holes never place the arrow in empty space.
+        int midFaceIdx = set.Faces.Count / 2;
+        double bestScore = double.MaxValue;
+
+        double[] grid = { 0.5, 0.35, 0.65, 0.22, 0.78 };
+        for (int fi = 0; fi < set.Faces.Count; fi++)
+        {
+            var rf = set.Faces[fi];
+            Interval uDom = rf.Face.Domain(0);
+            Interval vDom = rf.Face.Domain(1);
+            double faceOrderPenalty = System.Math.Abs(fi - midFaceIdx) * 0.15;
+
+            foreach (double fu in grid)
+            {
+                double u = uDom.ParameterAt(fu);
+                foreach (double fv in grid)
+                {
+                    double v = vDom.ParameterAt(fv);
+                    if (rf.Face.IsPointOnFace(u, v) != PointFaceRelation.Interior)
+                        continue;
+
+                    Point3d pt = rf.Face.PointAt(u, v);
+                    if (!pt.IsValid)
+                        continue;
+
+                    // Prefer points centered on the face (small radial offset from (0.5, 0.5)) and reasonably close
+                    // to the opposite set without collapsing directly onto a shared intersection edge.
+                    double centerBias = System.Math.Sqrt((fu - 0.5) * (fu - 0.5) + (fv - 0.5) * (fv - 0.5));
+                    double distToOpp = oppositeRefPoint.IsValid ? pt.DistanceTo(oppositeRefPoint) : 0.0;
+                    double diag = rf.WorldBounds.IsValid ? System.Math.Max(rf.WorldBounds.Diagonal.Length, 1.0) : 10.0;
+                    double normDist = distToOpp / diag;
+                    double score = normDist * 0.6 + centerBias * 0.9 + faceOrderPenalty;
+
+                    if (score < bestScore)
+                    {
+                        bestScore = score;
+                        anchor = pt;
+                        normal = rf.EvaluateOrientedNormal(u, v, useExtended: false);
+                    }
+                }
+            }
+        }
+
+        if (anchor.IsValid && normal.Unitize())
+            return true;
+
+        // Fallback to face midpoint if face is very narrow or degenerate.
+        var fallbackFace = set.Faces[midFaceIdx];
+        double mu = fallbackFace.Face.Domain(0).Mid;
+        double mv = fallbackFace.Face.Domain(1).Mid;
+        anchor = fallbackFace.Face.PointAt(mu, mv);
+        normal = fallbackFace.EvaluateOrientedNormal(mu, mv, useExtended: false);
+        return anchor.IsValid && normal.Unitize();
+    }
+
+    /// <summary>
     /// Resolves a list of <see cref="FilletFaceRef"/> into an ordered, normal-unified
     /// <see cref="ResolvedFilletFaceSet"/> with smoothly extended temporary evaluation surfaces.
     /// </summary>

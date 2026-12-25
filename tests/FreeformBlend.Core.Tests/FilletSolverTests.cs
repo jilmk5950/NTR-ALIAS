@@ -2005,4 +2005,235 @@ public sealed class FilletSolverTests
             out var evalPt, out _, out _, out _, out _, out _);
         Assert.True(Vec3.Distance(evalPt, res.MeasuredMinRadiusPoint!.Value) < 1e-9);
     }
+
+    [Theory]
+    [InlineData(FilletSectionType.G1Circular)]
+    [InlineData(FilletSectionType.G1Tangent)]
+    [InlineData(FilletSectionType.G2Curvature)]
+    [InlineData(FilletSectionType.G2CurvatureArc)]
+    [InlineData(FilletSectionType.G3Curvature)]
+    public void HighTurnHorseshoeArc_AutoRefinement_NeverStallsAtSingleSpanAndMeetsTolerance(FilletSectionType sectionType)
+    {
+        // Simulates a 210-degree horseshoe cylinder-to-plane fillet (similar to an elliptical boss/step intersection)
+        // where span=1..2 exhibits huge chord error and non-monotonic early-probe behavior.
+        const int stationCount = 65;
+        const double cylR = 30.0;
+        const double filletR = 8.0;
+        const double sweepRad = 210.0 * System.Math.PI / 180.0;
+        double startAng = -0.5 * sweepRad;
+
+        var stations = new List<FilletRailStation>(stationCount);
+        for (int i = 0; i < stationCount; i++)
+        {
+            double u = (double)i / (stationCount - 1);
+            double theta = startAng + u * sweepRad;
+            double cosT = System.Math.Cos(theta);
+            double sinT = System.Math.Sin(theta);
+
+            // Cylinder of radius cylR along Z (outward normal radial = (cosT, sinT, 0)), meeting plane Z=0 (normal +Z).
+            Vec3 radial = new Vec3(cosT, sinT, 0.0);
+            Vec3 edgeTan = new Vec3(-sinT, cosT, 0.0);
+            Vec3 corner = radial * cylR;
+            Vec3 center = radial * (cylR + filletR) + new Vec3(0.0, 0.0, filletR);
+
+            // Side 1 on cylinder at z = filletR (cross tangent downward -Z into fillet, normal radial outward)
+            Vec3 p1 = radial * cylR + new Vec3(0.0, 0.0, filletR);
+            var s1 = new EdgeSample(
+                NormalizedU: u,
+                Position: p1,
+                EdgeTangent: edgeTan,
+                CrossTangent: new Vec3(0.0, 0.0, -1.0),
+                SurfaceNormal: radial,
+                KappaEE: -1.0 / cylR,
+                KappaEC: 0.0,
+                KappaCC: 0.0,
+                HasSurface: true);
+
+            // Side 2 on plane Z=0 at radius cylR + filletR (cross tangent inward -radial into fillet, normal +Z)
+            Vec3 p2 = radial * (cylR + filletR);
+            var s2 = new EdgeSample(
+                NormalizedU: u,
+                Position: p2,
+                EdgeTangent: edgeTan,
+                CrossTangent: -radial,
+                SurfaceNormal: Vec3.ZAxis,
+                KappaEE: 0.0,
+                KappaEC: 0.0,
+                KappaCC: 0.0,
+                HasSurface: true);
+
+            stations.Add(new FilletRailStation(
+                NormalizedU: u,
+                SpinePoint: corner,
+                CenterPoint: center,
+                TheoreticalCorner: corner,
+                TargetSize: filletR,
+                EffectiveRadius: filletR,
+                OpeningAngleRad: 0.5 * System.Math.PI,
+                Side1Sample: s1,
+                Side2Sample: s2));
+        }
+
+        var res = FilletSectionSolver.Solve(stations, new FilletParameters
+        {
+            SectionType = sectionType,
+            FormFactor = 1.0,
+            StartFlow = EdgeAlignMode.Extend,
+            EndFlow = EdgeAlignMode.Extend
+        }, positionTolerance: 0.001);
+
+        Assert.True(res.EffectiveUSpans >= 4, $"{sectionType} stalled at {res.EffectiveUSpans} U-spans on 210° arc.");
+        Assert.True(res.Side1Metrics.MaxPositionError <= 0.0015, $"{sectionType} S1 G0={res.Side1Metrics.MaxPositionError:F5}");
+        Assert.True(res.Side2Metrics.MaxPositionError <= 0.0015, $"{sectionType} S2 G0={res.Side2Metrics.MaxPositionError:F5}");
+        Assert.True(res.Side1Metrics.MaxTangentAngleDeg <= 0.1, $"{sectionType} S1 G1={res.Side1Metrics.MaxTangentAngleDeg:F3}");
+        Assert.True(res.Side2Metrics.MaxTangentAngleDeg <= 0.1, $"{sectionType} S2 G1={res.Side2Metrics.MaxTangentAngleDeg:F3}");
+    }
+
+    [Theory]
+    [InlineData(FilletSectionType.G2Curvature)]
+    [InlineData(FilletSectionType.G1Circular)]
+    [InlineData(FilletSectionType.G2CurvatureArc)]
+    public void ExplicitControl_HighDegreeAndBezierSurfaces_NeverDegradesWhenRaisingDegreeOrSpans(FilletSectionType sectionType)
+    {
+        // Elliptical horseshoe arc (non-uniform curvature) stressing Explicit Control U-degree 5..9 and Bezier decomposition.
+        const int stationCount = 97;
+        const double rx = 32.0;
+        const double ry = 46.0;
+        const double filletR = 5.0;
+        const double sweepRad = 200.0 * System.Math.PI / 180.0;
+        double startAng = -0.5 * sweepRad;
+
+        var stations = new List<FilletRailStation>(stationCount);
+        for (int i = 0; i < stationCount; i++)
+        {
+            double u = (double)i / (stationCount - 1);
+            double theta = startAng + u * sweepRad;
+            double cosT = System.Math.Cos(theta);
+            double sinT = System.Math.Sin(theta);
+
+            Vec3 corner = new Vec3(rx * cosT, ry * sinT, 0.0);
+            Vec3 dCorner = new Vec3(-rx * sinT, ry * cosT, 0.0);
+            Vec3 edgeTan = dCorner.UnitizeOrDefault(Vec3.YAxis);
+            Vec3 radial = new Vec3(ry * cosT, rx * sinT, 0.0).UnitizeOrDefault(Vec3.XAxis);
+            Vec3 center = corner + radial * filletR + new Vec3(0.0, 0.0, filletR);
+
+            var s1 = new EdgeSample(
+                NormalizedU: u,
+                Position: corner + new Vec3(0.0, 0.0, filletR),
+                EdgeTangent: edgeTan,
+                CrossTangent: new Vec3(0.0, 0.0, -1.0),
+                SurfaceNormal: radial,
+                KappaEE: -1.0 / 35.0,
+                KappaEC: 0.0,
+                KappaCC: 0.0,
+                HasSurface: true);
+
+            var s2 = new EdgeSample(
+                NormalizedU: u,
+                Position: corner + radial * filletR,
+                EdgeTangent: edgeTan,
+                CrossTangent: -radial,
+                SurfaceNormal: Vec3.ZAxis,
+                KappaEE: 0.0,
+                KappaEC: 0.0,
+                KappaCC: 0.0,
+                HasSurface: true);
+
+            stations.Add(new FilletRailStation(
+                NormalizedU: u,
+                SpinePoint: corner,
+                CenterPoint: center,
+                TheoreticalCorner: corner,
+                TargetSize: filletR,
+                EffectiveRadius: filletR,
+                OpeningAngleRad: 0.5 * System.Math.PI,
+                Side1Sample: s1,
+                Side2Sample: s2));
+        }
+
+        // 1. Explicit Control + Bezier Surfaces at U(6/6sp)..U(9/6sp) must achieve < 0.0005 mm G0 and exact C2 seams.
+        double prevBezG0 = double.MaxValue;
+        for (int deg = 6; deg <= 9; deg++)
+        {
+            var bezRes = FilletSectionSolver.Solve(stations, new FilletParameters
+            {
+                SectionType = sectionType,
+                ExplicitControl = true,
+                UDegree = deg,
+                USpans = 6,
+                VDegree = 5,
+                VSpans = 1,
+                BezierSurfaces = true
+            }, positionTolerance: 0.001);
+
+            Assert.Equal(6, bezRes.PatchSurfaces!.Count);
+            Assert.All(bezRes.PatchSurfaces, p => Assert.Equal(1, p.USpans));
+            double g0 = System.Math.Max(bezRes.Side1Metrics.MaxPositionError, bezRes.Side2Metrics.MaxPositionError);
+            Assert.True(g0 <= 0.0005, $"{sectionType} Bez U({deg}/6sp) G0={g0:F6}");
+            Assert.True(g0 <= prevBezG0 + 1e-4, $"{sectionType} Bez U({deg}/6sp) degraded: {g0:F6} > {prevBezG0:F6}");
+            Assert.NotNull(bezRes.InterPatchMetrics);
+            Assert.True(bezRes.InterPatchMetrics!.MaxPositionError < 1e-7);
+            Assert.True(bezRes.InterPatchMetrics!.MaxTangentAngleDeg < 1e-4);
+            Assert.True(bezRes.InterPatchMetrics!.MaxCurvatureAbsoluteError < 1e-4);
+            prevBezG0 = g0;
+        }
+
+        // 2. Explicit Control Single Surface (BezierSurfaces=false) must NOT degrade when raising UDegree 5 -> 9.
+        double prevSngG0 = double.MaxValue;
+        for (int deg = 5; deg <= 9; deg++)
+        {
+            var sngRes = FilletSectionSolver.Solve(stations, new FilletParameters
+            {
+                SectionType = sectionType,
+                ExplicitControl = true,
+                UDegree = deg,
+                USpans = 6,
+                VDegree = 5,
+                VSpans = 1,
+                BezierSurfaces = false
+            }, positionTolerance: 0.001);
+
+            double g0 = System.Math.Max(sngRes.Side1Metrics.MaxPositionError, sngRes.Side2Metrics.MaxPositionError);
+            Assert.True(g0 <= prevSngG0 + 1e-4, $"{sectionType} Single U({deg}/6sp) degraded: {g0:F6} > {prevSngG0:F6}");
+            prevSngG0 = g0;
+        }
+    }
+
+    [Fact]
+    public void ContinuityAnalyzer_NearZeroCurvatureSignFlip_DoesNotSpikeAliasErrorToOne()
+    {
+        // Ruled flat surface where parent kappa = -3e-6 and blend kappa = +2e-5 (absErr = 2.3e-5 << 1e-4 gate).
+        var cps = new Vec3[2, 3];
+        for (int i = 0; i < 2; i++)
+        {
+            double x = i * 10.0;
+            cps[i, 0] = new Vec3(x, 0.0, 0.0);
+            cps[i, 1] = new Vec3(x, 5.0, 0.0);
+            cps[i, 2] = new Vec3(x, 10.0, 1e-3); // sv=10, svv=2e-3 -> blendKappa = +2e-5
+        }
+
+        var surf = new BSplineSurfaceData
+        {
+            UDegree = 1,
+            VDegree = 2,
+            UKnots = BSplineBasis.CreateClampedUniformKnots(1, 1),
+            VKnots = BSplineBasis.CreateClampedUniformKnots(2, 1),
+            ControlPoints = cps
+        };
+
+        var s1 = new[]
+        {
+            new EdgeSample(0.0, new Vec3(0, 0, 0), Vec3.XAxis, Vec3.YAxis, Vec3.ZAxis, 0.0, 0.0, -3e-6, HasSurface: true),
+            new EdgeSample(1.0, new Vec3(10, 0, 0), Vec3.XAxis, Vec3.YAxis, Vec3.ZAxis, 0.0, 0.0, -3e-6, HasSurface: true)
+        };
+        var s2 = new[]
+        {
+            new EdgeSample(0.0, new Vec3(0, 10, 1e-3), Vec3.XAxis, -Vec3.YAxis, Vec3.ZAxis, 0.0, 0.0, 0.0, HasSurface: true),
+            new EdgeSample(1.0, new Vec3(10, 10, 1e-3), Vec3.XAxis, -Vec3.YAxis, Vec3.ZAxis, 0.0, 0.0, 0.0, HasSurface: true)
+        };
+
+        var (m1, _) = Core.Analysis.ContinuityAnalyzer.Analyze(surf, s1, s2);
+        Assert.True(m1.MaxCurvatureAbsoluteError < 1e-4);
+        Assert.Equal(0.0, m1.MaxCurvatureAliasError);
+    }
 }

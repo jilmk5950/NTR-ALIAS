@@ -121,7 +121,10 @@ public static class ContinuityAnalyzer
                 double denom = System.Math.Max(System.Math.Abs(parentKappaN), 1e-4);
                 double relErr = absErr / denom;
                 double sumMag = System.Math.Abs(blendKappaN) + System.Math.Abs(parentKappaN);
-                double aliasErr = sumMag > 1e-6 ? System.Math.Clamp(absErr / sumMag, 0.0, 1.0) : 0.0;
+                // Avoid spurious 1.000 sign-flip spikes at near-zero curvature / ruled inflections when |dKappa| <= 1e-4.
+                double aliasErr = (sumMag > 1e-6 && (absErr > 1e-4 || sumMag > 1e-3))
+                    ? System.Math.Clamp(absErr / sumMag, 0.0, 1.0)
+                    : 0.0;
 
                 if (absErr > maxCurvAbsErr)
                 {

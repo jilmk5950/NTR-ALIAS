@@ -126,7 +126,7 @@ public static class FilletRailSolver
         }
 
         double tol = System.Math.Max(modelTolerance, 1e-5);
-        int nStations = System.Math.Clamp(stationCount, 17, 129);
+        int nStations = System.Math.Clamp(stationCount, 17, 193);
         FilletSpecifyMode specify = parameters.ResolveEffectiveSpecify();
 
         Curve? fullSpine = null;
@@ -384,6 +384,13 @@ public static class FilletRailSolver
                             return false;
                         }
 
+                        // Guard against contact-rail backtracking / domain-wall folding in outer extension probe zones.
+                        if (spineParams[i] > tActOverlapEnd - overlapParamPad &&
+                            IsExtensionStationFolded(marchedStations[i - 1], solved, activeSpine.TangentAt(spineParams[i]), +1.0, tol))
+                        {
+                            break;
+                        }
+
                         marchedStations[i] = solved;
                         validHi = i;
                     }
@@ -416,6 +423,12 @@ public static class FilletRailSolver
 
                             error = stepErr;
                             return false;
+                        }
+
+                        if (spineParams[i] < tActOverlapStart + overlapParamPad &&
+                            IsExtensionStationFolded(marchedStations[i + 1], solved, activeSpine.TangentAt(spineParams[i]), -1.0, tol))
+                        {
+                            break;
                         }
 
                         marchedStations[i] = solved;
@@ -475,6 +488,7 @@ public static class FilletRailSolver
                         t1Start, t1End,
                         t2Start, t2End,
                         tExtendStart, tExtendEnd,
+                        overlapLen,
                         extMarginWorld,
                         parameters.ModifyRange && r0 > 1e-4,
                         parameters.ModifyRange && r1 < 1.0 - 1e-4,
@@ -1070,8 +1084,9 @@ public static class FilletRailSolver
     }
 
     /// <summary>
-    /// Accurately checks whether the cross-section plane <c>(pt, spineTangent)</c> intersects the longitudinal
-    /// extent of at least one real BrepFace in the set. Immune to small surface gaps and curved boundary edges.
+    /// Accurately checks whether the cross-section plane <c>(pt, spineTangent)</c> intersects the local longitudinal
+    /// extent of at least one real BrepFace in the set. Immune to small surface gaps and curved boundary edges,
+    /// while using a local transverse neighborhood so U-shaped / horseshoe faces cannot falsely bracket via their opposite arm.
     /// </summary>
     private static bool IsPointLongitudinallyWithinSet(
         List<(Point3d[] Points, BoundingBox Bounds, double MaxReach)> faceSamples,
@@ -1086,11 +1101,33 @@ public static class FilletRailSolver
             if (box.IsValid && box.ClosestPoint(pt).DistanceTo(pt) > maxReach)
                 continue;
 
+            // Find closest transverse distance from pt to any boundary sample of this face.
+            double minPerpSq = double.MaxValue;
+            for (int i = 0; i < pts.Length; i++)
+            {
+                Vector3d delta = pts[i] - pt;
+                double s = Vector3d.Multiply(delta, spineTangent);
+                double perpSq = System.Math.Max(0.0, delta.SquareLength - s * s);
+                if (perpSq < minPerpSq)
+                    minPerpSq = perpSq;
+            }
+
+            // Restrict the longitudinal sign bracket to boundary points within a generous local transverse band
+            // around the nearest side of the face (covers small gaps and oblique edges while excluding the far arm
+            // of 180°+ U-shaped / cylindrical surfaces).
+            double minPerp = System.Math.Sqrt(minPerpSq);
+            double transverseLimit = System.Math.Max(minPerp * 2.0 + 6.0, lagTol * 4.0);
+            double transverseLimitSq = transverseLimit * transverseLimit;
+
             double minSigned = double.MaxValue;
             double maxSigned = double.MinValue;
             for (int i = 0; i < pts.Length; i++)
             {
-                double s = Vector3d.Multiply(pts[i] - pt, spineTangent);
+                Vector3d delta = pts[i] - pt;
+                double s = Vector3d.Multiply(delta, spineTangent);
+                double perpSq = System.Math.Max(0.0, delta.SquareLength - s * s);
+                if (perpSq > transverseLimitSq)
+                    continue;
                 if (s < minSigned) minSigned = s;
                 if (s > maxSigned) maxSigned = s;
             }
@@ -1098,6 +1135,34 @@ public static class FilletRailSolver
             if (minSigned <= lagTol && maxSigned >= -lagTol)
                 return true;
         }
+
+        return false;
+    }
+
+    private static bool IsExtensionStationFolded(
+        in RawStation prev,
+        in RawStation curr,
+        Vector3d spineTangent,
+        double marchDirSign,
+        double tol)
+    {
+        if (!spineTangent.Unitize())
+            return false;
+
+        Vector3d fwd = spineTangent * marchDirSign;
+        Vector3d step1 = curr.P1 - prev.P1;
+        Vector3d step2 = curr.P2 - prev.P2;
+        double backTol = System.Math.Max(tol * 20.0, 0.05);
+
+        // Reject contact rails that reverse direction against the marching tangent or stall on a domain wall.
+        if (Vector3d.Multiply(step1, fwd) < -backTol || Vector3d.Multiply(step2, fwd) < -backTol)
+            return true;
+        if (step1.Length < tol * 2.0 && step2.Length < tol * 2.0)
+            return true;
+
+        // Also reject sudden normal flip relative to the previous valid station.
+        if (Vector3d.Multiply(prev.N1, curr.N1) < 0.25 || Vector3d.Multiply(prev.N2, curr.N2) < 0.25)
+            return true;
 
         return false;
     }
@@ -1152,6 +1217,7 @@ public static class FilletRailSolver
         double t1Start, double t1End,
         double t2Start, double t2End,
         double tExtendStart, double tExtendEnd,
+        double overlapLen,
         double extMarginWorld,
         bool startRangeTrimmed,
         bool endRangeTrimmed,
@@ -1180,19 +1246,30 @@ public static class FilletRailSolver
         double fExt0 = MapSpineParamToFraction(tExtendStart);
         double fExt1 = MapSpineParamToFraction(tExtendEnd);
 
-        double f1Start = startRangeTrimmed ? 0.0 : FindRailFaceBoundaryFraction(marched, set1, isSide1: true, isStart: true, MapSpineParamToFraction(t1Start), tol);
-        double f2Start = startRangeTrimmed ? 0.0 : FindRailFaceBoundaryFraction(marched, set2, isSide1: false, isStart: true, MapSpineParamToFraction(t2Start), tol);
-        double f1End = endRangeTrimmed ? 1.0 : FindRailFaceBoundaryFraction(marched, set1, isSide1: true, isStart: false, MapSpineParamToFraction(t1End), tol);
-        double f2End = endRangeTrimmed ? 1.0 : FindRailFaceBoundaryFraction(marched, set2, isSide1: false, isStart: false, MapSpineParamToFraction(t2End), tol);
+        bool hit1Start = true, hit2Start = true, hit1End = true, hit2End = true;
+        double f1Start = startRangeTrimmed ? 0.0 : FindRailFaceBoundaryFraction(marched, set1, isSide1: true, isStart: true, MapSpineParamToFraction(t1Start), tol, out hit1Start);
+        double f2Start = startRangeTrimmed ? 0.0 : FindRailFaceBoundaryFraction(marched, set2, isSide1: false, isStart: true, MapSpineParamToFraction(t2Start), tol, out hit2Start);
+        double f1End = endRangeTrimmed ? 1.0 : FindRailFaceBoundaryFraction(marched, set1, isSide1: true, isStart: false, MapSpineParamToFraction(t1End), tol, out hit1End);
+        double f2End = endRangeTrimmed ? 1.0 : FindRailFaceBoundaryFraction(marched, set2, isSide1: false, isStart: false, MapSpineParamToFraction(t2End), tol, out hit2End);
 
-        // Compute contact-rail-based Extend targets so oblique corners far from the contact rails
-        // cannot drag Extend far beyond both surfaces into empty space.
+        // When one side completely encloses the other (e.g. a boss/half-cylinder intersecting a large base plane),
+        // the enclosing plane never exits a real end boundary along the rail. Keep Edge/Connect aligned to the
+        // terminating side's real end boundary instead of stretching the enclosing rail wildly to 0.0 / 1.0.
+        double f1EdgeStart = (!hit1Start && hit2Start) ? f2Start : f1Start;
+        double f2EdgeStart = (!hit2Start && hit1Start) ? f1Start : f2Start;
+        double f1EdgeEnd = (!hit1End && hit2End) ? f2End : f1End;
+        double f2EdgeEnd = (!hit2End && hit1End) ? f1End : f2End;
+
+        // Compute contact-rail-based Extend targets so oblique corners or large enclosing base planes
+        // never stop short of the shared face-intersection tip or drag Extend into curled extrapolation zones.
         double extMarginFrac = System.Math.Clamp(extMarginWorld / activeLen, 0.0, 0.45);
-        double fRailExt0 = ComputeRailExtendFraction(isStart: true, f1Start, f2Start, fExt0, extMarginFrac);
-        double fRailExt1 = ComputeRailExtendFraction(isStart: false, f1End, f2End, fExt1, extMarginFrac);
+        double enclosingExtWorld = System.Math.Min(overlapLen * 0.15, System.Math.Max(extMarginWorld, overlapLen * 0.08));
+        double enclosingExtFrac = System.Math.Clamp(enclosingExtWorld / activeLen, extMarginFrac, 0.45);
+        double fRailExt0 = ComputeRailExtendFraction(isStart: true, f1Start, hit1Start, f2Start, hit2Start, fOverlap0, fExt0, extMarginFrac, enclosingExtFrac);
+        double fRailExt1 = ComputeRailExtendFraction(isStart: false, f1End, hit1End, f2End, hit2End, fOverlap1, fExt1, extMarginFrac, enclosingExtFrac);
 
-        ComputeEndRailFractions(startFlow, isStart: true, fOverlap0, fRailExt0, f1Start, f2Start, out double s1Start, out double s2Start);
-        ComputeEndRailFractions(endFlow, isStart: false, fOverlap1, fRailExt1, f1End, f2End, out double s1End, out double s2End);
+        ComputeEndRailFractions(startFlow, isStart: true, fOverlap0, fRailExt0, f1EdgeStart, f2EdgeStart, out double s1Start, out double s2Start);
+        ComputeEndRailFractions(endFlow, isStart: false, fOverlap1, fRailExt1, f1EdgeEnd, f2EdgeEnd, out double s1End, out double s2End);
 
         // Enforce valid strictly increasing intervals on both rails.
         if (s1End <= s1Start + 0.02) { s1Start = 0.0; s1End = 1.0; }
@@ -1230,10 +1307,29 @@ public static class FilletRailSolver
     private static double ComputeRailExtendFraction(
         bool isStart,
         double f1Boundary,
+        bool hit1RealBoundary,
         double f2Boundary,
+        bool hit2RealBoundary,
+        double fOverlap,
         double fallbackSpineExt,
-        double extMarginFrac)
+        double extMarginFrac,
+        double enclosingExtFrac)
     {
+        // When only one side has a real boundary crossing while the other side is an enclosing surface
+        // that never exits along the active rail, anchor at the outermost of the contact-rail exit and the
+        // real shared face-intersection boundary (so tapered/oblique face tips never pull Extend short of the
+        // face corner), then extend cleanly outward by enclosingExtFrac.
+        if (hit1RealBoundary ^ hit2RealBoundary)
+        {
+            double fReal = hit1RealBoundary ? f1Boundary : f2Boundary;
+            double fAnchor = isStart
+                ? System.Math.Min(fReal, fOverlap)
+                : System.Math.Max(fReal, fOverlap);
+            return isStart
+                ? System.Math.Clamp(fAnchor - enclosingExtFrac, 0.0, fAnchor)
+                : System.Math.Clamp(fAnchor + enclosingExtFrac, fAnchor, 1.0);
+        }
+
         double fLonger = isStart
             ? System.Math.Min(f1Boundary, f2Boundary)
             : System.Math.Max(f1Boundary, f2Boundary);
@@ -1241,22 +1337,30 @@ public static class FilletRailSolver
             ? System.Math.Max(f1Boundary, f2Boundary)
             : System.Math.Min(f1Boundary, f2Boundary);
 
-        double staggerFrac = System.Math.Abs(fShorter - fLonger);
-        if (staggerFrac > extMarginFrac * 0.25)
+        // Ensure Extend never stops inward of the shared face-intersection boundary (e.g. oblique/tapered corners).
+        double fOutermost = isStart
+            ? System.Math.Min(fLonger, fOverlap)
+            : System.Math.Max(fLonger, fOverlap);
+
+        double staggerFrac = System.Math.Abs(fShorter - fOutermost);
+        if (staggerFrac > extMarginFrac * 0.25 &&
+            (isStart ? fLonger < fOverlap - 1e-4 : fLonger > fOverlap + 1e-4))
         {
-            // Staggered contact rails: extend cleanly to the longer side's real boundary.
-            return System.Math.Clamp(fLonger, 0.0, 1.0);
+            // Staggered contact rails where the longer side already extends beyond the shared overlap:
+            // extend cleanly to the longer side's real boundary.
+            return System.Math.Clamp(fOutermost, 0.0, 1.0);
         }
 
-        // Flush contact rails: extend outward beyond both rails by extMarginFrac (bounded by active spine).
+        // Flush contact rails (or tapered corners where both rails ended inward of fOverlap):
+        // extend outward beyond fOutermost by extMarginFrac (bounded by active spine).
         double target = isStart
-            ? System.Math.Max(0.0, fLonger - extMarginFrac)
-            : System.Math.Min(1.0, fLonger + extMarginFrac);
+            ? System.Math.Max(0.0, fOutermost - extMarginFrac)
+            : System.Math.Min(1.0, fOutermost + extMarginFrac);
 
         // Preserve fallbackSpineExt when it is already within a reasonable neighborhood of target.
         if (isStart)
-            return System.Math.Clamp(System.Math.Max(target, fallbackSpineExt), 0.0, fLonger);
-        return System.Math.Clamp(System.Math.Min(target, fallbackSpineExt), fLonger, 1.0);
+            return System.Math.Clamp(System.Math.Max(target, fallbackSpineExt), 0.0, fOutermost);
+        return System.Math.Clamp(System.Math.Min(target, fallbackSpineExt), fOutermost, 1.0);
     }
 
     private static void ComputeEndRailFractions(
@@ -1300,15 +1404,33 @@ public static class FilletRailSolver
         bool isSide1,
         bool isStart,
         double fallbackFrac,
-        double tol)
+        double tol,
+        out bool hitRealBoundary)
     {
         int n = marched.Length;
         double lagTol = System.Math.Max(tol * 20.0, 0.02);
+        double edgeTouchTol = System.Math.Max(tol * 50.0, 0.25);
 
         bool IsInside(int idx)
         {
             Point3d p = isSide1 ? marched[idx].P1 : marched[idx].P2;
             return IsPointInsideFaceSet(set, p, lagTol);
+        }
+
+        bool IsNearSetOuterEdge(Point3d p)
+        {
+            foreach (var rf in set.Faces)
+            {
+                foreach (int edgeIdx in rf.Face.AdjacentEdges())
+                {
+                    if (edgeIdx < 0 || edgeIdx >= rf.SourceBrep.Edges.Count)
+                        continue;
+                    BrepEdge edge = rf.SourceBrep.Edges[edgeIdx];
+                    if (edge.ClosestPoint(p, out double te) && edge.PointAt(te).DistanceTo(p) <= edgeTouchTol)
+                        return true;
+                }
+            }
+            return false;
         }
 
         if (isStart)
@@ -1317,8 +1439,14 @@ public static class FilletRailSolver
             {
                 if (IsInside(i))
                 {
-                    if (i == 0) return 0.0;
-                    // Linear interpolation refinement between i-1 (outside) and i (inside).
+                    if (i == 0)
+                    {
+                        Point3d p0 = isSide1 ? marched[0].P1 : marched[0].P2;
+                        hitRealBoundary = IsNearSetOuterEdge(p0);
+                        return 0.0;
+                    }
+                    // Observed genuine Outside -> Inside crossing at a real parent boundary edge.
+                    hitRealBoundary = true;
                     double f0 = (double)(i - 1) / (n - 1);
                     double f1 = (double)i / (n - 1);
                     return RefineRailBoundaryBisection(marched, set, isSide1, f0, f1, insideAtHigh: true, lagTol);
@@ -1331,7 +1459,13 @@ public static class FilletRailSolver
             {
                 if (IsInside(i))
                 {
-                    if (i == n - 1) return 1.0;
+                    if (i == n - 1)
+                    {
+                        Point3d pEnd = isSide1 ? marched[n - 1].P1 : marched[n - 1].P2;
+                        hitRealBoundary = IsNearSetOuterEdge(pEnd);
+                        return 1.0;
+                    }
+                    hitRealBoundary = true;
                     double f0 = (double)i / (n - 1);
                     double f1 = (double)(i + 1) / (n - 1);
                     return RefineRailBoundaryBisection(marched, set, isSide1, f0, f1, insideAtHigh: false, lagTol);
@@ -1339,6 +1473,7 @@ public static class FilletRailSolver
             }
         }
 
+        hitRealBoundary = false;
         return System.Math.Clamp(fallbackFrac, 0.0, 1.0);
     }
 
@@ -1502,8 +1637,27 @@ public static class FilletRailSolver
 
         if ((isSide1 ? a.Face1SetIndex == b.Face1SetIndex : a.Face2SetIndex == b.Face2SetIndex))
         {
-            u = isSide1 ? (a.U1 + (b.U1 - a.U1) * t) : (a.U2 + (b.U2 - a.U2) * t);
-            v = isSide1 ? (a.V1 + (b.V1 - a.V1) * t) : (a.V2 + (b.V2 - a.V2) * t);
+            // Use smooth index-space cubic Catmull-Rom interpolation in UV space whenever neighbor stations share
+            // the same parent face, eliminating polygonal chord-height sawtooth errors on strongly curved contact rails
+            // while staying 100% locked to the uniform station-index parameter space.
+            int faceIdx = isSide1 ? a.Face1SetIndex : a.Face2SetIndex;
+            double uA = isSide1 ? a.U1 : a.U2;
+            double vA = isSide1 ? a.V1 : a.V2;
+            double uB = isSide1 ? b.U1 : b.U2;
+            double vB = isSide1 ? b.V1 : b.V2;
+
+            bool hasPrev = i0 > 0 && (isSide1 ? marched[i0 - 1].Face1SetIndex == faceIdx : marched[i0 - 1].Face2SetIndex == faceIdx);
+            bool hasNext = i1 + 1 < n && (isSide1 ? marched[i1 + 1].Face1SetIndex == faceIdx : marched[i1 + 1].Face2SetIndex == faceIdx);
+
+            double uPrev = hasPrev ? (isSide1 ? marched[i0 - 1].U1 : marched[i0 - 1].U2) : (2.0 * uA - uB);
+            double vPrev = hasPrev ? (isSide1 ? marched[i0 - 1].V1 : marched[i0 - 1].V2) : (2.0 * vA - vB);
+            double uNext = hasNext ? (isSide1 ? marched[i1 + 1].U1 : marched[i1 + 1].U2) : (2.0 * uB - uA);
+            double vNext = hasNext ? (isSide1 ? marched[i1 + 1].V1 : marched[i1 + 1].V2) : (2.0 * vB - vA);
+
+            Interval uDom = face.ExtendedSurface.Domain(0);
+            Interval vDom = face.ExtendedSurface.Domain(1);
+            u = System.Math.Clamp(EvalUniformCatmullRom(uPrev, uA, uB, uNext, t), uDom.T0, uDom.T1);
+            v = System.Math.Clamp(EvalUniformCatmullRom(vPrev, vA, vB, vNext, t), vDom.T0, vDom.T1);
             pt = face.ExtendedSurface.PointAt(u, v);
             normal = face.EvaluateOrientedNormal(u, v, useExtended: true);
         }
@@ -1521,6 +1675,17 @@ public static class FilletRailSolver
             pt = pLerp;
             normal = isSide1 ? (useB ? b.N1 : a.N1) : (useB ? b.N2 : a.N2);
         }
+    }
+
+    private static double EvalUniformCatmullRom(double p0, double p1, double p2, double p3, double t)
+    {
+        double t2 = t * t;
+        double t3 = t2 * t;
+        return 0.5 * (
+            (2.0 * p1) +
+            (-p0 + p2) * t +
+            (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 +
+            (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
     }
 
     private static Vec3? ExtractAdjacentBoundaryTangent(

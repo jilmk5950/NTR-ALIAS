@@ -778,7 +778,10 @@ public static class FilletSectionSolver
 
         BSplineSurfaceData BuildDegree5Circular(int uDeg, int uSpans)
         {
-            var uKnots = BSplineBasis.CreateClampedUniformKnots(uDeg, uSpans);
+            bool useC2Bezier = !isClosedLoop && parameters.ExplicitControl && parameters.BezierSurfaces && uSpans > 1 && uDeg >= 4;
+            var uKnots = useC2Bezier
+                ? BSplineBasis.CreateClampedC2BezierKnots(uDeg, uSpans, System.Math.Max(uDeg + uSpans, (n * 3) / 4))
+                : BSplineBasis.CreateClampedUniformKnots(uDeg, uSpans);
             var vKnots = BSplineBasis.CreateClampedUniformKnots(5, 1);
 
             var fitted = new Vec3[6][];
@@ -870,7 +873,7 @@ public static class FilletSectionSolver
             return first;
 
         int maxAutoSpans = System.Math.Min(
-            8,
+            24,
             System.Math.Max(clampedMinSpans, (sampleCount - 1) / 2 - baseUDeg));
         if (maxAutoSpans <= clampedMinSpans)
             return first;
@@ -881,7 +884,7 @@ public static class FilletSectionSolver
         double bestScore = ComputeG0G1Score(bestM1, bestM2, g0Tol);
         int lastFailSpan = clampedMinSpans;
 
-        int[] presetProbes = { 2, 4, 6, 8 };
+        int[] presetProbes = { 2, 4, 8, 12, 16, 24 };
         var probes = new List<int>(presetProbes.Length + 1);
         foreach (int p in presetProbes)
         {
@@ -936,7 +939,7 @@ public static class FilletSectionSolver
                 return minPass;
             }
 
-            if (!meaningfulGain && span >= 4)
+            if (!meaningfulGain && span >= 8 && bestScore <= 5.0)
                 break;
 
             lastFailSpan = span;
@@ -1873,8 +1876,11 @@ public static class FilletSectionSolver
 
         BSplineSurfaceData BuildG2ArcSurface(int uDeg, int uSpans)
         {
-            var uKnots = BSplineBasis.CreateClampedUniformKnots(uDeg, uSpans);
-            int uCount = uDeg + uSpans;
+            bool useC2Bezier = !isClosedLoop && parameters.ExplicitControl && parameters.BezierSurfaces && uSpans > 1 && uDeg >= 4;
+            var uKnots = useC2Bezier
+                ? BSplineBasis.CreateClampedC2BezierKnots(uDeg, uSpans, System.Math.Max(uDeg + uSpans, (n * 3) / 4))
+                : BSplineBasis.CreateClampedUniformKnots(uDeg, uSpans);
+            int uCount = uKnots.Length - uDeg - 1;
 
             var cps = new Vec3[uCount, vCount];
             for (int j = 0; j < vCount; j++)
@@ -1886,7 +1892,7 @@ public static class FilletSectionSolver
                     cps[i, j] = fittedRow[i];
             }
 
-            double normalAutoFairing = ComputeG2ArcNormalAutoFairing(uDeg, uCount);
+            double normalAutoFairing = ComputeG2ArcNormalAutoFairing(uDeg, uSpans, uCount);
             if (c1 >= 1 && s1HasSurf)
             {
                 SingleSpanBlendSolver.ReMatchSideContinuity(
@@ -1977,7 +1983,7 @@ public static class FilletSectionSolver
             return first;
 
         int maxAutoSpans = System.Math.Min(
-            12,
+            24,
             System.Math.Max(clampedMinSpans, (sampleCount - 1) / 2 - baseUDeg));
         if (maxAutoSpans <= clampedMinSpans)
             return first;
@@ -1988,7 +1994,7 @@ public static class FilletSectionSolver
         double bestScore = ComputeG0G1G2Score(bestM1, bestM2, c1, c2, g0Tol);
         int lastFailSpan = clampedMinSpans;
 
-        int[] presetProbes = { 2, 4, 8, 12 };
+        int[] presetProbes = { 2, 4, 8, 12, 16, 24 };
         var probes = new List<int>(presetProbes.Length + 1);
         foreach (int p in presetProbes)
         {
@@ -2043,7 +2049,7 @@ public static class FilletSectionSolver
                 return minPass;
             }
 
-            if (!meaningfulGain && span >= 4)
+            if (!meaningfulGain && span >= 8 && bestScore <= 5.0)
                 break;
 
             lastFailSpan = span;
@@ -2066,7 +2072,7 @@ public static class FilletSectionSolver
             double ratio = m.MaxPositionError / tol;
             if (c >= 1)
                 ratio = System.Math.Max(ratio, m.MaxTangentAngleDeg / 0.1);
-            if (c >= 2 && m.MaxCurvatureAbsoluteError > 1e-3)
+            if (c >= 2 && m.MaxCurvatureAbsoluteError > 1e-4)
                 ratio = System.Math.Max(ratio, m.MaxCurvatureAliasError / 0.05);
             return ratio;
         }
@@ -2074,17 +2080,17 @@ public static class FilletSectionSolver
         return System.Math.Max(SideScore(m1, c1, g0Tol), SideScore(m2, c2, g0Tol));
     }
 
-    private static double ComputeG2ArcNormalAutoFairing(int uDegree, int uCount)
+    private static double ComputeG2ArcNormalAutoFairing(int uDegree, int uSpans, int uCount)
     {
-        if (uCount < 3 || uDegree <= 5)
+        if (uSpans > 1 || uCount < 3 || uDegree <= 5)
             return 0.0;
 
         return uDegree switch
         {
-            6 => 5e-5,
-            7 => 1.5e-4,
-            8 => 3e-4,
-            _ => 6e-4
+            6 => 2e-6,
+            7 => 6e-6,
+            8 => 1.5e-5,
+            _ => 3e-5
         };
     }
 
@@ -3835,7 +3841,9 @@ public static class FilletSectionSolver
                 double denom = System.Math.Max(System.Math.Abs(parentKappaN), 1e-4);
                 double relErr = absErr / denom;
                 double sumMag = System.Math.Abs(blendKappaN) + System.Math.Abs(parentKappaN);
-                double aliasErr = sumMag > 1e-6 ? System.Math.Clamp(absErr / sumMag, 0.0, 1.0) : 0.0;
+                double aliasErr = (sumMag > 1e-6 && (absErr > 1e-4 || sumMag > 1e-3))
+                    ? System.Math.Clamp(absErr / sumMag, 0.0, 1.0)
+                    : 0.0;
 
                 if (absErr > maxCurvAbsErr)
                 {
@@ -3898,7 +3906,9 @@ public static class FilletSectionSolver
                     double kR = Vec3.Dot(suuR, nR) / lenRSq;
                     double absE = System.Math.Abs(kL - kR);
                     double sumM = System.Math.Abs(kL) + System.Math.Abs(kR);
-                    double aliasE = sumM > 1e-6 ? System.Math.Clamp(absE / sumM, 0.0, 1.0) : 0.0;
+                    double aliasE = (sumM > 1e-6 && (absE > 1e-4 || sumM > 1e-3))
+                        ? System.Math.Clamp(absE / sumM, 0.0, 1.0)
+                        : 0.0;
                     double relE = absE / System.Math.Max(System.Math.Max(System.Math.Abs(kL), System.Math.Abs(kR)), 1e-4);
 
                     if (absE > maxCurvAbs) { maxCurvAbs = absE; curvPt = pL; }

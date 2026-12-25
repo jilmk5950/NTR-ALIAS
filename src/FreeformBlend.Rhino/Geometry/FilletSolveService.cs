@@ -164,7 +164,12 @@ public static class FilletSolveService
             set2 = FilletSurfaceSetResolver.Resolve(doc, def.Side2Faces, p.FlipSide2Normal, parentBrepOverrides);
 
             int maxFaces = System.Math.Max(set1.Faces.Count, set2.Faces.Count);
-            int stationCount = System.Math.Clamp(System.Math.Max(49, maxFaces * 25), 49, 113);
+            int explicitBezierStations = (p.ExplicitControl && p.BezierSurfaces && p.USpans > 1)
+                ? (p.UDegree + 1 + (p.USpans - 1) * System.Math.Max(1, p.UDegree - 2)) * 2 + 17
+                : 65;
+            int stationCount = System.Math.Clamp(
+                System.Math.Max(65, System.Math.Max(maxFaces * 25, explicitBezierStations)),
+                65, 193);
 
             Func<double, double> varSizeEval = u =>
                 FilletSectionSolver.EvaluateVariableSize(p.VariableStations, p.Size, u);
