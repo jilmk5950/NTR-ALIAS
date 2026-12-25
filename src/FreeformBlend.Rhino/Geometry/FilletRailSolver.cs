@@ -190,23 +190,20 @@ public static class FilletRailSolver
                     ? ComputeExtendedSpineParam(rawExtendedSpine, tOverlapEnd, tUnionEnd, isStart: false, extMarginWorld)
                     : tOverlapEnd;
 
-                // When Extend is active, march well past tUnion so large-size offset contact rails
-                // (which sit ~Size/2..Size inward from the spine and can skim nearly tangent to a curved
-                // boundary rim like rwall x inner) still reach and detect the longer face's real outer boundary.
+                // March slightly past tOverlap / tUnion for all open-end Flow modes so contact rails
+                // straddle oblique or flush parent edges cleanly and FindRailFaceBoundaryFraction can
+                // bisect every real edge crossing to sub-micron accuracy without stalling at station 0/N-1.
+                double flowEdgePad = System.Math.Max(nominalSize * 0.65, 1.0);
                 double marchOverrun = System.Math.Max(System.Math.Max(nominalSize * 3.5, extMarginWorld), overlapLen * 0.45);
                 double tExtendMarchStart = startFlow == EdgeAlignMode.Extend
                     ? OffsetSpineParamOutward(rawExtendedSpine, System.Math.Min(tUnionStart, tExtendStart), isStart: true, marchOverrun)
-                    : tExtendStart;
+                    : OffsetSpineParamOutward(rawExtendedSpine, System.Math.Min(tOverlapStart, tUnionStart), isStart: true, flowEdgePad);
                 double tExtendMarchEnd = endFlow == EdgeAlignMode.Extend
                     ? OffsetSpineParamOutward(rawExtendedSpine, System.Math.Max(tUnionEnd, tExtendEnd), isStart: false, marchOverrun)
-                    : tExtendEnd;
+                    : OffsetSpineParamOutward(rawExtendedSpine, System.Math.Max(tOverlapEnd, tUnionEnd), isStart: false, flowEdgePad);
 
-                double tMarchStart = startFlow is EdgeAlignMode.Edge or EdgeAlignMode.ConnectEnds or EdgeAlignMode.Extend
-                    ? System.Math.Min(tOverlapStart, System.Math.Min(tUnionStart, tExtendMarchStart))
-                    : tOverlapStart;
-                double tMarchEnd = endFlow is EdgeAlignMode.Edge or EdgeAlignMode.ConnectEnds or EdgeAlignMode.Extend
-                    ? System.Math.Max(tOverlapEnd, System.Math.Max(tUnionEnd, tExtendMarchEnd))
-                    : tOverlapEnd;
+                double tMarchStart = System.Math.Min(tOverlapStart, System.Math.Min(tUnionStart, tExtendMarchStart));
+                double tMarchEnd = System.Math.Max(tOverlapEnd, System.Math.Max(tUnionEnd, tExtendMarchEnd));
 
                 // Apply Modify Range along the full overlap spine (disabled for closed periodic loops).
                 double r0 = !isClosedLoop && parameters.ModifyRange ? System.Math.Clamp(parameters.RangeStart, 0.0, 0.98) : 0.0;
@@ -1850,8 +1847,8 @@ public static class FilletRailSolver
         f1EdgeEnd = System.Math.Min(f1EdgeEnd, ClampFractionBeforeExtensionCurl(marched, set1, set2, isStart: false, fAnchor: fOverlap1, fTarget: f1EdgeEnd, tol));
         f2EdgeEnd = System.Math.Min(f2EdgeEnd, ClampFractionBeforeExtensionCurl(marched, set1, set2, isStart: false, fAnchor: fOverlap1, fTarget: f2EdgeEnd, tol));
 
-        ComputeEndRailFractions(startFlow, isStart: true, fOverlap0, fRailExt0, f1EdgeStart, f2EdgeStart, out double s1Start, out double s2Start);
-        ComputeEndRailFractions(endFlow, isStart: false, fOverlap1, fRailExt1, f1EdgeEnd, f2EdgeEnd, out double s1End, out double s2End);
+        ComputeEndRailFractions(startFlow, isStart: true, fOverlap0, fRailExt0, f1EdgeStart, f2EdgeStart, edgeHit1Start, edgeHit2Start, out double s1Start, out double s2Start);
+        ComputeEndRailFractions(endFlow, isStart: false, fOverlap1, fRailExt1, f1EdgeEnd, f2EdgeEnd, edgeHit1End, edgeHit2End, out double s1End, out double s2End);
 
         // Enforce valid strictly increasing intervals on both rails.
         if (s1End <= s1Start + 0.02) { s1Start = 0.0; s1End = 1.0; }
@@ -2052,6 +2049,8 @@ public static class FilletRailSolver
         double fExtend,
         double f1Boundary,
         double f2Boundary,
+        bool hit1RealBoundary,
+        bool hit2RealBoundary,
         out double s1,
         out double s2)
     {
@@ -2069,11 +2068,17 @@ public static class FilletRailSolver
                 return;
 
             default:
-                // Default and Perpendicular stay strictly inside the shared parent overlap;
-                // exact UV/CV departure flow is handled downstream by FreeformBlend's EdgeAligner.
-                double fDef = isStart
-                    ? System.Math.Max(fOverlap, System.Math.Max(f1Boundary, f2Boundary))
-                    : System.Math.Min(fOverlap, System.Math.Min(f1Boundary, f2Boundary));
+                // Default and Perpendicular stop orthogonally at the innermost real parent boundary
+                // (avoiding the coarse ~0.015 mm spine-overlap halo when an exact rail boundary was found).
+                double fDef;
+                if (hit1RealBoundary && hit2RealBoundary)
+                    fDef = isStart ? System.Math.Max(f1Boundary, f2Boundary) : System.Math.Min(f1Boundary, f2Boundary);
+                else if (hit1RealBoundary)
+                    fDef = f1Boundary;
+                else if (hit2RealBoundary)
+                    fDef = f2Boundary;
+                else
+                    fDef = fOverlap;
                 s1 = fDef;
                 s2 = fDef;
                 return;
@@ -2090,13 +2095,12 @@ public static class FilletRailSolver
         out bool hitRealBoundary)
     {
         int n = marched.Length;
-        double lagTol = System.Math.Max(tol * 20.0, 0.02);
         double edgeTouchTol = System.Math.Max(tol * 50.0, 0.25);
 
         bool IsInside(int idx)
         {
             Point3d p = isSide1 ? marched[idx].P1 : marched[idx].P2;
-            return IsPointInsideFaceSet(set, p, lagTol);
+            return IsPointStrictlyInsideFaceSet(set, p, tol);
         }
 
         bool IsNearSetOuterEdge(Point3d p)
@@ -2129,9 +2133,14 @@ public static class FilletRailSolver
                     }
                     // Observed genuine Outside -> Inside crossing at a real parent boundary edge.
                     hitRealBoundary = true;
-                    double f0 = (double)(i - 1) / (n - 1);
-                    double f1 = (double)i / (n - 1);
-                    return RefineRailBoundaryBisection(marched, set, isSide1, f0, f1, insideAtHigh: true, lagTol);
+                    double fOut = (double)(i - 1) / (n - 1);
+                    // Advance the inside bracket endpoint if the coarse lagTol station still sits slightly
+                    // outside the exact geometric face edge, so bisection strictly straddles the true edge.
+                    int iIn = i;
+                    while (iIn < n - 1 && !IsPointStrictlyInsideFaceSet(set, isSide1 ? marched[iIn].P1 : marched[iIn].P2, tol))
+                        iIn++;
+                    double fIn = (double)iIn / (n - 1);
+                    return RefineRailBoundaryBisection(marched, set, isSide1, fOut, fIn, insideAtHigh: true, tol);
                 }
             }
         }
@@ -2148,9 +2157,12 @@ public static class FilletRailSolver
                         return 1.0;
                     }
                     hitRealBoundary = true;
-                    double f0 = (double)i / (n - 1);
-                    double f1 = (double)(i + 1) / (n - 1);
-                    return RefineRailBoundaryBisection(marched, set, isSide1, f0, f1, insideAtHigh: false, lagTol);
+                    double fOut = (double)(i + 1) / (n - 1);
+                    int iIn = i;
+                    while (iIn > 0 && !IsPointStrictlyInsideFaceSet(set, isSide1 ? marched[iIn].P1 : marched[iIn].P2, tol))
+                        iIn--;
+                    double fIn = (double)iIn / (n - 1);
+                    return RefineRailBoundaryBisection(marched, set, isSide1, fIn, fOut, insideAtHigh: false, tol);
                 }
             }
         }
@@ -2166,13 +2178,16 @@ public static class FilletRailSolver
         double fLo,
         double fHi,
         bool insideAtHigh,
-        double lagTol)
+        double tol)
     {
-        for (int iter = 0; iter < 10; iter++)
+        // Use 24 bisection steps (precision ~6e-8 of total rail length) with an exact un-clamped
+        // face-interior predicate so Edge Align / Connect / Default / Perpendicular / Extend land
+        // flush on the true parent boundary edge instead of stopping at the 0.02 mm coarse lagTol halo.
+        for (int iter = 0; iter < 24; iter++)
         {
             double mid = 0.5 * (fLo + fHi);
             SampleRailSide(marched, mid, isSide1, out _, out _, out _, out _, out Point3d p, out _, out _);
-            bool inside = IsPointInsideFaceSet(set, p, lagTol);
+            bool inside = IsPointStrictlyInsideFaceSet(set, p, tol);
 
             if (inside == insideAtHigh)
                 fHi = mid;
@@ -2180,7 +2195,101 @@ public static class FilletRailSolver
                 fLo = mid;
         }
 
-        return insideAtHigh ? fHi : fLo;
+        double fExact = insideAtHigh ? fHi : fLo;
+
+        // Refine once more directly against the exact BrepEdge distance when the rail crosses an edge,
+        // eliminating Rhino's internal 2D trim-loop Boundary tolerance band (~0.001-0.01 mm on trimmed faces).
+        SampleRailSide(marched, fExact, isSide1, out ResolvedFilletFace rf, out _, out _, out _, out Point3d pRef, out _, out _);
+        double bestEdgeDist = double.MaxValue;
+        BrepEdge? closestEdge = null;
+        foreach (int edgeIdx in rf.Face.AdjacentEdges())
+        {
+            if (edgeIdx < 0 || edgeIdx >= rf.SourceBrep.Edges.Count)
+                continue;
+            BrepEdge edge = rf.SourceBrep.Edges[edgeIdx];
+            if (edge.ClosestPoint(pRef, out double te))
+            {
+                double d = edge.PointAt(te).DistanceTo(pRef);
+                if (d < bestEdgeDist)
+                {
+                    bestEdgeDist = d;
+                    closestEdge = edge;
+                }
+            }
+        }
+
+        if (closestEdge is not null && bestEdgeDist < System.Math.Max(tol * 200.0, 0.25))
+        {
+            // Golden-section minimization of distance to closestEdge inside a small neighborhood around fExact.
+            double span = System.Math.Max(1.0 / System.Math.Max(marched.Length - 1, 1), 1e-4) * 0.5;
+            double a = System.Math.Max(0.0, fExact - span);
+            double b = System.Math.Min(1.0, fExact + span);
+            const double invPhi = 0.6180339887498949;
+            const double invPhi2 = 0.3819660112501051;
+
+            double EvalEdgeDist(double f)
+            {
+                SampleRailSide(marched, f, isSide1, out _, out _, out _, out _, out Point3d pf, out _, out _);
+                return closestEdge.ClosestPoint(pf, out double te) ? closestEdge.PointAt(te).DistanceTo(pf) : double.MaxValue;
+            }
+
+            double c = a + invPhi2 * (b - a);
+            double dPt = a + invPhi * (b - a);
+            double fc = EvalEdgeDist(c);
+            double fd = EvalEdgeDist(dPt);
+
+            for (int it = 0; it < 24; it++)
+            {
+                if (fc < fd)
+                {
+                    b = dPt;
+                    dPt = c;
+                    fd = fc;
+                    c = a + invPhi2 * (b - a);
+                    fc = EvalEdgeDist(c);
+                }
+                else
+                {
+                    a = c;
+                    c = dPt;
+                    fc = fd;
+                    dPt = a + invPhi * (b - a);
+                    fd = EvalEdgeDist(dPt);
+                }
+            }
+
+            double fMin = 0.5 * (a + b);
+            double dMin = EvalEdgeDist(fMin);
+            if (dMin < bestEdgeDist)
+                fExact = fMin;
+        }
+
+        return fExact;
+    }
+
+    private static bool IsPointStrictlyInsideFaceSet(ResolvedFilletFaceSet set, Point3d p, double tol)
+    {
+        double srfTol = System.Math.Max(tol * 2.0, 1e-4);
+        foreach (var rf in set.Faces)
+        {
+            if (!rf.UnderlyingSurface.ClosestPoint(p, out double uF, out double vF))
+                continue;
+            Interval uDom = rf.Face.Domain(0);
+            Interval vDom = rf.Face.Domain(1);
+            // Reject points outside the underlying UV domain (do not clamp onto the boundary).
+            double domPad = 1e-9;
+            if (uF < uDom.T0 - domPad || uF > uDom.T1 + domPad ||
+                vF < vDom.T0 - domPad || vF > vDom.T1 + domPad)
+            {
+                continue;
+            }
+            if (rf.UnderlyingSurface.PointAt(uF, vF).DistanceTo(p) <= srfTol &&
+                rf.Face.IsPointOnFace(uF, vF) == PointFaceRelation.Interior)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static bool IsPointInsideFaceSet(ResolvedFilletFaceSet set, Point3d p, double lagTol)
