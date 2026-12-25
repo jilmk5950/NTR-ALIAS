@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using FreeformBlend.Core.Fillet;
+using FreeformBlend.Core.Math;
 using FreeformBlend.Core.Models;
 using FreeformBlend.Rhino.Geometry;
 using FreeformBlend.Rhino.Persistence;
@@ -775,6 +776,8 @@ public sealed class FilletDisplayConduit : DisplayConduit, IDisposable
 
             if (def.ShowContinuityLabels)
             {
+                DrawPerPatchContinuityLocators(e.Display, def, output, ModelAbsoluteTolerance);
+                DrawOutOfToleranceErrorPins(e.Display, def, output, ModelAbsoluteTolerance);
                 DrawSideContinuityPill(e.Display, isSide1: true);
                 DrawSideContinuityPill(e.Display, isSide1: false);
             }
@@ -871,6 +874,218 @@ public sealed class FilletDisplayConduit : DisplayConduit, IDisposable
             out _,
             minWidth: 74f,
             height: 22f);
+    }
+
+    /// <summary>
+    /// Renders Alias-style per-patch continuity status badges (P/T/C in Green / Amber / Red) along Side 1 and Side 2
+    /// so users can immediately see which patch meets or misses target continuity.
+    /// </summary>
+    private static void DrawPerPatchContinuityLocators(
+        DisplayPipeline display,
+        FilletDefinition def,
+        RhinoFilletOutput output,
+        double modelAbsoluteTolerance)
+    {
+        var res = output.SolveResult;
+        var patches = res.PatchSurfaces;
+        if (patches is null || patches.Count <= 1)
+            return;
+
+        var vp = display.Viewport;
+        var (c1, c2) = def.Parameters.ResolveSideContinuities();
+        var pm1 = res.PatchSide1Metrics;
+        var pm2 = res.PatchSide2Metrics;
+        double g0Tol = System.Math.Max(modelAbsoluteTolerance, 1e-4);
+
+        static (string Glyph, Color Bg, Color Fg, bool IsFail) ClassifyBadge(
+            BoundaryContinuityMetrics m,
+            ContinuityOrder target,
+            double tol,
+            G2MetricMode g2Metric)
+        {
+            bool g0Ok = m.MaxPositionError <= tol * 1.05;
+            bool g1Ok = target < ContinuityOrder.G1 || m.MaxTangentAngleDeg <= 0.12;
+            bool g2Ok = target < ContinuityOrder.G2 ||
+                        m.MaxCurvatureAbsoluteError <= 3e-4 ||
+                        (g2Metric == G2MetricMode.AliasNormalized
+                            ? m.MaxCurvatureAliasError <= 0.055
+                            : m.MaxCurvatureRelativeError <= 0.055);
+            if (!g0Ok)
+                return ("P", Color.FromArgb(220, 48, 48), Color.White, true);
+            if (!g1Ok)
+                return ("T", Color.FromArgb(235, 130, 25), Color.Black, true);
+            if (!g2Ok)
+                return ("C", Color.FromArgb(245, 200, 35), Color.Black, true);
+            string passGlyph = target >= ContinuityOrder.G2 ? "C" : (target == ContinuityOrder.G1 ? "T" : "P");
+            return (passGlyph, Color.FromArgb(42, 185, 95), Color.White, false);
+        }
+
+        // Collect all candidate badges, then draw failing badges first so they are never hidden by
+        // nearby passing dots when Bezier decomposition produces many compact patches.
+        var badges = new List<(Point3d Pt, Point2d Screen, string Glyph, Color Bg, Color Fg, bool IsFail)>(patches.Count * 2);
+        for (int k = 0; k < patches.Count; k++)
+        {
+            var patch = patches[k];
+            double uMin = patch.UKnots[patch.UDegree];
+            double uMax = patch.UKnots[patch.UCount];
+            double uMid = 0.5 * (uMin + uMax);
+            double vMin = patch.VKnots[patch.VDegree];
+            double vMax = patch.VKnots[patch.VCount];
+
+            if (pm1 is not null && k < pm1.Count)
+            {
+                BSplineBasis.EvaluateSurfaceRational(patch, uMid, vMin, out var p1Vec, out _, out _, out _, out _, out _);
+                Point3d pt1 = RhinoEdgeSampler.ToPoint3d(p1Vec);
+                if (pt1.IsValid && ConduitPrimitives.IsPointInFrontOfNearPlane(vp, pt1))
+                {
+                    var (glyph, bg, fg, isFail) = ClassifyBadge(pm1[k], c1, g0Tol, def.G2Metric);
+                    badges.Add((pt1, vp.WorldToClient(pt1), glyph, bg, fg, isFail));
+                }
+            }
+
+            if (pm2 is not null && k < pm2.Count)
+            {
+                BSplineBasis.EvaluateSurfaceRational(patch, uMid, vMax, out var p2Vec, out _, out _, out _, out _, out _);
+                Point3d pt2 = RhinoEdgeSampler.ToPoint3d(p2Vec);
+                if (pt2.IsValid && ConduitPrimitives.IsPointInFrontOfNearPlane(vp, pt2))
+                {
+                    var (glyph, bg, fg, isFail) = ClassifyBadge(pm2[k], c2, g0Tol, def.G2Metric);
+                    badges.Add((pt2, vp.WorldToClient(pt2), glyph, bg, fg, isFail));
+                }
+            }
+        }
+
+        var drawnScreen = new List<Point2d>(badges.Count);
+        const double minPassSpacingSq = 16.0 * 16.0;
+        const double minFailSpacingSq = 10.0 * 10.0;
+
+        for (int pass = 0; pass < 2; pass++)
+        {
+            bool wantFail = pass == 0;
+            double spacingSq = wantFail ? minFailSpacingSq : minPassSpacingSq;
+            for (int i = 0; i < badges.Count; i++)
+            {
+                var b = badges[i];
+                if (b.IsFail != wantFail) continue;
+
+                bool crowded = false;
+                for (int j = 0; j < drawnScreen.Count; j++)
+                {
+                    double dx = b.Screen.X - drawnScreen[j].X;
+                    double dy = b.Screen.Y - drawnScreen[j].Y;
+                    if (dx * dx + dy * dy < spacingSq)
+                    {
+                        crowded = true;
+                        break;
+                    }
+                }
+                if (crowded) continue;
+
+                drawnScreen.Add(b.Screen);
+                display.DrawDot(b.Pt, b.Glyph, b.Bg, b.Fg);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Draws exact 3D error-locator pins (prioritized G0 -> G1 -> G2) at the exact 3D coordinates where
+    /// Side 1, Side 2, or Inter-Patch continuity exceeds tolerance.
+    /// </summary>
+    private static void DrawOutOfToleranceErrorPins(
+        DisplayPipeline display,
+        FilletDefinition def,
+        RhinoFilletOutput output,
+        double modelAbsoluteTolerance)
+    {
+        var vp = display.Viewport;
+        var res = output.SolveResult;
+        var (c1, c2) = def.Parameters.ResolveSideContinuities();
+        double g0Tol = System.Math.Max(modelAbsoluteTolerance, 1e-4);
+
+        void DrawSideErrorPin(BoundaryContinuityMetrics m, ContinuityOrder target, string sidePrefix, double offsetSign)
+        {
+            bool g0Fail = m.MaxPositionError > g0Tol * 1.05;
+            bool g1Fail = target >= ContinuityOrder.G1 && m.MaxTangentAngleDeg > 0.12;
+            bool g2Fail = target >= ContinuityOrder.G2 &&
+                          m.MaxCurvatureAbsoluteError > 3e-4 &&
+                          (def.G2Metric == G2MetricMode.AliasNormalized
+                              ? m.MaxCurvatureAliasError > 0.055
+                              : m.MaxCurvatureRelativeError > 0.055);
+            if (!g0Fail && !g1Fail && !g2Fail)
+                return;
+
+            Point3d errPt;
+            string tag;
+            Color bg;
+            Color fg;
+            if (g0Fail)
+            {
+                errPt = RhinoEdgeSampler.ToPoint3d(m.MaxPositionErrorPoint);
+                tag = $"{sidePrefix} P {m.MaxPositionError:F4} ✗";
+                bg = Color.FromArgb(220, 42, 42);
+                fg = Color.White;
+            }
+            else if (g1Fail)
+            {
+                errPt = RhinoEdgeSampler.ToPoint3d(m.MaxTangentErrorPoint);
+                tag = $"{sidePrefix} T {m.MaxTangentAngleDeg:F2}° ✗";
+                bg = Color.FromArgb(235, 125, 20);
+                fg = Color.Black;
+            }
+            else
+            {
+                errPt = RhinoEdgeSampler.ToPoint3d(m.MaxCurvatureErrorPoint);
+                string g2Val = def.G2Metric == G2MetricMode.AliasNormalized
+                    ? $"{m.MaxCurvatureAliasError:F3}"
+                    : $"{m.MaxCurvatureRelativeError * 100.0:F1}%";
+                tag = $"{sidePrefix} C {g2Val} ✗";
+                bg = Color.FromArgb(245, 195, 30);
+                fg = Color.Black;
+            }
+
+            if (!errPt.IsValid || !ConduitPrimitives.IsPointInFrontOfNearPlane(vp, errPt))
+                return;
+
+            // Draw target marker directly on the exact 3D failure location + short stem to readable callout dot.
+            display.DrawPoint(errPt, PointStyle.RoundControlPoint, 9, bg);
+            Vector3d stemDir = vp.CameraY * (0.75 * offsetSign) + vp.CameraX * (0.45 * offsetSign);
+            if (!stemDir.Unitize())
+                stemDir = Vector3d.ZAxis;
+            double stemLen = ComputeHandleWorldLength(vp, errPt, System.Math.Max(def.Parameters.Size * 0.4, 0.5), 28.0);
+            Point3d labelPt = errPt + stemDir * stemLen;
+            display.DrawLine(errPt, labelPt, bg, 2);
+            if (ConduitPrimitives.IsPointInFrontOfNearPlane(vp, labelPt))
+                display.DrawDot(labelPt, tag, bg, fg);
+        }
+
+        DrawSideErrorPin(res.Side1Metrics, c1, "S1", +1.0);
+        DrawSideErrorPin(res.Side2Metrics, c2, "S2", -1.0);
+
+        if (res.InterPatchMetrics is { } im)
+        {
+            bool interFail = im.MaxPositionError > g0Tol * 1.05 || im.MaxTangentAngleDeg > 0.12;
+            if (interFail)
+            {
+                Point3d pt = im.MaxPositionError > g0Tol * 1.05
+                    ? RhinoEdgeSampler.ToPoint3d(im.MaxPositionErrorPoint)
+                    : RhinoEdgeSampler.ToPoint3d(im.MaxTangentErrorPoint);
+                string tag = im.MaxPositionError > g0Tol * 1.05
+                    ? $"Seam P {im.MaxPositionError:F4} ✗"
+                    : $"Seam T {im.MaxTangentAngleDeg:F2}° ✗";
+                if (pt.IsValid && ConduitPrimitives.IsPointInFrontOfNearPlane(vp, pt))
+                {
+                    Color c = Color.FromArgb(215, 45, 110);
+                    display.DrawPoint(pt, PointStyle.RoundControlPoint, 8, c);
+                    Vector3d seamStem = vp.CameraY;
+                    if (!seamStem.Unitize()) seamStem = Vector3d.ZAxis;
+                    double seamLen = ComputeHandleWorldLength(vp, pt, System.Math.Max(def.Parameters.Size * 0.35, 0.4), 24.0);
+                    Point3d seamLabelPt = pt + seamStem * seamLen;
+                    display.DrawLine(pt, seamLabelPt, c, 2);
+                    if (ConduitPrimitives.IsPointInFrontOfNearPlane(vp, seamLabelPt))
+                        display.DrawDot(seamLabelPt, tag, c, Color.White);
+                }
+            }
+        }
     }
 
     private static void DrawQuadrantArrow(

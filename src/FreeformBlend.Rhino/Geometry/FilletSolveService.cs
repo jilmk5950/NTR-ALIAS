@@ -168,10 +168,10 @@ public static class FilletSolveService
             int explicitBezierStations = (p.ExplicitControl && p.BezierSurfaces && p.USpans > 1)
                 ? (p.UDegree + 1 + (p.USpans - 1) * System.Math.Max(1, p.UDegree - 2)) * 2 + 17
                 : 65;
-            int multiFaceStations = totalFaces >= 4 ? System.Math.Max(129, totalFaces * 25) : maxFaces * 25;
+            int multiFaceStations = totalFaces >= 4 ? System.Math.Max(145, totalFaces * 25) : System.Math.Max(97, maxFaces * 33);
             int stationCount = System.Math.Clamp(
-                System.Math.Max(65, System.Math.Max(multiFaceStations, explicitBezierStations)),
-                65, 193);
+                System.Math.Max(97, System.Math.Max(multiFaceStations, explicitBezierStations)),
+                97, 193);
 
             Func<double, double> varSizeEval = u =>
                 FilletSectionSolver.EvaluateVariableSize(p.VariableStations, p.Size, u);
@@ -195,11 +195,11 @@ public static class FilletSolveService
                 return false;
             }
 
-            // Build MultiPatchStation list (applying ShortEdgeTolerance) and per-patch boundary inputs when OutputType == MultipleSurfaces.
+            // Build MultiPatchStation list (applying ShortEdgeTolerance) whenever parent seams exist so both
+            // MultipleSurfaces and minimal-patch SingleSurface fallback can leverage true parent seam locations.
             List<MultiPatchStation>? mergedStations = null;
             List<(EdgeBoundaryInput Side1, EdgeBoundaryInput Side2)>? perPatchInputs = null;
-            if ((p.OutputType == BlendOutputType.MultipleSurfaces || railOut.HasDiscontinuousSeams) &&
-                railOut.SeamBreakFractions.Count > 0)
+            if (railOut.SeamBreakFractions.Count > 0)
             {
                 var rawInterior = new List<MultiPatchStation>(railOut.SeamBreakFractions.Count);
                 foreach (double uBreak in railOut.SeamBreakFractions)
@@ -210,11 +210,14 @@ public static class FilletSolveService
                 mergedStations = MultiSurfaceBlendSolver.MergeShortSplitStations(
                     rawInterior, len1, len2, p.ShortEdgeTolerance);
 
-                if (mergedStations.Count > 2 && !railOut.HasDiscontinuousSeams)
+                if (p.OutputType == BlendOutputType.MultipleSurfaces &&
+                    mergedStations.Count > 2 && !railOut.HasDiscontinuousSeams)
+                {
                     perPatchInputs = BuildPerPatchBoundaryInputs(
                         railOut.Stations, mergedStations,
                         railOut.Side1AdjacentStartTangent, railOut.Side1AdjacentEndTangent,
                         railOut.Side2AdjacentStartTangent, railOut.Side2AdjacentEndTangent);
+                }
             }
 
             FilletSolveResult solved = FilletSectionSolver.Solve(
@@ -780,7 +783,7 @@ public static class FilletSolveService
                 }
             }
 
-            Curve? pulledCurve = null;
+            var faceCurves = new List<Curve>();
             var allPulled = new List<Curve>();
             try
             {
@@ -803,30 +806,22 @@ public static class FilletSolveService
 
                 if (allPulled.Count == 1)
                 {
-                    pulledCurve = allPulled[0].DuplicateCurve();
+                    faceCurves.Add(allPulled[0].DuplicateCurve());
                 }
                 else if (allPulled.Count > 1)
                 {
+                    // Join touching segments (e.g. across a closed-loop seam), while keeping ALL
+                    // genuinely disjoint cuts on the same face (e.g. a bridge fillet cut on both ends).
                     Curve[]? joined = Curve.JoinCurves(allPulled, System.Math.Max(tol * 10.0, 1e-2));
                     if (joined is { Length: > 0 })
                     {
-                        Curve? longest = null;
-                        double maxLen = tol * 2.0;
                         foreach (var jc in joined)
                         {
-                            double len = jc.GetLength();
-                            if (len > maxLen)
-                            {
-                                longest?.Dispose();
-                                longest = jc;
-                                maxLen = len;
-                            }
+                            if (jc is not null && jc.IsValid && jc.GetLength() > tol * 2.0)
+                                faceCurves.Add(jc);
                             else
-                            {
-                                jc.Dispose();
-                            }
+                                jc?.Dispose();
                         }
-                        pulledCurve = longest;
                     }
                 }
             }
@@ -836,60 +831,86 @@ public static class FilletSolveService
                     p.Dispose();
             }
 
-            if (pulledCurve is null && fallback is not null)
-                pulledCurve = fallback.ContactCurve?.DuplicateCurve();
+            if (faceCurves.Count == 0 && fallback?.ContactCurve is { IsValid: true } fbCrv && fbCrv.GetLength() > tol * 2.0)
+                faceCurves.Add(fbCrv.DuplicateCurve());
 
-            if (pulledCurve is null || !pulledCurve.IsValid || pulledCurve.GetLength() <= tol * 2.0)
+            foreach (var pulledCurve in faceCurves)
             {
-                pulledCurve?.Dispose();
-                continue;
-            }
+                // Compute reliable KeepInteriorPoint / DiscardSidePoint on rf.Face across the pulled cut.
+                Point3d keepPt = fallback?.KeepInteriorPoint ?? Point3d.Unset;
+                Point3d discardPt = fallback?.DiscardSidePoint ?? Point3d.Unset;
 
-            // Compute reliable KeepInteriorPoint strictly inside rf.Face behind the pulled boundary curve.
-            Point3d keepPt = fallback?.KeepInteriorPoint ?? Point3d.Unset;
-            Point3d discardPt = fallback?.DiscardSidePoint ?? Point3d.Unset;
-
-            Point3d midOnCurve = pulledCurve.PointAtNormalizedLength(0.5);
-            if (midOnCurve.IsValid && stations.Length > 0)
-            {
-                int bestIdx = 0;
-                double bestD = double.MaxValue;
-                for (int i = 0; i < stations.Length; i++)
+                Point3d midOnCurve = pulledCurve.PointAtNormalizedLength(0.5);
+                if (midOnCurve.IsValid && stations.Length > 0)
                 {
-                    Point3d sp = RhinoEdgeSampler.ToPoint3d(isSide1 ? stations[i].Side1Sample.Position : stations[i].Side2Sample.Position);
-                    double d = sp.DistanceToSquared(midOnCurve);
-                    if (d < bestD) { bestD = d; bestIdx = i; }
-                }
-
-                Vector3d crossTan = RhinoEdgeSampler.ToVector3d(isSide1 ? stations[bestIdx].Side1Sample.CrossTangent : stations[bestIdx].Side2Sample.CrossTangent);
-                if (crossTan.Unitize())
-                {
-                    double step = System.Math.Clamp(stations[bestIdx].EffectiveRadius * 0.35, 0.05, 5.0);
-                    Point3d probeKeep = midOnCurve - crossTan * step;
-                    if (rf.UnderlyingSurface.ClosestPoint(probeKeep, out double ku, out double kv))
+                    int bestIdx = 0;
+                    double bestD = double.MaxValue;
+                    for (int i = 0; i < stations.Length; i++)
                     {
-                        Interval uDom = rf.Face.Domain(0);
-                        Interval vDom = rf.Face.Domain(1);
-                        ku = System.Math.Clamp(ku, uDom.T0, uDom.T1);
-                        kv = System.Math.Clamp(kv, vDom.T0, vDom.T1);
-                        if (rf.Face.IsPointOnFace(ku, kv) != PointFaceRelation.Exterior)
-                            keepPt = rf.UnderlyingSurface.PointAt(ku, kv);
+                        Point3d sp = RhinoEdgeSampler.ToPoint3d(isSide1 ? stations[i].Side1Sample.Position : stations[i].Side2Sample.Position);
+                        double d = sp.DistanceToSquared(midOnCurve);
+                        if (d < bestD) { bestD = d; bestIdx = i; }
                     }
-                    Point3d probeDiscard = midOnCurve + crossTan * step;
-                    if (rf.UnderlyingSurface.ClosestPoint(probeDiscard, out double du, out double dv))
-                        discardPt = rf.UnderlyingSurface.PointAt(du, dv);
-                }
-            }
 
-            result.Add(new FilletParentTrimEntry
-            {
-                ObjectId = rf.Ref.ObjectId,
-                FaceIndex = rf.Ref.FaceIndex,
-                IsSingleFaceBrep = rf.IsSingleFaceBrep,
-                ContactCurve = pulledCurve,
-                KeepInteriorPoint = keepPt,
-                DiscardSidePoint = discardPt
-            });
+                    Vector3d crossTan = RhinoEdgeSampler.ToVector3d(isSide1 ? stations[bestIdx].Side1Sample.CrossTangent : stations[bestIdx].Side2Sample.CrossTangent);
+                    if (crossTan.Unitize())
+                    {
+                        double baseStep = System.Math.Clamp(stations[bestIdx].EffectiveRadius * 0.35, 0.05, 5.0);
+                        // Shrink probe step if needed so KeepInteriorPoint lands strictly interior on narrow faces.
+                        double[] stepScales = { 1.0, 0.4, 0.15, 0.05 };
+                        foreach (double sc in stepScales)
+                        {
+                            double step = System.Math.Max(baseStep * sc, tol * 5.0);
+                            Point3d probeKeep = midOnCurve - crossTan * step;
+                            if (rf.UnderlyingSurface.ClosestPoint(probeKeep, out double ku, out double kv))
+                            {
+                                Interval uDom = rf.Face.Domain(0);
+                                Interval vDom = rf.Face.Domain(1);
+                                ku = System.Math.Clamp(ku, uDom.T0, uDom.T1);
+                                kv = System.Math.Clamp(kv, vDom.T0, vDom.T1);
+                                var rel = rf.Face.IsPointOnFace(ku, kv);
+                                if (rel == PointFaceRelation.Interior)
+                                {
+                                    keepPt = rf.UnderlyingSurface.PointAt(ku, kv);
+                                    break;
+                                }
+                                if (rel == PointFaceRelation.Boundary && sc == stepScales[^1])
+                                    keepPt = rf.UnderlyingSurface.PointAt(ku, kv);
+                            }
+                        }
+
+                        foreach (double sc in stepScales)
+                        {
+                            double step = System.Math.Max(baseStep * sc, tol * 5.0);
+                            Point3d probeDiscard = midOnCurve + crossTan * step;
+                            if (rf.UnderlyingSurface.ClosestPoint(probeDiscard, out double du, out double dv))
+                            {
+                                Interval uDom = rf.Face.Domain(0);
+                                Interval vDom = rf.Face.Domain(1);
+                                du = System.Math.Clamp(du, uDom.T0, uDom.T1);
+                                dv = System.Math.Clamp(dv, vDom.T0, vDom.T1);
+                                var rel = rf.Face.IsPointOnFace(du, dv);
+                                if (rel == PointFaceRelation.Interior || sc == stepScales[^1])
+                                {
+                                    discardPt = rf.UnderlyingSurface.PointAt(du, dv);
+                                    if (rel == PointFaceRelation.Interior)
+                                        break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                result.Add(new FilletParentTrimEntry
+                {
+                    ObjectId = rf.Ref.ObjectId,
+                    FaceIndex = rf.Ref.FaceIndex,
+                    IsSingleFaceBrep = rf.IsSingleFaceBrep,
+                    ContactCurve = pulledCurve,
+                    KeepInteriorPoint = keepPt,
+                    DiscardSidePoint = discardPt
+                });
+            }
         }
 
         return result.Count > 0 ? result : DuplicateTrimEntries(railFallbacks);

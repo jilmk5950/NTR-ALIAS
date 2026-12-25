@@ -190,11 +190,22 @@ public static class FilletRailSolver
                     ? ComputeExtendedSpineParam(rawExtendedSpine, tOverlapEnd, tUnionEnd, isStart: false, extMarginWorld)
                     : tOverlapEnd;
 
+                // When Extend is active, march well past tUnion so large-size offset contact rails
+                // (which sit ~Size/2..Size inward from the spine and can skim nearly tangent to a curved
+                // boundary rim like rwall x inner) still reach and detect the longer face's real outer boundary.
+                double marchOverrun = System.Math.Max(System.Math.Max(nominalSize * 3.5, extMarginWorld), overlapLen * 0.45);
+                double tExtendMarchStart = startFlow == EdgeAlignMode.Extend
+                    ? OffsetSpineParamOutward(rawExtendedSpine, System.Math.Min(tUnionStart, tExtendStart), isStart: true, marchOverrun)
+                    : tExtendStart;
+                double tExtendMarchEnd = endFlow == EdgeAlignMode.Extend
+                    ? OffsetSpineParamOutward(rawExtendedSpine, System.Math.Max(tUnionEnd, tExtendEnd), isStart: false, marchOverrun)
+                    : tExtendEnd;
+
                 double tMarchStart = startFlow is EdgeAlignMode.Edge or EdgeAlignMode.ConnectEnds or EdgeAlignMode.Extend
-                    ? System.Math.Min(tOverlapStart, System.Math.Min(tUnionStart, tExtendStart))
+                    ? System.Math.Min(tOverlapStart, System.Math.Min(tUnionStart, tExtendMarchStart))
                     : tOverlapStart;
                 double tMarchEnd = endFlow is EdgeAlignMode.Edge or EdgeAlignMode.ConnectEnds or EdgeAlignMode.Extend
-                    ? System.Math.Max(tOverlapEnd, System.Math.Max(tUnionEnd, tExtendEnd))
+                    ? System.Math.Max(tOverlapEnd, System.Math.Max(tUnionEnd, tExtendMarchEnd))
                     : tOverlapEnd;
 
                 // Apply Modify Range along the full overlap spine (disabled for closed periodic loops).
@@ -582,6 +593,20 @@ public static class FilletRailSolver
                     hasDiscontinuousSeams = true;
                 }
 
+                // Curvature-adaptive true-surface rail densification for smooth closed multi-face loops:
+                // wherever adjacent stations turn sharply (e.g. compact R=2..3 mm S-bends on Yin-Yang loops),
+                // insert exact Rhino Newton-solved stations directly on the real parent surfaces.
+                // Open fillets are intentionally excluded so Start/End Flow Control (Edge/Connect/Extend)
+                // skewed pairings and uniform parameterization remain intact.
+                if (isClosedLoop && !hasDiscontinuousSeams)
+                {
+                    rawStations = DensifyRailStationsAdaptively(
+                        rawStations, set1, set2, activeSpine,
+                        parameters, specify, tol, isClosedLoop,
+                        variableSizeEvaluator, centerRadiusEvaluator);
+                    nStations = rawStations.Length;
+                }
+
                 // Build smooth 3D contact curves and refined theoretical spine curve.
                 var pts1 = new Point3d[nStations];
                 var pts2 = new Point3d[nStations];
@@ -816,7 +841,7 @@ public static class FilletRailSolver
                 Curve? multiInt = TryIntersectFaceSets(set1, set2, useExtended: false, intTol, extendOuterEnds: true, nominalSize);
                 double probeOff = System.Math.Max(nominalSize * 0.7, tol * 20.0);
                 Curve? trimOff = TryIntersectTrimmedOffsetBreps(set1, set2, probeOff, intTol);
-                Curve? chosen = ChooseBestMultiFaceGuideSpine(trimOff, multiInt);
+                Curve? chosen = ChooseBestMultiFaceGuideSpine(trimOff, multiInt, preferOffsetWhenBothClosed: false);
                 if (chosen is not null)
                     return chosen;
             }
@@ -838,7 +863,7 @@ public static class FilletRailSolver
                 Curve? multiOffInt = TryIntersectTrimmedOffsetBreps(set1, set2, nominalSize, intTol)
                     ?? TryIntersectOffsetFaceSets(set1, set2, nominalSize, intTol, useExtended: false);
                 Curve? multiSrfInt = TryIntersectFaceSets(set1, set2, useExtended: false, intTol, extendOuterEnds: true, nominalSize);
-                Curve? chosen = ChooseBestMultiFaceGuideSpine(multiOffInt, multiSrfInt);
+                Curve? chosen = ChooseBestMultiFaceGuideSpine(multiOffInt, multiSrfInt, preferOffsetWhenBothClosed: true);
                 if (chosen is not null)
                     return chosen;
             }
@@ -854,7 +879,7 @@ public static class FilletRailSolver
             Curve? multiSrfInt = TryIntersectFaceSets(set1, set2, useExtended: false, intTol, extendOuterEnds: true, nominalSize);
             double probeOff = System.Math.Max(nominalSize * 0.7, tol * 20.0);
             Curve? multiTrimOff = TryIntersectTrimmedOffsetBreps(set1, set2, probeOff, intTol);
-            Curve? chosen = ChooseBestMultiFaceGuideSpine(multiTrimOff, multiSrfInt);
+            Curve? chosen = ChooseBestMultiFaceGuideSpine(multiTrimOff, multiSrfInt, preferOffsetWhenBothClosed: false);
             if (chosen is not null)
                 return chosen;
         }
@@ -886,27 +911,67 @@ public static class FilletRailSolver
     {
         var verifiedSegments = new List<Curve>();
         var allSegments = new List<Curve>();
+        var trimmedBreps1 = new List<Brep?>();
+        var trimmedBreps2 = new List<Brep?>();
         try
         {
-            foreach (var f1 in set1.Faces)
+            if (!useExtended)
             {
-                Surface s1 = useExtended ? f1.ExtendedSurface : f1.UnderlyingSurface;
-                foreach (var f2 in set2.Faces)
+                // Intersect exact trimmed single-face Breps first so already-trimmed parent faces
+                // (e.g. walls trimmed by a previous fillet pass) never produce phantom intersections
+                // across their discarded corners that bypass pre-rounded transition fillets.
+                foreach (var f1 in set1.Faces) trimmedBreps1.Add(f1.Face.DuplicateFace(false));
+                foreach (var f2 in set2.Faces) trimmedBreps2.Add(f2.Face.DuplicateFace(false));
+
+                for (int i = 0; i < trimmedBreps1.Count; i++)
                 {
-                    Surface s2 = useExtended ? f2.ExtendedSurface : f2.UnderlyingSurface;
-                    if (Intersection.SurfaceSurface(s1, s2, tol, out Curve[]? curves, out _) && curves is { Length: > 0 })
+                    Brep? b1 = trimmedBreps1[i];
+                    if (b1 is null || !b1.IsValid) continue;
+                    for (int j = 0; j < trimmedBreps2.Count; j++)
                     {
-                        foreach (var c in curves)
+                        Brep? b2 = trimmedBreps2[j];
+                        if (b2 is null || !b2.IsValid) continue;
+                        if (Intersection.BrepBrep(b1, b2, tol, out Curve[]? curves, out _) && curves is { Length: > 0 })
                         {
-                            if (c is not null && c.IsValid && c.GetLength() > tol * 2.0)
+                            foreach (var c in curves)
                             {
-                                allSegments.Add(c);
-                                if (!useExtended && IsCurveOnBothTrimmedFaces(c, f1, f2, tol))
+                                if (c is not null && c.IsValid && c.GetLength() > tol * 2.0)
+                                {
+                                    allSegments.Add(c);
                                     verifiedSegments.Add(c);
+                                }
+                                else
+                                {
+                                    c?.Dispose();
+                                }
                             }
-                            else
+                        }
+                    }
+                }
+            }
+
+            if (verifiedSegments.Count == 0)
+            {
+                foreach (var f1 in set1.Faces)
+                {
+                    Surface s1 = useExtended ? f1.ExtendedSurface : f1.UnderlyingSurface;
+                    foreach (var f2 in set2.Faces)
+                    {
+                        Surface s2 = useExtended ? f2.ExtendedSurface : f2.UnderlyingSurface;
+                        if (Intersection.SurfaceSurface(s1, s2, tol, out Curve[]? curves, out _) && curves is { Length: > 0 })
+                        {
+                            foreach (var c in curves)
                             {
-                                c?.Dispose();
+                                if (c is not null && c.IsValid && c.GetLength() > tol * 2.0)
+                                {
+                                    allSegments.Add(c);
+                                    if (!useExtended && IsCurveOnBothTrimmedFaces(c, f1, f2, tol))
+                                        verifiedSegments.Add(c);
+                                }
+                                else
+                                {
+                                    c?.Dispose();
+                                }
                             }
                         }
                     }
@@ -924,12 +989,17 @@ public static class FilletRailSolver
         }
         finally
         {
+            foreach (var b in trimmedBreps1) b?.Dispose();
+            foreach (var b in trimmedBreps2) b?.Dispose();
             foreach (var s in allSegments)
                 s.Dispose();
         }
     }
 
-    private static Curve? ChooseBestMultiFaceGuideSpine(Curve? offsetSpine, Curve? surfaceSpine)
+    private static Curve? ChooseBestMultiFaceGuideSpine(
+        Curve? offsetSpine,
+        Curve? surfaceSpine,
+        bool preferOffsetWhenBothClosed = true)
     {
         if (offsetSpine is null)
             return surfaceSpine;
@@ -952,6 +1022,20 @@ public static class FilletRailSolver
 
         double offLen = offsetSpine.GetLength();
         double srfLen = surfaceSpine.GetLength();
+
+        // When both spines are closed loops:
+        // - For ArcChord / ExistingTheoretical (!preferOffsetWhenBothClosed), the offset Brep is only a micro-gap bridge:
+        //   keep the exact trimmed surface intersection so synthetic offset corner fillets never mask a genuine crease.
+        // - For Radius (preferOffsetWhenBothClosed), keep the rolling-ball offset spine on smooth chains,
+        //   but fall back to the exact surface intersection if it has a sharp tangent kink (> 20 deg) where
+        //   Brep.CreateOffsetBrep would otherwise insert synthetic corner bridges that hide the parent crease.
+        if (offClosed && srfClosed && srfLen >= offLen * 0.85
+            && (!preferOffsetWhenBothClosed || HasSharpTangentKink(surfaceSpine, 20.0)))
+        {
+            offsetSpine.Dispose();
+            return surfaceSpine;
+        }
+
         if (offLen < srfLen * 0.75)
         {
             offsetSpine.Dispose();
@@ -960,6 +1044,45 @@ public static class FilletRailSolver
 
         surfaceSpine.Dispose();
         return offsetSpine;
+    }
+
+    private static bool HasSharpTangentKink(Curve curve, double thresholdDeg)
+    {
+        Interval dom = curve.Domain;
+        double span = dom.Length;
+        if (span <= 1e-9)
+            return false;
+
+        double cosThresh = System.Math.Cos(thresholdDeg * (System.Math.PI / 180.0));
+        double eps = span * 1e-4;
+
+        // Check periodic seam kink on closed curves.
+        if (curve.IsClosed)
+        {
+            Vector3d tStart = curve.TangentAtStart;
+            Vector3d tEnd = curve.TangentAtEnd;
+            if (tStart.Unitize() && tEnd.Unitize() && Vector3d.Multiply(tStart, tEnd) < cosThresh)
+                return true;
+        }
+
+        double tCur = dom.T0;
+        int guard = 0;
+        while (guard++ < 256 && curve.GetNextDiscontinuity(Continuity.G1_continuous, tCur, dom.T1, out double tDisc))
+        {
+            if (tDisc <= tCur + 1e-12 || tDisc >= dom.T1 - 1e-12)
+                break;
+
+            double tBefore = System.Math.Max(dom.T0, tDisc - eps);
+            double tAfter = System.Math.Min(dom.T1, tDisc + eps);
+            Vector3d ta = curve.TangentAt(tBefore);
+            Vector3d tb = curve.TangentAt(tAfter);
+            if (ta.Unitize() && tb.Unitize() && Vector3d.Multiply(ta, tb) < cosThresh)
+                return true;
+
+            tCur = tDisc;
+        }
+
+        return false;
     }
 
     private static Curve? TryIntersectTrimmedOffsetBreps(
@@ -982,6 +1105,28 @@ public static class FilletRailSolver
 
             try
             {
+                static bool TryFindInteriorFacePoint(BrepFace face, out double uOut, out double vOut, out Point3d ptOut)
+                {
+                    Interval uD = face.Domain(0);
+                    Interval vD = face.Domain(1);
+                    double[] grid = { 0.5, 0.25, 0.75, 0.12, 0.88, 0.05, 0.95 };
+                    foreach (double fu in grid)
+                    {
+                        double u = uD.ParameterAt(fu);
+                        foreach (double fv in grid)
+                        {
+                            double v = vD.ParameterAt(fv);
+                            if (face.IsPointOnFace(u, v) == PointFaceRelation.Interior)
+                            {
+                                uOut = u; vOut = v; ptOut = face.PointAt(u, v);
+                                return true;
+                            }
+                        }
+                    }
+                    uOut = uD.Mid; vOut = vD.Mid; ptOut = face.PointAt(uOut, vOut);
+                    return false;
+                }
+
                 foreach (var rf in set.Faces)
                 {
                     Brep? fb = rf.Face.DuplicateFace(false);
@@ -991,11 +1136,7 @@ public static class FilletRailSolver
                         continue;
                     }
 
-                    Interval uDom = fb.Faces[0].Domain(0);
-                    Interval vDom = fb.Faces[0].Domain(1);
-                    double um = uDom.Mid;
-                    double vm = vDom.Mid;
-                    Point3d midPt = fb.Faces[0].PointAt(um, vm);
+                    TryFindInteriorFacePoint(fb.Faces[0], out double um, out double vm, out Point3d midPt);
                     Vector3d bN = fb.Faces[0].NormalAt(um, vm);
                     if (fb.Faces[0].OrientationIsReversed)
                         bN = -bN;
@@ -1025,14 +1166,10 @@ public static class FilletRailSolver
                         continue;
                     }
 
-                    // Ensure JoinBreps did not invert the component relative to the set's oriented normals.
-                    Interval uDom = jb.Faces[0].Domain(0);
-                    Interval vDom = jb.Faces[0].Domain(1);
-                    Point3d p0 = jb.Faces[0].PointAt(uDom.Mid, vDom.Mid);
-                    Vector3d n0 = jb.Faces[0].NormalAt(uDom.Mid, vDom.Mid);
-                    if (jb.Faces[0].OrientationIsReversed)
-                        n0 = -n0;
-                    double sign = 1.0;
+                    // Verify actual 3D offset displacement at a strictly interior face point against the set's
+                    // target oriented normals (immune to trim holes and OrientationIsReversed / JoinBreps quirks).
+                    TryFindInteriorFacePoint(jb.Faces[0], out _, out _, out Point3d p0);
+                    Vector3d targetN = Vector3d.Unset;
                     double bestD = double.MaxValue;
                     foreach (var (refPt, refN) in orientedRefNormals)
                     {
@@ -1040,14 +1177,36 @@ public static class FilletRailSolver
                         if (d < bestD)
                         {
                             bestD = d;
-                            if (n0.Unitize() && Vector3d.Multiply(n0, refN) < 0.0)
-                                sign = -1.0;
-                            else
-                                sign = 1.0;
+                            targetN = refN;
                         }
                     }
 
-                    Brep[]? offsets = Brep.CreateOffsetBrep(jb, sign * offsetDistance, solid: false, extend: false, tolerance: offTol, out _, out _);
+                    Brep[]? offsets = Brep.CreateOffsetBrep(jb, offsetDistance, solid: false, extend: false, tolerance: offTol, out _, out _);
+                    bool wrongSide = false;
+                    if (offsets is { Length: > 0 } && targetN.IsValid && targetN.Unitize())
+                    {
+                        Point3d closestOff = Point3d.Unset;
+                        double minOffD = double.MaxValue;
+                        foreach (var ob in offsets)
+                        {
+                            if (ob is null || !ob.IsValid || ob.Faces.Count == 0) continue;
+                            Point3d cp = ob.ClosestPoint(p0);
+                            double cd = cp.DistanceToSquared(p0);
+                            if (cd < minOffD) { minOffD = cd; closestOff = cp; }
+                        }
+                        if (closestOff.IsValid && Vector3d.Multiply(closestOff - p0, targetN) < 0.0)
+                            wrongSide = true;
+                    }
+
+                    if (wrongSide || offsets is null || offsets.Length == 0)
+                    {
+                        if (offsets is not null)
+                        {
+                            foreach (var ob in offsets) ob?.Dispose();
+                        }
+                        offsets = Brep.CreateOffsetBrep(jb, -offsetDistance, solid: false, extend: false, tolerance: offTol, out _, out _);
+                    }
+
                     jb.Dispose();
                     if (offsets is { Length: > 0 })
                     {
@@ -1546,6 +1705,26 @@ public static class FilletRailSolver
         return double.IsFinite(len) ? len : curve.PointAt(t0).DistanceTo(curve.PointAt(t1));
     }
 
+    private static double OffsetSpineParamOutward(
+        Curve rawExtendedSpine,
+        double tFrom,
+        bool isStart,
+        double extraWorldLen)
+    {
+        double dom0 = rawExtendedSpine.Domain.T0;
+        double dom1 = rawExtendedSpine.Domain.T1;
+        double curLenFromStart = ComputeSpineArcDistance(rawExtendedSpine, dom0, System.Math.Clamp(tFrom, dom0, dom1));
+        double totalLen = System.Math.Max(rawExtendedSpine.GetLength(), 1e-6);
+        double targetLen = isStart
+            ? System.Math.Max(totalLen * 0.005, curLenFromStart - extraWorldLen)
+            : System.Math.Min(totalLen * 0.995, curLenFromStart + extraWorldLen);
+
+        if (rawExtendedSpine.LengthParameter(targetLen, out double tOut))
+            return System.Math.Clamp(tOut, dom0, dom1);
+
+        return isStart ? dom0 : dom1;
+    }
+
     private static double ComputeExtendedSpineParam(
         Curve rawExtendedSpine,
         double tOverlapBound,
@@ -1621,21 +1800,55 @@ public static class FilletRailSolver
         double f1End = endRangeTrimmed ? 1.0 : FindRailFaceBoundaryFraction(marched, set1, isSide1: true, isStart: false, MapSpineParamToFraction(t1End), tol, out hit1End);
         double f2End = endRangeTrimmed ? 1.0 : FindRailFaceBoundaryFraction(marched, set2, isSide1: false, isStart: false, MapSpineParamToFraction(t2End), tol, out hit2End);
 
-        // When one side completely encloses the other (e.g. a boss/half-cylinder intersecting a large base plane),
-        // the enclosing plane never exits a real end boundary along the rail. Keep Edge/Connect aligned to the
-        // terminating side's real end boundary instead of stretching the enclosing rail wildly to 0.0 / 1.0.
-        double f1EdgeStart = (!hit1Start && hit2Start) ? f2Start : f1Start;
-        double f2EdgeStart = (!hit2Start && hit1Start) ? f1Start : f2Start;
-        double f1EdgeEnd = (!hit1End && hit2End) ? f2End : f1End;
-        double f2EdgeEnd = (!hit2End && hit1End) ? f1End : f2End;
-
-        // Compute contact-rail-based Extend targets so oblique corners or large enclosing base planes
-        // never stop short of the shared face-intersection tip or drag Extend into curled extrapolation zones.
         double extMarginFrac = System.Math.Clamp(extMarginWorld / activeLen, 0.0, 0.45);
+        double maxStaggerFrac = System.Math.Clamp(System.Math.Max(extMarginWorld * 1.35, overlapLen * 0.14) / activeLen, extMarginFrac, 0.30);
+
+        // For Edge / ConnectEnds ONLY: detect an enclosing parent surface (e.g. a large base/inner plane
+        // extending far past a curved wall) so Edge/Connect never stretch a cross-section 15-20 mm diagonally.
+        // Extend intentionally preserves the true hit flags so Extend reaches the longer face's full boundary
+        // (matching Alias Extend behavior on staggered walls like rwall x inner).
+        bool edgeHit1Start = hit1Start, edgeHit2Start = hit2Start;
+        bool edgeHit1End = hit1End, edgeHit2End = hit2End;
+        if (!startRangeTrimmed && edgeHit1Start && edgeHit2Start &&
+            System.Math.Abs(f1Start - f2Start) > maxStaggerFrac)
+        {
+            if (f2Start < f1Start) edgeHit2Start = false;
+            else edgeHit1Start = false;
+        }
+        if (!endRangeTrimmed && edgeHit1End && edgeHit2End &&
+            System.Math.Abs(f1End - f2End) > maxStaggerFrac)
+        {
+            if (f2End > f1End) edgeHit2End = false;
+            else edgeHit1End = false;
+        }
+
+        double f1EdgeStart = (!edgeHit1Start && edgeHit2Start) ? f2Start : f1Start;
+        double f2EdgeStart = (!edgeHit2Start && edgeHit1Start) ? f1Start : f2Start;
+        double f1EdgeEnd = (!edgeHit1End && edgeHit2End) ? f2End : f1End;
+        double f2EdgeEnd = (!edgeHit2End && edgeHit1End) ? f1End : f2End;
+
+        // Compute contact-rail-based Extend targets, then clamp only if an extrapolated surface actually curls
+        // or collapses section radius.
         double enclosingExtWorld = System.Math.Min(overlapLen * 0.15, System.Math.Max(extMarginWorld, overlapLen * 0.08));
         double enclosingExtFrac = System.Math.Clamp(enclosingExtWorld / activeLen, extMarginFrac, 0.45);
-        double fRailExt0 = ComputeRailExtendFraction(isStart: true, f1Start, hit1Start, f2Start, hit2Start, fOverlap0, fExt0, extMarginFrac, enclosingExtFrac);
-        double fRailExt1 = ComputeRailExtendFraction(isStart: false, f1End, hit1End, f2End, hit2End, fOverlap1, fExt1, extMarginFrac, enclosingExtFrac);
+        double spineCheckTol = System.Math.Max(tol * 25.0, 0.05);
+        bool spineEnd0Inside1 = IsPointInsideFaceSet(set1, marched[0].SpinePoint, spineCheckTol);
+        bool spineEnd0Inside2 = IsPointInsideFaceSet(set2, marched[0].SpinePoint, spineCheckTol);
+        bool spineEnd1Inside1 = IsPointInsideFaceSet(set1, marched[^1].SpinePoint, spineCheckTol);
+        bool spineEnd1Inside2 = IsPointInsideFaceSet(set2, marched[^1].SpinePoint, spineCheckTol);
+        double fRailExt0 = ComputeRailExtendFraction(isStart: true, f1Start, hit1Start, f2Start, hit2Start, fOverlap0, fExt0, extMarginFrac, enclosingExtFrac, spineEnd0Inside1, spineEnd0Inside2);
+        double fRailExt1 = ComputeRailExtendFraction(isStart: false, f1End, hit1End, f2End, hit2End, fOverlap1, fExt1, extMarginFrac, enclosingExtFrac, spineEnd1Inside1, spineEnd1Inside2);
+
+        double fSafeStart = ClampFractionBeforeExtensionCurl(marched, set1, set2, isStart: true, fAnchor: System.Math.Max(fOverlap0, System.Math.Max(f1EdgeStart, f2EdgeStart)), fTarget: fRailExt0, tol);
+        double fSafeEnd = ClampFractionBeforeExtensionCurl(marched, set1, set2, isStart: false, fAnchor: System.Math.Min(fOverlap1, System.Math.Min(f1EdgeEnd, f2EdgeEnd)), fTarget: fRailExt1, tol);
+        fRailExt0 = fSafeStart;
+        fRailExt1 = fSafeEnd;
+
+        // Also guard Edge/Connect if a face's apparent boundary fell past an extrapolation curl.
+        f1EdgeStart = System.Math.Max(f1EdgeStart, ClampFractionBeforeExtensionCurl(marched, set1, set2, isStart: true, fAnchor: fOverlap0, fTarget: f1EdgeStart, tol));
+        f2EdgeStart = System.Math.Max(f2EdgeStart, ClampFractionBeforeExtensionCurl(marched, set1, set2, isStart: true, fAnchor: fOverlap0, fTarget: f2EdgeStart, tol));
+        f1EdgeEnd = System.Math.Min(f1EdgeEnd, ClampFractionBeforeExtensionCurl(marched, set1, set2, isStart: false, fAnchor: fOverlap1, fTarget: f1EdgeEnd, tol));
+        f2EdgeEnd = System.Math.Min(f2EdgeEnd, ClampFractionBeforeExtensionCurl(marched, set1, set2, isStart: false, fAnchor: fOverlap1, fTarget: f2EdgeEnd, tol));
 
         ComputeEndRailFractions(startFlow, isStart: true, fOverlap0, fRailExt0, f1EdgeStart, f2EdgeStart, out double s1Start, out double s2Start);
         ComputeEndRailFractions(endFlow, isStart: false, fOverlap1, fRailExt1, f1EdgeEnd, f2EdgeEnd, out double s1End, out double s2End);
@@ -1673,6 +1886,93 @@ public static class FilletRailSolver
         return result;
     }
 
+    /// <summary>
+    /// Guards outer flow-control extension zones against extrapolated high-degree surfaces curling sharply
+    /// or collapsing effective fillet radius. Only clamps stations outside BOTH real trimmed faces (or outside
+    /// at least one real trimmed face once the extrapolated surface begins curling sharply relative to the body).
+    /// </summary>
+    private static double ClampFractionBeforeExtensionCurl(
+        RawStation[] marched,
+        ResolvedFilletFaceSet set1,
+        ResolvedFilletFaceSet set2,
+        bool isStart,
+        double fAnchor,
+        double fTarget,
+        double tol)
+    {
+        int n = marched.Length;
+        if (n < 8)
+            return fTarget;
+
+        double anchor = System.Math.Clamp(fAnchor, 0.0, 1.0);
+        double target = System.Math.Clamp(fTarget, 0.0, 1.0);
+        if (isStart ? (target >= anchor - 1e-4) : (target <= anchor + 1e-4))
+            return target;
+
+        int idxAnchor = System.Math.Clamp((int)System.Math.Round(anchor * (n - 1)), 1, n - 2);
+        int idxTarget = System.Math.Clamp((int)System.Math.Round(target * (n - 1)), 0, n - 1);
+
+        // Estimate baseline per-station normal turn and effective radius inside the interior body.
+        int bodyLo = System.Math.Clamp((int)(n * 0.25), 1, n - 3);
+        int bodyHi = System.Math.Clamp((int)(n * 0.75), bodyLo + 1, n - 2);
+        double bodyAngSum = 0.0;
+        int bodySteps = 0;
+        for (int i = bodyLo; i < bodyHi; i++)
+        {
+            double a1 = Vector3d.VectorAngle(marched[i].N1, marched[i + 1].N1) * (180.0 / System.Math.PI);
+            double a2 = Vector3d.VectorAngle(marched[i].N2, marched[i + 1].N2) * (180.0 / System.Math.PI);
+            bodyAngSum += System.Math.Max(a1, a2);
+            bodySteps++;
+        }
+        double avgBodyAng = bodySteps > 0 ? bodyAngSum / bodySteps : 1.5;
+        double maxAllowedExtAng = System.Math.Max(avgBodyAng * 3.0, 5.5);
+        double lagTol = System.Math.Max(tol * 25.0, 0.03);
+        double anchorEffR = System.Math.Max(marched[idxAnchor].EffectiveRadius, 1e-4);
+
+        if (isStart)
+        {
+            int lastSafe = idxAnchor;
+            for (int i = idxAnchor - 1; i >= idxTarget; i--)
+            {
+                bool in1 = IsPointInsideFaceSet(set1, marched[i].P1, lagTol);
+                bool in2 = IsPointInsideFaceSet(set2, marched[i].P2, lagTol);
+                if (!in1 || !in2)
+                {
+                    double a1 = Vector3d.VectorAngle(marched[i].N1, marched[i + 1].N1) * (180.0 / System.Math.PI);
+                    double a2 = Vector3d.VectorAngle(marched[i].N2, marched[i + 1].N2) * (180.0 / System.Math.PI);
+                    double stepAng = System.Math.Max(a1, a2);
+                    bool radCollapse = marched[i].EffectiveRadius < anchorEffR * 0.40;
+                    if (stepAng > maxAllowedExtAng || radCollapse)
+                        break;
+                }
+                lastSafe = i;
+            }
+            double safeFrac = (double)lastSafe / (n - 1);
+            return System.Math.Max(target, safeFrac);
+        }
+        else
+        {
+            int lastSafe = idxAnchor;
+            for (int i = idxAnchor + 1; i <= idxTarget; i++)
+            {
+                bool in1 = IsPointInsideFaceSet(set1, marched[i].P1, lagTol);
+                bool in2 = IsPointInsideFaceSet(set2, marched[i].P2, lagTol);
+                if (!in1 || !in2)
+                {
+                    double a1 = Vector3d.VectorAngle(marched[i - 1].N1, marched[i].N1) * (180.0 / System.Math.PI);
+                    double a2 = Vector3d.VectorAngle(marched[i - 1].N2, marched[i].N2) * (180.0 / System.Math.PI);
+                    double stepAng = System.Math.Max(a1, a2);
+                    bool radCollapse = marched[i].EffectiveRadius < anchorEffR * 0.40;
+                    if (stepAng > maxAllowedExtAng || radCollapse)
+                        break;
+                }
+                lastSafe = i;
+            }
+            double safeFrac = (double)lastSafe / (n - 1);
+            return System.Math.Min(target, safeFrac);
+        }
+    }
+
     private static double ComputeRailExtendFraction(
         bool isStart,
         double f1Boundary,
@@ -1682,14 +1982,27 @@ public static class FilletRailSolver
         double fOverlap,
         double fallbackSpineExt,
         double extMarginFrac,
-        double enclosingExtFrac)
+        double enclosingExtFrac,
+        bool spineEndpointInside1,
+        bool spineEndpointInside2)
     {
-        // When only one side has a real boundary crossing while the other side is an enclosing surface
-        // that never exits along the active rail, anchor at the outermost of the contact-rail exit and the
-        // real shared face-intersection boundary (so tapered/oblique face tips never pull Extend short of the
-        // face corner), then extend cleanly outward by enclosingExtFrac.
+        // When only one side's contact rail exited its face while the other side's contact rail stayed inside:
+        // distinguish a genuinely enclosing surface (like a huge base plane, where even the spine endpoint stays
+        // strictly inside the longer face -> use bounded enclosingExtFrac) from a finite curved longer face
+        // (like inner at large fillet sizes, where the spine already exited the face rim while the inward-offset
+        // contact rail remained inside -> extend cleanly to the outer valid march reach along that face).
         if (hit1RealBoundary ^ hit2RealBoundary)
         {
+            bool longerIsSide2 = hit1RealBoundary;
+            bool longerTrulyEncloses = longerIsSide2 ? spineEndpointInside2 : spineEndpointInside1;
+            if (!longerTrulyEncloses)
+            {
+                double fLong = longerIsSide2 ? f2Boundary : f1Boundary;
+                return isStart
+                    ? System.Math.Clamp(System.Math.Min(fLong, fOverlap), 0.0, 1.0)
+                    : System.Math.Clamp(System.Math.Max(fLong, fOverlap), 0.0, 1.0);
+            }
+
             double fReal = hit1RealBoundary ? f1Boundary : f2Boundary;
             double fAnchor = isStart
                 ? System.Math.Min(fReal, fOverlap)
@@ -3599,18 +3912,182 @@ public static class FilletRailSolver
             CrossCurvatureRate: dKappaDs);
     }
 
+    private static RawStation[] DensifyRailStationsAdaptively(
+        RawStation[] initialStations,
+        ResolvedFilletFaceSet set1,
+        ResolvedFilletFaceSet set2,
+        Curve activeSpine,
+        FilletParameters parameters,
+        FilletSpecifyMode specify,
+        double tol,
+        bool isClosedLoop,
+        Func<double, double>? variableSizeEvaluator,
+        Func<FilletRailStation, double, double>? centerRadiusEvaluator)
+    {
+        if (initialStations.Length < 4)
+            return initialStations;
+
+        const double normalTurnThresholdDeg = 3.0;
+        const int maxPasses = 3;
+        const int maxExtraStations = 140;
+
+        // Build a smooth 3D guide curve through the current stations' spine points so midpoint queries
+        // remain valid even after open-end Start/End flow control shifted the rail range.
+        var spinePts = new Point3d[initialStations.Length];
+        for (int i = 0; i < initialStations.Length; i++)
+            spinePts[i] = initialStations[i].SpinePoint;
+        CurveKnotStyle style = isClosedLoop ? CurveKnotStyle.ChordPeriodic : CurveKnotStyle.Chord;
+        Curve? guide = Curve.CreateInterpolatedCurve(spinePts, 3, style) ?? Curve.CreateInterpolatedCurve(spinePts, 3);
+        Curve querySpine = (guide is not null && guide.IsValid && guide.GetLength() > tol) ? guide : activeSpine;
+
+        try
+        {
+            var list = new List<RawStation>(initialStations.Length + 64);
+            list.AddRange(initialStations);
+            int addedTotal = 0;
+
+            for (int pass = 0; pass < maxPasses && addedTotal < maxExtraStations; pass++)
+            {
+                bool anyInserted = false;
+                var next = new List<RawStation>(list.Count + 32);
+
+                for (int i = 0; i < list.Count - 1; i++)
+                {
+                    var a = list[i];
+                    var b = list[i + 1];
+                    next.Add(a);
+
+                    if (addedTotal >= maxExtraStations)
+                        continue;
+
+                    double ang1 = Vector3d.VectorAngle(a.N1, b.N1) * (180.0 / System.Math.PI);
+                    double ang2 = Vector3d.VectorAngle(a.N2, b.N2) * (180.0 / System.Math.PI);
+                    double step1 = a.P1.DistanceTo(b.P1);
+                    double step2 = a.P2.DistanceTo(b.P2);
+                    double avgStep = 0.5 * (step1 + step2);
+
+                    if ((ang1 > normalTurnThresholdDeg || ang2 > normalTurnThresholdDeg) &&
+                        avgStep > System.Math.Max(tol * 5.0, 0.02))
+                    {
+                        Point3d midProbe = 0.5 * (a.SpinePoint + b.SpinePoint);
+                        if (!querySpine.ClosestPoint(midProbe, out double tMid))
+                            continue;
+
+                        double uMid = 0.5 * (a.NormalizedU + b.NormalizedU);
+                        Vector3d tanMid = querySpine.TangentAt(tMid);
+                        Vector3d? tanOverride = tanMid.Unitize() ? tanMid : null;
+
+                        if (TrySolveStationAtSpineParam(
+                                set1, set2, querySpine, tMid, uMid,
+                                parameters, specify, tol,
+                                variableSizeEvaluator, centerRadiusEvaluator,
+                                prev: a,
+                                out RawStation midSolved, out _,
+                                faceProbeOrigin: midProbe,
+                                tangentOverride: tanOverride))
+                        {
+                            // Validate geometric monotonicity so an extension fold never inserts a rogue point.
+                            double d1a = midSolved.P1.DistanceTo(a.P1);
+                            double d1b = midSolved.P1.DistanceTo(b.P1);
+                            double d2a = midSolved.P2.DistanceTo(a.P2);
+                            double d2b = midSolved.P2.DistanceTo(b.P2);
+                            double max1 = System.Math.Max(step1 * 0.92, tol * 10.0);
+                            double max2 = System.Math.Max(step2 * 0.92, tol * 10.0);
+                            bool sane1 = d1a <= max1 && d1b <= max1;
+                            bool sane2 = d2a <= max2 && d2b <= max2;
+
+                            if (sane1 && sane2)
+                            {
+                                next.Add(midSolved);
+                                addedTotal++;
+                                anyInserted = true;
+                            }
+                        }
+                    }
+                }
+
+                next.Add(list[^1]);
+                list = next;
+                if (!anyInserted)
+                    break;
+            }
+
+            if (addedTotal == 0)
+                return initialStations;
+
+            // Re-parameterize NormalizedU smoothly by cumulative 3D contact chord length on [0, 1].
+            int m = list.Count;
+            var cum = new double[m];
+            cum[0] = 0.0;
+            for (int i = 1; i < m; i++)
+            {
+                double ds = 0.5 * (list[i].P1.DistanceTo(list[i - 1].P1) + list[i].P2.DistanceTo(list[i - 1].P2));
+                cum[i] = cum[i - 1] + System.Math.Max(ds, 1e-9);
+            }
+            double totalLen = System.Math.Max(cum[m - 1], 1e-9);
+            var result = new RawStation[m];
+            for (int i = 0; i < m; i++)
+            {
+                var st = list[i];
+                st.NormalizedU = i == 0 ? 0.0 : (i == m - 1 ? 1.0 : cum[i] / totalLen);
+                result[i] = st;
+            }
+            return result;
+        }
+        finally
+        {
+            guide?.Dispose();
+        }
+    }
+
     private static Vector3d EstimateRailTangent(Point3d[] pts, int i, bool isClosedLoop = false)
     {
         int n = pts.Length;
+        if (n < 2)
+            return Vector3d.XAxis;
+
         Vector3d t;
-        if (isClosedLoop && n >= 3 && (i == 0 || i == n - 1))
-            t = pts[1] - pts[n - 2];
-        else if (i == 0)
-            t = pts[1] - pts[0];
-        else if (i == n - 1)
-            t = pts[n - 1] - pts[n - 2];
+        if (n >= 3)
+        {
+            if (isClosedLoop && (i == 0 || i == n - 1))
+            {
+                Vector3d vPrev = pts[0] - pts[n - 2];
+                Vector3d vNext = pts[1] - pts[0];
+                double dPrev = System.Math.Max(vPrev.Length, 1e-9);
+                double dNext = System.Math.Max(vNext.Length, 1e-9);
+                t = (dPrev * dPrev) * vNext + (dNext * dNext) * vPrev;
+            }
+            else if (i == 0)
+            {
+                Vector3d v1 = pts[1] - pts[0];
+                Vector3d v2 = pts[2] - pts[1];
+                double d1 = System.Math.Max(v1.Length, 1e-9);
+                double d2 = System.Math.Max(v2.Length, 1e-9);
+                // Exact 3-point Lagrange derivative at x0 for non-uniform spacing (d1, d2).
+                t = ((2.0 * d1 + d2) / (d1 * (d1 + d2))) * v1 - (d1 / (d2 * (d1 + d2))) * v2;
+            }
+            else if (i == n - 1)
+            {
+                Vector3d v1 = pts[n - 1] - pts[n - 2];
+                Vector3d v2 = pts[n - 2] - pts[n - 3];
+                double d1 = System.Math.Max(v1.Length, 1e-9);
+                double d2 = System.Math.Max(v2.Length, 1e-9);
+                t = ((2.0 * d1 + d2) / (d1 * (d1 + d2))) * v1 - (d1 / (d2 * (d1 + d2))) * v2;
+            }
+            else
+            {
+                Vector3d vPrev = pts[i] - pts[i - 1];
+                Vector3d vNext = pts[i + 1] - pts[i];
+                double dPrev = System.Math.Max(vPrev.Length, 1e-9);
+                double dNext = System.Math.Max(vNext.Length, 1e-9);
+                // Exact 3-point chord-weighted parabolic tangent for non-uniform spacing.
+                t = (dPrev * dPrev) * vNext + (dNext * dNext) * vPrev;
+            }
+        }
         else
-            t = pts[i + 1] - pts[i - 1];
+        {
+            t = pts[1] - pts[0];
+        }
 
         if (!t.Unitize())
             t = Vector3d.XAxis;

@@ -328,7 +328,7 @@ public sealed class FilletHistoryHandler : IFeatureHistoryHandler
         }
     }
 
-    private static void RunWithNativeHistoryUpdatePaused(Action action)
+    public static void RunWithNativeHistoryUpdatePaused(Action action)
     {
         bool prevSync = _isSyncingPostReplay;
         bool prevUpdate = global::Rhino.ApplicationSettings.HistorySettings.UpdateEnabled;
@@ -449,9 +449,15 @@ public sealed class FilletHistoryHandler : IFeatureHistoryHandler
         return changed;
     }
 
-    private static void RecordParentSerialSnapshot(RhinoDoc doc, FilletDefinition def)
+    private static void RecordParentSerialSnapshot(RhinoDoc doc, FilletDefinition def) =>
+        RecordParentSerialSnapshot(doc, def.GetDistinctParentIds());
+
+    /// <summary>
+    /// Records the current <see cref="RhinoObject.RuntimeSerialNumber"/> of plugin-trimmed parents
+    /// so neither the owning fillet nor upstream fillets mistake a committed trim for a user edit.
+    /// </summary>
+    public static void RecordParentSerialSnapshot(RhinoDoc doc, IEnumerable<Guid> parentIds)
     {
-        var parentIds = def.GetDistinctParentIds();
         lock (PostReplayLock)
         {
             foreach (Guid pid in parentIds)
@@ -460,6 +466,30 @@ public sealed class FilletHistoryHandler : IFeatureHistoryHandler
                 if (obj is not null)
                     SelfWrittenParentSerials[pid] = obj.RuntimeSerialNumber;
             }
+        }
+    }
+
+    /// <summary>
+    /// Detaches upstream auto-history on a parent object that is being trimmed by a downstream fillet
+    /// (for example, an earlier fillet surface trimmed by a subsequent closed-loop fillet) so upstream
+    /// history replays will never overwrite or fragment the downstream trim.
+    /// </summary>
+    public static void DetachUpstreamHistoryOnTrimmedParent(RhinoDoc doc, RhinoObject parentObj)
+    {
+        if (parentObj is null)
+            return;
+
+        if (parentObj.HasHistoryRecord())
+            BlendHistoryManager.PrepareObjectForManagedReplace(parentObj, keepNativeHistory: false);
+
+        if (FilletDefinition.TryReadFromObject(parentObj, out var upstreamDef) && upstreamDef is not null &&
+            (upstreamDef.AutoUpdateHistory || upstreamDef.UsesNativeHistory))
+        {
+            upstreamDef.AutoUpdateHistory = false;
+            upstreamDef.UsesNativeHistory = false;
+            using var attrs = parentObj.Attributes.Duplicate();
+            upstreamDef.WriteToAttributes(attrs);
+            doc.Objects.ModifyAttributes(parentObj, attrs, quiet: true);
         }
     }
 
@@ -505,26 +535,10 @@ public sealed class FilletHistoryHandler : IFeatureHistoryHandler
                     var parentObj = doc.Objects.FindId(parentId);
                     if (parentObj?.Geometry is Brep curBrep && curBrep.IsValid)
                     {
-                        if (curBrep.Faces.Count == 1)
-                        {
-                            Surface? dupSrf = curBrep.Faces[0].UnderlyingSurface()?.Duplicate() as Surface;
-                            if (dupSrf is not null)
-                            {
-                                sourceBrep = Brep.CreateFromSurface(dupSrf);
-                                dupSrf.Dispose();
-                                if (sourceBrep is not null)
-                                {
-                                    ownsSource = true;
-                                    if (curBrep.Faces[0].OrientationIsReversed)
-                                        sourceBrep.Flip();
-                                }
-                            }
-                        }
-                        else
-                        {
-                            sourceBrep = curBrep.DuplicateBrep();
-                            ownsSource = sourceBrep is not null;
-                        }
+                        // Always preserve existing user trim loops (e.g. inner holes on a base plane)
+                        // when no pre-trim snapshot was supplied; never rebuild an untrimmed surface here.
+                        sourceBrep = curBrep.DuplicateBrep();
+                        ownsSource = sourceBrep is not null;
                     }
                 }
 
@@ -535,7 +549,7 @@ public sealed class FilletHistoryHandler : IFeatureHistoryHandler
                 foreach (var g in group) entryList.Add(g.Entry);
 
                 using Brep? trimmedBrep = sourceBrep.Faces.Count == 1
-                    ? TrySplitSingleFaceBrepKeepInterior(sourceBrep, entryList[0].ContactCurve!, entryList[0].KeepInteriorPoint, tol)
+                    ? TrySplitSingleFaceBrepKeepInterior(sourceBrep, entryList, tol)
                     : TryTrimPolysurfaceFacesKeepInterior(sourceBrep, entryList, tol);
 
                 if (trimmedBrep is null)
@@ -621,21 +635,12 @@ public sealed class FilletHistoryHandler : IFeatureHistoryHandler
 
                 if (entriesByFace.TryGetValue(fIdx, out var faceEntries))
                 {
-                    Brep current = facePiece;
-                    foreach (var entry in faceEntries)
-                    {
-                        Brep? trimmed = TrySplitSingleFaceBrepKeepInterior(
-                            current, entry.ContactCurve!, entry.KeepInteriorPoint, tol);
-                        if (trimmed is null || !trimmed.IsValid)
-                        {
-                            current.Dispose();
-                            return null;
-                        }
-                        current.Dispose();
-                        current = trimmed;
-                        anyTrimmed = true;
-                    }
-                    pieces.Add(current);
+                    Brep? trimmed = TrySplitSingleFaceBrepKeepInterior(facePiece, faceEntries, tol);
+                    facePiece.Dispose();
+                    if (trimmed is null || !trimmed.IsValid)
+                        return null;
+                    pieces.Add(trimmed);
+                    anyTrimmed = true;
                 }
                 else
                 {
@@ -723,23 +728,86 @@ public sealed class FilletHistoryHandler : IFeatureHistoryHandler
         Brep singleFaceBrep,
         Curve splitCurve,
         Point3d keepInteriorPoint,
+        double tol,
+        Point3d discardSidePoint = default)
+    {
+        var single = new[]
+        {
+            new FilletParentTrimEntry
+            {
+                ObjectId = Guid.Empty,
+                FaceIndex = 0,
+                IsSingleFaceBrep = true,
+                ContactCurve = splitCurve,
+                KeepInteriorPoint = keepInteriorPoint,
+                DiscardSidePoint = discardSidePoint.IsValid ? discardSidePoint : Point3d.Unset
+            }
+        };
+        return TrySplitSingleFaceBrepKeepInterior(singleFaceBrep, single, tol);
+    }
+
+    /// <summary>
+    /// Splits a single-face Brep by one or more contact curves belonging to that face and selects
+    /// the surviving interior piece using both <see cref="FilletParentTrimEntry.KeepInteriorPoint"/>
+    /// and <see cref="FilletParentTrimEntry.DiscardSidePoint"/> (never picking a discard-side piece
+    /// via untrimmed surface closest-point projection).
+    /// </summary>
+    public static Brep? TrySplitSingleFaceBrepKeepInterior(
+        Brep singleFaceBrep,
+        IReadOnlyList<FilletParentTrimEntry> entriesForFace,
         double tol)
     {
-        if (singleFaceBrep.Faces.Count != 1)
+        if (singleFaceBrep.Faces.Count != 1 || entriesForFace.Count == 0)
+            return null;
+
+        var rawCurves = new List<Curve>(entriesForFace.Count);
+        foreach (var e in entriesForFace)
+        {
+            if (e.ContactCurve is not null && e.ContactCurve.IsValid)
+                rawCurves.Add(e.ContactCurve);
+        }
+        if (rawCurves.Count == 0)
             return null;
 
         BrepFace face = singleFaceBrep.Faces[0];
-        Brep? splitResult = face.Split(new[] { splitCurve }, tol);
+        Curve[]? joined = rawCurves.Count > 1
+            ? Curve.JoinCurves(rawCurves, System.Math.Max(tol * 10.0, 1e-2))
+            : null;
+        var splitCurves = new List<Curve>();
+        bool ownsSplitCurves = false;
+        if (joined is { Length: > 0 })
+        {
+            splitCurves.AddRange(joined);
+            ownsSplitCurves = true;
+        }
+        else
+        {
+            splitCurves.AddRange(rawCurves);
+        }
+
+        Brep? splitResult = null;
         try
         {
+            splitResult = face.Split(splitCurves, tol);
             if (splitResult is null || splitResult.Faces.Count < 2)
             {
                 splitResult?.Dispose();
                 splitResult = null;
 
-                using Curve? extendedOnSrf = TryExtendCurveOnFaceToBoundary(splitCurve, face);
-                if (extendedOnSrf is not null)
-                    splitResult = face.Split(new[] { extendedOnSrf }, tol);
+                var extCurves = new List<Curve>(splitCurves.Count);
+                try
+                {
+                    foreach (var sc in splitCurves)
+                    {
+                        Curve? ext = TryExtendCurveOnFaceToBoundary(sc, face);
+                        extCurves.Add(ext ?? sc.DuplicateCurve());
+                    }
+                    splitResult = face.Split(extCurves, tol);
+                }
+                finally
+                {
+                    foreach (var c in extCurves) c.Dispose();
+                }
             }
 
             if (splitResult is null || splitResult.Faces.Count < 2)
@@ -747,63 +815,104 @@ public sealed class FilletHistoryHandler : IFeatureHistoryHandler
                 splitResult?.Dispose();
                 splitResult = null;
 
-                Curve[]? pulled = Curve.PullToBrepFace(splitCurve, face, System.Math.Max(tol, 1e-4));
-                if (pulled is { Length: > 0 })
+                var pulledExt = new List<Curve>();
+                try
                 {
-                    try
+                    foreach (var sc in splitCurves)
                     {
-                        var extList = new List<Curve>(pulled.Length);
-                        try
+                        Curve[]? pulled = Curve.PullToBrepFace(sc, face, System.Math.Max(tol, 1e-4));
+                        if (pulled is { Length: > 0 })
                         {
                             foreach (var pc in pulled)
                             {
                                 Curve? ext = TryExtendCurveOnFaceToBoundary(pc, face);
-                                extList.Add(ext ?? pc.DuplicateCurve());
+                                pulledExt.Add(ext ?? pc.DuplicateCurve());
+                                pc.Dispose();
                             }
-                            splitResult = face.Split(extList, tol);
-                        }
-                        finally
-                        {
-                            foreach (var c in extList) c.Dispose();
                         }
                     }
-                    finally
-                    {
-                        foreach (var pc in pulled) pc.Dispose();
-                    }
+                    if (pulledExt.Count > 0)
+                        splitResult = face.Split(pulledExt, tol);
+                }
+                finally
+                {
+                    foreach (var c in pulledExt) c.Dispose();
                 }
             }
 
             if (splitResult is null || splitResult.Faces.Count < 2)
                 return null;
 
-            int keepIdx = -1;
-            double bestDist = double.MaxValue;
+            double onSrfTol = System.Math.Max(tol * 50.0, 0.05);
+            int bestIdx = -1;
+            int bestScore = int.MinValue;
+            double bestKeepDist = double.MaxValue;
+
             for (int i = 0; i < splitResult.Faces.Count; i++)
             {
                 BrepFace f = splitResult.Faces[i];
-                if (keepInteriorPoint.IsValid && f.ClosestPoint(keepInteriorPoint, out double u, out double v))
+                int keepInteriorHits = 0;
+                int keepBoundaryHits = 0;
+                int discardInteriorHits = 0;
+                double minTrimmedKeepDist = double.MaxValue;
+
+                using Brep? pieceBrep = f.DuplicateFace(duplicateMeshes: false);
+
+                foreach (var entry in entriesForFace)
                 {
-                    var rel = f.IsPointOnFace(u, v);
-                    double d = f.PointAt(u, v).DistanceTo(keepInteriorPoint);
-                    if (rel == PointFaceRelation.Interior && d <= tol * 10.0)
+                    Point3d kp = entry.KeepInteriorPoint;
+                    if (kp.IsValid && f.ClosestPoint(kp, out double ku, out double kv))
                     {
-                        keepIdx = i;
-                        break;
+                        double sd = f.PointAt(ku, kv).DistanceTo(kp);
+                        if (sd <= onSrfTol)
+                        {
+                            var krel = f.IsPointOnFace(ku, kv);
+                            if (krel == PointFaceRelation.Interior)
+                                keepInteriorHits++;
+                            else if (krel == PointFaceRelation.Boundary)
+                                keepBoundaryHits++;
+                        }
+                        if (pieceBrep is not null)
+                        {
+                            Point3d cp = pieceBrep.ClosestPoint(kp);
+                            if (cp.IsValid)
+                                minTrimmedKeepDist = System.Math.Min(minTrimmedKeepDist, cp.DistanceTo(kp));
+                        }
                     }
-                    if (d < bestDist)
+
+                    Point3d dp = entry.DiscardSidePoint;
+                    if (dp.IsValid && f.ClosestPoint(dp, out double du, out double dv))
                     {
-                        bestDist = d;
-                        keepIdx = i;
+                        double sd = f.PointAt(du, dv).DistanceTo(dp);
+                        if (sd <= onSrfTol && f.IsPointOnFace(du, dv) == PointFaceRelation.Interior)
+                            discardInteriorHits++;
                     }
+                }
+
+                // Strongly reject any piece that strictly contains any DiscardSidePoint;
+                // among non-discard pieces, rank strictly interior keep hits > boundary hits > clean exterior-of-discard.
+                int score = -discardInteriorHits * 1000
+                    + keepInteriorHits * 100
+                    + keepBoundaryHits * 20;
+
+                if (score > bestScore || (score == bestScore && minTrimmedKeepDist < bestKeepDist))
+                {
+                    bestScore = score;
+                    bestKeepDist = minTrimmedKeepDist;
+                    bestIdx = i;
                 }
             }
 
-            return keepIdx >= 0 ? splitResult.Faces[keepIdx].DuplicateFace(duplicateMeshes: false) : null;
+            return bestIdx >= 0 ? splitResult.Faces[bestIdx].DuplicateFace(duplicateMeshes: false) : null;
         }
         finally
         {
             splitResult?.Dispose();
+            if (ownsSplitCurves)
+            {
+                foreach (var c in splitCurves)
+                    c.Dispose();
+            }
         }
     }
 

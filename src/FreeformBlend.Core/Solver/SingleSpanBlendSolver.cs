@@ -127,7 +127,7 @@ public static class SingleSpanBlendSolver
         BlendSolveResult evalBest = refFirst;
         int bestUDeg = clampedBaseUDeg;
         int bestSpans = clampedMinSpans;
-        double bestScore = ComputeNormalizedToleranceScore(refFirst, side1, side2, evalParams, positionTolerance);
+        var bestPrio = ComputePriorityScore(refFirst, side1, side2, evalParams, positionTolerance);
         int lastFailSpan = clampedMinSpans;
         int stagnantSteps = 0;
 
@@ -155,12 +155,16 @@ public static class SingleSpanBlendSolver
             BlendSolveResult cand = SolveFixedStructure(
                 side1, side2, evalParams, referenceMeanChord,
                 multiUDeg, span, clampedBaseVDeg, clampedBaseVSpans);
-            double candScore = ComputeNormalizedToleranceScore(cand, side1, side2, evalParams, positionTolerance);
+            var candPrio = ComputePriorityScore(cand, side1, side2, evalParams, positionTolerance);
 
-            bool improvedMeaningfully = candScore < bestScore * 0.95;
-            if (candScore < bestScore)
+            bool improved = IsBetterPriorityScore(candPrio, bestPrio);
+            bool improvedMeaningfully = improved && (
+                candPrio.G0Ratio < bestPrio.G0Ratio * 0.95 ||
+                candPrio.G1Ratio < bestPrio.G1Ratio * 0.95 ||
+                candPrio.G2Ratio < bestPrio.G2Ratio * 0.95);
+            if (improved)
             {
-                bestScore = candScore;
+                bestPrio = candPrio;
                 evalBest = cand;
                 bestUDeg = multiUDeg;
                 bestSpans = span;
@@ -203,7 +207,7 @@ public static class SingleSpanBlendSolver
             else
                 stagnantSteps++;
 
-            if (span >= 8 && stagnantSteps >= 2 && bestScore <= 5.0)
+            if (span >= 12 && stagnantSteps >= 2 && bestPrio.G0Ratio <= 1.2)
                 break;
 
             lastFailSpan = span;
@@ -227,6 +231,60 @@ public static class SingleSpanBlendSolver
         double positionTolerance)
     {
         return ComputeNormalizedToleranceScore(result, side1, side2, parameters, positionTolerance) <= 1.0;
+    }
+
+    private readonly record struct PriorityScore(double G0Ratio, double G1Ratio, double G2Ratio);
+
+    private static PriorityScore ComputePriorityScore(
+        BlendSolveResult result,
+        EdgeBoundaryInput side1,
+        EdgeBoundaryInput side2,
+        BlendParameters parameters,
+        double positionTolerance)
+    {
+        bool s1Surf = Array.Exists(side1.Samples, s => s.HasSurface);
+        bool s2Surf = Array.Exists(side2.Samples, s => s.HasSurface);
+        double g0Tol = System.Math.Max(positionTolerance, 1e-6);
+
+        double g0 = System.Math.Max(result.Side1Metrics.MaxPositionError, result.Side2Metrics.MaxPositionError) / g0Tol;
+        double g1 = 0.0;
+        if (s1Surf && parameters.Side1Continuity >= ContinuityOrder.G1)
+            g1 = System.Math.Max(g1, result.Side1Metrics.MaxTangentAngleDeg / 0.1);
+        if (s2Surf && parameters.Side2Continuity >= ContinuityOrder.G1)
+            g1 = System.Math.Max(g1, result.Side2Metrics.MaxTangentAngleDeg / 0.1);
+
+        double g2 = 0.0;
+        if (s1Surf && parameters.Side1Continuity >= ContinuityOrder.G2 && result.Side1Metrics.MaxCurvatureAbsoluteError > 1e-4)
+            g2 = System.Math.Max(g2, result.Side1Metrics.MaxCurvatureAliasError / 0.05);
+        if (s2Surf && parameters.Side2Continuity >= ContinuityOrder.G2 && result.Side2Metrics.MaxCurvatureAbsoluteError > 1e-4)
+            g2 = System.Math.Max(g2, result.Side2Metrics.MaxCurvatureAliasError / 0.05);
+
+        return new PriorityScore(g0, g1, g2);
+    }
+
+    private static bool IsBetterPriorityScore(PriorityScore cand, PriorityScore best)
+    {
+        // Strict lexicographic priority: G0 -> G1 -> G2.
+        if (cand.G0Ratio > 1.0 || best.G0Ratio > 1.0)
+        {
+            if (cand.G0Ratio <= 1.0 && best.G0Ratio > 1.0) return true;
+            if (best.G0Ratio <= 1.0 && cand.G0Ratio > 1.0) return false;
+            return cand.G0Ratio < best.G0Ratio;
+        }
+        if (cand.G1Ratio > 1.0 || best.G1Ratio > 1.0)
+        {
+            if (cand.G1Ratio <= 1.0 && best.G1Ratio > 1.0) return true;
+            if (best.G1Ratio <= 1.0 && cand.G1Ratio > 1.0) return false;
+            return cand.G1Ratio < best.G1Ratio;
+        }
+        if (cand.G2Ratio > 1.0 || best.G2Ratio > 1.0)
+        {
+            if (cand.G2Ratio <= 1.0 && best.G2Ratio > 1.0) return true;
+            if (best.G2Ratio <= 1.0 && cand.G2Ratio > 1.0) return false;
+            return cand.G2Ratio < best.G2Ratio;
+        }
+        return (cand.G0Ratio + 0.5 * cand.G1Ratio + 0.25 * cand.G2Ratio)
+             < (best.G0Ratio + 0.5 * best.G1Ratio + 0.25 * best.G2Ratio);
     }
 
     private static double ComputeNormalizedToleranceScore(
@@ -1817,9 +1875,11 @@ public static class SingleSpanBlendSolver
 
         // Never apply D2 fairing regularization to G0 contact rows (0 / last), as shrinking CVs toward the chord breaks G0!
         // For non-exact high-degree single-span Row 0, apply light zero-cubic-bias D3 anti-Runge regularization.
-        void FitAndStoreRow(int rowIdx, double rowFairing, double rowAutoD3 = 0.0)
+        void FitAndStoreRow(int rowIdx, double rowFairing, double rowAutoD3 = 0.0, Vec3? startSurfN = null, Vec3? endSurfN = null)
         {
-            var fitted = BSplineBasis.FitCurvePinnedEnds(uParams, rowSamples[rowIdx], uDegree, uKnots, rowFairing, rowAutoD3);
+            var fitted = (rowFairing == 0.0 && (startSurfN.HasValue || endSurfN.HasValue))
+                ? BSplineBasis.FitCurvePinnedEndsWithTangentPlanes(uParams, rowSamples[rowIdx], uDegree, uKnots, startSurfN, endSurfN, rowAutoD3)
+                : BSplineBasis.FitCurvePinnedEnds(uParams, rowSamples[rowIdx], uDegree, uKnots, rowFairing, rowAutoD3);
             for (int i = 0; i < uCount; i++)
                 controlPoints[i, rowIdx] = fitted[i];
             fixedRows[rowIdx] = true;
@@ -1938,7 +1998,9 @@ public static class SingleSpanBlendSolver
             }
             else
             {
-                FitAndStoreRow(0, 0.0, row0AutoD3);
+                Vec3? s1StartN = effC1 >= 1 && side1.Samples[0].HasSurface ? side1.Samples[0].SurfaceNormal : null;
+                Vec3? s1EndN = effC1 >= 1 && side1.Samples[^1].HasSurface ? side1.Samples[^1].SurfaceNormal : null;
+                FitAndStoreRow(0, 0.0, row0AutoD3, s1StartN, s1EndN);
             }
 
             bool hasSurf1 = Array.Exists(side1.Samples, s => s.HasSurface);
@@ -1978,7 +2040,9 @@ public static class SingleSpanBlendSolver
             }
             else
             {
-                FitAndStoreRow(last, 0.0, row0AutoD3);
+                Vec3? s2StartN = effC2 >= 1 && side2.Samples[0].HasSurface ? side2.Samples[0].SurfaceNormal : null;
+                Vec3? s2EndN = effC2 >= 1 && side2.Samples[^1].HasSurface ? side2.Samples[^1].SurfaceNormal : null;
+                FitAndStoreRow(last, 0.0, row0AutoD3, s2StartN, s2EndN);
             }
 
             bool hasSurf2 = Array.Exists(side2.Samples, s => s.HasSurface);

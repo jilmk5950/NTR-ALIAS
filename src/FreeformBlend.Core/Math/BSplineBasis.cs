@@ -924,6 +924,249 @@ public static class BSplineBasis
     }
 
     /// <summary>
+    /// Fits a clamped B-Spline curve pinning endpoints exactly AND constraining the first/last interior
+    /// control points (Q_1 and Q_{m-2}) to lie strictly within the optional surface tangent planes at u = 0 / 1
+    /// so C'(0) . startSurfaceNormal == 0 and C'(1) . endSurfaceNormal == 0 to machine precision.
+    /// </summary>
+    public static Vec3[] FitCurvePinnedEndsWithTangentPlanes(
+        double[] parameters,
+        Vec3[] targetPoints,
+        int degree,
+        double[] knots,
+        Vec3? startSurfaceNormal,
+        Vec3? endSurfaceNormal,
+        double autoD3Weight = 0.0)
+    {
+        int nCtrl = knots.Length - degree - 1;
+        if (nCtrl < 4 || (!startSurfaceNormal.HasValue && !endSurfaceNormal.HasValue))
+            return FitCurvePinnedEnds(parameters, targetPoints, degree, knots, fairingWeight: 0.0, autoD3Weight: autoD3Weight);
+
+        Vec3 nStart = Vec3.ZAxis;
+        Vec3 nEnd = Vec3.ZAxis;
+        bool lockStart = startSurfaceNormal.HasValue && startSurfaceNormal.Value.TryUnitize(out nStart);
+        bool lockEnd = endSurfaceNormal.HasValue && endSurfaceNormal.Value.TryUnitize(out nEnd);
+        if (!lockStart && !lockEnd)
+            return FitCurvePinnedEnds(parameters, targetPoints, degree, knots, fairingWeight: 0.0, autoD3Weight: autoD3Weight);
+
+        static void BuildTangentBasis(Vec3 nrm, out Vec3 t1, out Vec3 t2)
+        {
+            Vec3 refAxis = System.Math.Abs(nrm.Z) < 0.9 ? Vec3.ZAxis : Vec3.XAxis;
+            t1 = Vec3.Cross(nrm, refAxis).UnitizeOrDefault(Vec3.XAxis);
+            t2 = Vec3.Cross(nrm, t1).UnitizeOrDefault(Vec3.YAxis);
+        }
+
+        Vec3 sU = Vec3.XAxis, sV = Vec3.YAxis;
+        Vec3 eU = Vec3.XAxis, eV = Vec3.YAxis;
+        if (lockStart) BuildTangentBasis(nStart, out sU, out sV);
+        if (lockEnd) BuildTangentBasis(nEnd, out eU, out eV);
+
+        Vec3 q0 = targetPoints[0];
+        Vec3 qLast = targetPoints[^1];
+
+        // Variable layout for interior CVs i = 1 .. nCtrl - 2:
+        // - If i == 1 && lockStart: 2 vars (a, b) with Q_1 = q0 + a*sU + b*sV
+        // - If i == nCtrl - 2 && lockEnd: 2 vars (a, b) with Q_{m-2} = qLast + a*eU + b*eV
+        // - Otherwise: 3 vars (x, y, z)
+        int freeCvCount = nCtrl - 2;
+        var varOffset = new int[freeCvCount];
+        var varDim = new int[freeCvCount];
+        int totalVars = 0;
+        for (int k = 0; k < freeCvCount; k++)
+        {
+            varOffset[k] = totalVars;
+            int cvIdx = k + 1;
+            int dim = (cvIdx == 1 && lockStart) || (cvIdx == nCtrl - 2 && lockEnd) ? 2 : 3;
+            varDim[k] = dim;
+            totalVars += dim;
+        }
+
+        var ata = new double[totalVars, totalVars];
+        var atb = new double[totalVars];
+
+        int stride = degree + 1;
+        Span<double> basis = stride <= 32 ? stackalloc double[stride] : new double[stride];
+        var cx = new double[totalVars];
+        var cy = new double[totalVars];
+        var cz = new double[totalVars];
+
+        for (int s = 0; s < parameters.Length; s++)
+        {
+            double t = System.Math.Clamp(parameters[s], knots[degree], knots[nCtrl]);
+            int span = FindSpan(nCtrl, degree, knots, t);
+            EvaluateBasisDerivativesInto(span, t, degree, knots, 0, basis);
+            int iStart = span - degree;
+
+            Array.Clear(cx, 0, totalVars);
+            Array.Clear(cy, 0, totalVars);
+            Array.Clear(cz, 0, totalVars);
+            Vec3 rhs = targetPoints[s];
+
+            var activeCols = new List<int>(stride * 3);
+            for (int r = 0; r <= degree; r++)
+            {
+                int idx = iStart + r;
+                double w = basis[r];
+                if (w == 0.0) continue;
+
+                if (idx == 0)
+                {
+                    rhs -= q0 * w;
+                }
+                else if (idx == nCtrl - 1)
+                {
+                    rhs -= qLast * w;
+                }
+                else
+                {
+                    int k = idx - 1;
+                    int off = varOffset[k];
+                    if (idx == 1 && lockStart)
+                    {
+                        rhs -= q0 * w;
+                        cx[off] += w * sU.X; cy[off] += w * sU.Y; cz[off] += w * sU.Z;
+                        cx[off + 1] += w * sV.X; cy[off + 1] += w * sV.Y; cz[off + 1] += w * sV.Z;
+                        activeCols.Add(off);
+                        activeCols.Add(off + 1);
+                    }
+                    else if (idx == nCtrl - 2 && lockEnd)
+                    {
+                        rhs -= qLast * w;
+                        cx[off] += w * eU.X; cy[off] += w * eU.Y; cz[off] += w * eU.Z;
+                        cx[off + 1] += w * eV.X; cy[off + 1] += w * eV.Y; cz[off + 1] += w * eV.Z;
+                        activeCols.Add(off);
+                        activeCols.Add(off + 1);
+                    }
+                    else
+                    {
+                        cx[off] += w;
+                        cy[off + 1] += w;
+                        cz[off + 2] += w;
+                        activeCols.Add(off);
+                        activeCols.Add(off + 1);
+                        activeCols.Add(off + 2);
+                    }
+                }
+            }
+
+            for (int a = 0; a < activeCols.Count; a++)
+            {
+                int ca = activeCols[a];
+                double ax = cx[ca], ay = cy[ca], az = cz[ca];
+                atb[ca] += ax * rhs.X + ay * rhs.Y + az * rhs.Z;
+                for (int b = a; b < activeCols.Count; b++)
+                {
+                    int cb = activeCols[b];
+                    double val = ax * cx[cb] + ay * cy[cb] + az * cz[cb];
+                    if (ca <= cb) ata[ca, cb] += val;
+                    else ata[cb, ca] += val;
+                }
+            }
+        }
+
+        // Optional D3 anti-Runge regularization on high-degree single-span curves.
+        if (autoD3Weight > 0.0 && nCtrl >= 4)
+        {
+            double w3 = autoD3Weight * parameters.Length;
+            ReadOnlySpan<double> c3 = stackalloc double[] { 1.0, -3.0, 3.0, -1.0 };
+            for (int i = 0; i <= nCtrl - 4; i++)
+            {
+                Array.Clear(cx, 0, totalVars);
+                Array.Clear(cy, 0, totalVars);
+                Array.Clear(cz, 0, totalVars);
+                Vec3 fixedTerm = Vec3.Zero;
+                var cols = new List<int>(12);
+
+                for (int t = 0; t < 4; t++)
+                {
+                    int idx = i + t;
+                    double ct = c3[t];
+                    if (idx == 0) fixedTerm += q0 * ct;
+                    else if (idx == nCtrl - 1) fixedTerm += qLast * ct;
+                    else
+                    {
+                        int k = idx - 1;
+                        int off = varOffset[k];
+                        if (idx == 1 && lockStart)
+                        {
+                            fixedTerm += q0 * ct;
+                            cx[off] += ct * sU.X; cy[off] += ct * sU.Y; cz[off] += ct * sU.Z;
+                            cx[off + 1] += ct * sV.X; cy[off + 1] += ct * sV.Y; cz[off + 1] += ct * sV.Z;
+                            cols.Add(off); cols.Add(off + 1);
+                        }
+                        else if (idx == nCtrl - 2 && lockEnd)
+                        {
+                            fixedTerm += qLast * ct;
+                            cx[off] += ct * eU.X; cy[off] += ct * eU.Y; cz[off] += ct * eU.Z;
+                            cx[off + 1] += ct * eV.X; cy[off + 1] += ct * eV.Y; cz[off + 1] += ct * eV.Z;
+                            cols.Add(off); cols.Add(off + 1);
+                        }
+                        else
+                        {
+                            cx[off] += ct; cy[off + 1] += ct; cz[off + 2] += ct;
+                            cols.Add(off); cols.Add(off + 1); cols.Add(off + 2);
+                        }
+                    }
+                }
+
+                Vec3 rhs = -fixedTerm;
+                for (int a = 0; a < cols.Count; a++)
+                {
+                    int ca = cols[a];
+                    double ax = cx[ca], ay = cy[ca], az = cz[ca];
+                    atb[ca] += w3 * (ax * rhs.X + ay * rhs.Y + az * rhs.Z);
+                    for (int b = a; b < cols.Count; b++)
+                    {
+                        int cb = cols[b];
+                        double val = w3 * (ax * cx[cb] + ay * cy[cb] + az * cz[cb]);
+                        if (ca <= cb) ata[ca, cb] += val;
+                        else ata[cb, ca] += val;
+                    }
+                }
+            }
+        }
+
+        double trace = 0.0;
+        for (int r = 0; r < totalVars; r++)
+        {
+            trace += ata[r, r];
+            for (int c = r + 1; c < totalVars; c++)
+                ata[c, r] = ata[r, c];
+        }
+
+        double[] sol;
+        if (DenseLinearSolver.TryFactorizeCholesky(ata, out var lower))
+        {
+            sol = DenseLinearSolver.SolveCholesky(lower, atb);
+        }
+        else
+        {
+            double reg = System.Math.Max(1e-12, 1e-11 * (trace / System.Math.Max(totalVars, 1)));
+            for (int r = 0; r < totalVars; r++)
+                ata[r, r] += reg;
+            sol = DenseLinearSolver.TryFactorizeCholesky(ata, out lower)
+                ? DenseLinearSolver.SolveCholesky(lower, atb)
+                : DenseLinearSolver.Solve(ata, atb);
+        }
+
+        var ctrl = new Vec3[nCtrl];
+        ctrl[0] = q0;
+        ctrl[nCtrl - 1] = qLast;
+        for (int k = 0; k < freeCvCount; k++)
+        {
+            int idx = k + 1;
+            int off = varOffset[k];
+            if (idx == 1 && lockStart)
+                ctrl[idx] = q0 + sU * sol[off] + sV * sol[off + 1];
+            else if (idx == nCtrl - 2 && lockEnd)
+                ctrl[idx] = qLast + eU * sol[off] + eV * sol[off + 1];
+            else
+                ctrl[idx] = new Vec3(sol[off], sol[off + 1], sol[off + 2]);
+        }
+
+        return ctrl;
+    }
+
+    /// <summary>
     /// Exact lossless degree elevation of a single-span Bezier control polygon from its current degree
     /// (points.Length - 1) up to targetDegree.
     /// </summary>

@@ -2388,9 +2388,176 @@ public sealed class FilletSolverTests
         Assert.True(res.IsClosedLoop);
         Assert.NotNull(res.PatchSurfaces);
         Assert.Equal(2, res.PatchSurfaces!.Count);
+        Assert.NotNull(res.PatchSide1Metrics);
+        Assert.NotNull(res.PatchSide2Metrics);
+        Assert.Equal(2, res.PatchSide1Metrics!.Count);
+        Assert.Equal(2, res.PatchSide2Metrics!.Count);
         Assert.True(res.Side1Metrics.MaxPositionError <= 0.001, $"{sectionType} S1 G0={res.Side1Metrics.MaxPositionError:F5}");
         Assert.True(res.Side2Metrics.MaxPositionError <= 0.001, $"{sectionType} S2 G0={res.Side2Metrics.MaxPositionError:F5}");
         Assert.True(res.Side1Metrics.MaxTangentAngleDeg <= 0.05, $"{sectionType} S1 G1={res.Side1Metrics.MaxTangentAngleDeg:F4}");
         Assert.True(res.Side2Metrics.MaxTangentAngleDeg <= 0.05, $"{sectionType} S2 G1={res.Side2Metrics.MaxTangentAngleDeg:F4}");
+    }
+
+    [Fact]
+    public void FitCurvePinnedEndsWithTangentPlanes_EnforcesExactBoundaryTangency()
+    {
+        const int n = 33;
+        var uParams = new double[n];
+        var pts = new Vec3[n];
+        for (int i = 0; i < n; i++)
+        {
+            double u = (double)i / (n - 1);
+            uParams[i] = u;
+            // Curved 3D rail with sharp S-inflection near u = 0 so unconstrained fitting tilts off the start tangent plane.
+            double x = 20.0 * u;
+            double y = 3.0 * System.Math.Sin(u * System.Math.PI * 2.0) + 1.5 * System.Math.Exp(-40.0 * u * u);
+            double z = 2.0 * u * u * (1.0 - u);
+            pts[i] = new Vec3(x, y, z);
+        }
+
+        Vec3 nStart = new Vec3(0.0, 0.3, 1.0).UnitizeOrDefault(Vec3.ZAxis);
+        Vec3 nEnd = new Vec3(0.2, -0.4, 1.0).UnitizeOrDefault(Vec3.ZAxis);
+        double[] knots = BSplineBasis.CreateClampedUniformKnots(degree: 5, spans: 2);
+
+        Vec3[] cps = BSplineBasis.FitCurvePinnedEndsWithTangentPlanes(
+            uParams, pts, degree: 5, knots,
+            startSurfaceNormal: nStart,
+            endSurfaceNormal: nEnd);
+
+        Assert.True(Vec3.Distance(cps[0], pts[0]) < 1e-12);
+        Assert.True(Vec3.Distance(cps[^1], pts[^1]) < 1e-12);
+
+        double startNormalComp = System.Math.Abs(Vec3.Dot(cps[1] - cps[0], nStart));
+        double endNormalComp = System.Math.Abs(Vec3.Dot(cps[^2] - cps[^1], nEnd));
+        Assert.True(startNormalComp < 1e-11, $"Start leg escaped tangent plane: {startNormalComp:E3}");
+        Assert.True(endNormalComp < 1e-11, $"End leg escaped tangent plane: {endNormalComp:E3}");
+    }
+
+    [Fact]
+    public void MinimalPatchSubdivision_OpenSharpBend_SplitsAutomaticallyWithSeamlessG0G1AndPerPatchMetrics()
+    {
+        // Construct a 97-station rail with an ultra-localized sharp curl near u = 0.05 (width ~0.008)
+        // that exceeds single-surface uniform-span G0 tolerance and requires minimal-patch subdivision.
+        const int n = 97;
+        var stations = new List<FilletRailStation>(n);
+        const double radius = 4.0;
+        const double half = System.Math.PI * 0.25;
+        double cosHalf = System.Math.Cos(half);
+        double tanHalf = System.Math.Tan(half);
+
+        Vec3 EvalSpine(double u)
+        {
+            double x = 80.0 * u;
+            double d = (u - 0.05) / 0.008;
+            double bump = 3.5 * System.Math.Exp(-d * d);
+            double z = 2.5 * System.Math.Tanh((u - 0.05) / 0.008);
+            return new Vec3(x, bump, z);
+        }
+
+        for (int i = 0; i < n; i++)
+        {
+            double u = (double)i / (n - 1);
+            double du = 1e-4;
+            Vec3 p = EvalSpine(u);
+            Vec3 pPrev = EvalSpine(System.Math.Max(0.0, u - du));
+            Vec3 pNext = EvalSpine(System.Math.Min(1.0, u + du));
+            Vec3 eTan = (pNext - pPrev).UnitizeOrDefault(Vec3.XAxis);
+
+            // Build orthonormal frame along the bent spine.
+            Vec3 refUp = Vec3.ZAxis;
+            Vec3 side = Vec3.Cross(refUp, eTan).UnitizeOrDefault(Vec3.YAxis);
+            Vec3 up = Vec3.Cross(eTan, side).UnitizeOrDefault(Vec3.ZAxis);
+
+            Vec3 n1 = (side * System.Math.Sin(half) + up * cosHalf).UnitizeOrDefault(Vec3.ZAxis);
+            Vec3 n2 = (-side * System.Math.Sin(half) + up * cosHalf).UnitizeOrDefault(Vec3.ZAxis);
+            Vec3 t1 = (side * cosHalf - up * System.Math.Sin(half)).UnitizeOrDefault(Vec3.YAxis);
+            Vec3 t2 = (-side * cosHalf - up * System.Math.Sin(half)).UnitizeOrDefault(-Vec3.YAxis);
+
+            double tLen = radius * tanHalf;
+            Vec3 p1 = p - t1 * tLen;
+            Vec3 p2 = p - t2 * tLen;
+
+            var s1 = new EdgeSample(u, p1, eTan, t1, n1, 0.0, 0.0, 0.0, HasSurface: true);
+            var s2 = new EdgeSample(u, p2, eTan, t2, n2, 0.0, 0.0, 0.0, HasSurface: true);
+            stations.Add(new FilletRailStation(
+                NormalizedU: u,
+                SpinePoint: p,
+                CenterPoint: p + up * (radius / cosHalf),
+                TheoreticalCorner: p,
+                TargetSize: radius,
+                EffectiveRadius: radius,
+                OpeningAngleRad: 2.0 * half,
+                Side1Sample: s1,
+                Side2Sample: s2));
+        }
+
+        // Auto mode (SingleSurface requested, ExplicitControl = false): should automatically refine into minimal patches.
+        var autoRes = FilletSectionSolver.Solve(
+            stations,
+            new FilletParameters
+            {
+                SectionType = FilletSectionType.G2Curvature,
+                Size = radius,
+                OutputType = BlendOutputType.SingleSurface,
+                ExplicitControl = false
+            },
+            positionTolerance: 0.001);
+
+        Assert.NotNull(autoRes.PatchSurfaces);
+        Assert.True(autoRes.PatchSurfaces!.Count > 1, $"Expected automatic minimal-patch split, got {autoRes.PatchSurfaces.Count} patch(es).");
+        Assert.NotNull(autoRes.PatchSide1Metrics);
+        Assert.NotNull(autoRes.PatchSide2Metrics);
+        Assert.Equal(autoRes.PatchSurfaces.Count, autoRes.PatchSide1Metrics!.Count);
+        Assert.Equal(autoRes.PatchSurfaces.Count, autoRes.PatchSide2Metrics!.Count);
+        Assert.NotNull(autoRes.InterPatchMetrics);
+        Assert.True(autoRes.InterPatchMetrics!.MaxPositionError < 1e-4, $"Inter-patch G0={autoRes.InterPatchMetrics.MaxPositionError:E3}");
+        Assert.True(autoRes.InterPatchMetrics!.MaxTangentAngleDeg <= 0.50, $"Inter-patch G1={autoRes.InterPatchMetrics.MaxTangentAngleDeg:F3}");
+
+        // ExplicitControl = true must NEVER trigger automatic minimal-patch splitting.
+        var explicitRes = FilletSectionSolver.Solve(
+            stations,
+            new FilletParameters
+            {
+                SectionType = FilletSectionType.G2Curvature,
+                Size = radius,
+                OutputType = BlendOutputType.SingleSurface,
+                ExplicitControl = true,
+                UDegree = 5,
+                USpans = 4,
+                VDegree = 5,
+                VSpans = 1
+            },
+            positionTolerance: 0.001);
+
+        Assert.NotNull(explicitRes.PatchSurfaces);
+        Assert.Single(explicitRes.PatchSurfaces!);
+        Assert.True(autoRes.Side1Metrics.MaxPositionError < explicitRes.Side1Metrics.MaxPositionError * 0.5,
+            $"Auto minimal-patch G0 ({autoRes.Side1Metrics.MaxPositionError:F4}) should drastically beat explicit single-surface ({explicitRes.Side1Metrics.MaxPositionError:F4}).");
+    }
+
+    [Fact]
+    public void MinimalPatchSubdivision_SmoothSingleSurface_DoesNotOverSplit()
+    {
+        var stations = BuildPlanarCornerStations(length: 40.0, radiusFunc: _ => 5.0, openingAngleDeg: 90.0, stationCount: 33);
+
+        var res = FilletSectionSolver.Solve(
+            stations,
+            new FilletParameters
+            {
+                SectionType = FilletSectionType.G2Curvature,
+                Size = 5.0,
+                OutputType = BlendOutputType.SingleSurface,
+                ExplicitControl = false
+            },
+            positionTolerance: 0.001);
+
+        Assert.NotNull(res.PatchSurfaces);
+        Assert.Single(res.PatchSurfaces!);
+        Assert.NotNull(res.PatchSide1Metrics);
+        Assert.NotNull(res.PatchSide2Metrics);
+        Assert.Single(res.PatchSide1Metrics!);
+        Assert.Single(res.PatchSide2Metrics!);
+        Assert.True(res.Side1Metrics.MaxPositionError <= 0.001);
+        Assert.True(res.Side2Metrics.MaxPositionError <= 0.001);
     }
 }

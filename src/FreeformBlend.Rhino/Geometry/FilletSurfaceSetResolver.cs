@@ -610,6 +610,20 @@ public static class FilletSurfaceSetResolver
 
         try
         {
+            // For ruled high-degree walls (e.g. degree >= 3 along one direction and degree == 1 along the other,
+            // such as lofted/extruded outer fillets like rwall/cwall), polynomial smooth extension over long
+            // distances suffers from Runge tail curl, while linear extension drops curvature to 0 (G1 kink).
+            // If smooth extension curls on the curved direction, extend its two boundary isocurves with exact
+            // G2 constant-curvature Arc extension (CurveExtensionStyle.Arc) so the extended wall remains
+            // G2-continuous across the original trim boundary and completely curl-free all the way to the
+            // opposite face's boundary (matching Alias Extend).
+            if (TryBuildG2ArcRuledExtendedSurface(current, extLen, out Surface? g2ArcSrf) && g2ArcSrf is not null)
+            {
+                current.Dispose();
+                ownsExtended = true;
+                return g2ArcSrf;
+            }
+
             IsoStatus[] sides = { IsoStatus.West, IsoStatus.East, IsoStatus.South, IsoStatus.North };
             foreach (var side in sides)
             {
@@ -619,6 +633,12 @@ public static class FilletSurfaceSetResolver
                     continue;
 
                 Surface? next = current.Extend(side, extLen, smooth: true);
+                if (next is not null && next.IsValid && IsSurfaceExtensionExcessivelyCurled(current, next, side))
+                {
+                    next.Dispose();
+                    next = current.Extend(side, extLen, smooth: false);
+                }
+
                 if (next is not null && next.IsValid)
                 {
                     current.Dispose();
@@ -639,6 +659,171 @@ public static class FilletSurfaceSetResolver
             ownsExtended = false;
             return underlying;
         }
+    }
+
+    private static bool TryBuildG2ArcRuledExtendedSurface(Surface source, double extLen, out Surface? result)
+    {
+        result = null;
+        int degU = source.Degree(0);
+        int degV = source.Degree(1);
+        bool uCurvedRuled = degU >= 3 && degV == 1 && !source.IsClosed(0);
+        bool vCurvedRuled = degV >= 3 && degU == 1 && !source.IsClosed(1);
+        if (!uCurvedRuled && !vCurvedRuled)
+            return false;
+
+        int curvedDir = uCurvedRuled ? 0 : 1;
+        IsoStatus sideA = curvedDir == 0 ? IsoStatus.West : IsoStatus.South;
+        IsoStatus sideB = curvedDir == 0 ? IsoStatus.East : IsoStatus.North;
+        IsoStatus linearA = curvedDir == 0 ? IsoStatus.South : IsoStatus.West;
+        IsoStatus linearB = curvedDir == 0 ? IsoStatus.North : IsoStatus.East;
+
+        // Only replace polynomial smooth extension when smooth extension actually curls on either end.
+        bool curls = false;
+        using (Surface? testA = source.Extend(sideA, extLen, smooth: true))
+        {
+            if (testA is not null && testA.IsValid && IsSurfaceExtensionExcessivelyCurled(source, testA, sideA))
+                curls = true;
+        }
+        if (!curls)
+        {
+            using Surface? testB = source.Extend(sideB, extLen, smooth: true);
+            if (testB is not null && testB.IsValid && IsSurfaceExtensionExcessivelyCurled(source, testB, sideB))
+                curls = true;
+        }
+        if (!curls)
+            return false;
+
+        using NurbsSurface? ns = source.ToNurbsSurface();
+        if (ns is null || !ns.IsValid)
+            return false;
+
+        int linDir = 1 - curvedDir;
+        Interval linDom = ns.Domain(linDir);
+        using Curve? iso0 = ns.IsoCurve(curvedDir, linDom.T0);
+        using Curve? iso1 = ns.IsoCurve(curvedDir, linDom.T1);
+        if (iso0 is null || iso1 is null)
+            return false;
+
+        using Curve? ext0 = iso0.Extend(CurveEnd.Both, extLen, CurveExtensionStyle.Arc);
+        using Curve? ext1 = iso1.Extend(CurveEnd.Both, extLen, CurveExtensionStyle.Arc);
+        if (ext0 is null || ext1 is null || !ext0.IsValid || !ext1.IsValid)
+            return false;
+
+        // CreateRuledSurface places the curve direction along U (dir 0) and ruling along V (dir 1).
+        Surface? ruled = NurbsSurface.CreateRuledSurface(ext0, ext1);
+        if (ruled is null || !ruled.IsValid)
+            return false;
+
+        try
+        {
+            if (vCurvedRuled)
+            {
+                Surface? transposed = ruled.Transpose();
+                if (transposed is not null && transposed.IsValid)
+                {
+                    ruled.Dispose();
+                    ruled = transposed;
+                }
+            }
+
+            // Verify the ruled G2-Arc surface preserves the original surface orientation & geometry faithfully.
+            double uMid = source.Domain(0).Mid;
+            double vMid = source.Domain(1).Mid;
+            Point3d pOrig = source.PointAt(uMid, vMid);
+            Vector3d nOrig = source.NormalAt(uMid, vMid);
+            if (!ruled.ClosestPoint(pOrig, out double ru, out double rv) ||
+                ruled.PointAt(ru, rv).DistanceTo(pOrig) > 1e-2)
+            {
+                ruled.Dispose();
+                return false;
+            }
+            Vector3d nRuled = ruled.NormalAt(ru, rv);
+            if (nOrig.Unitize() && nRuled.Unitize() && Vector3d.Multiply(nOrig, nRuled) < 0.0)
+            {
+                Surface? flipped = ruled.Reverse(linDir);
+                if (flipped is not null && flipped.IsValid)
+                {
+                    ruled.Dispose();
+                    ruled = flipped;
+                }
+            }
+
+            // Extend cleanly along the linear ruling direction as well.
+            if (!ruled.IsClosed(linDir))
+            {
+                Surface? e1 = ruled.Extend(linearA, extLen, smooth: true);
+                if (e1 is not null && e1.IsValid) { ruled.Dispose(); ruled = e1; }
+                Surface? e2 = ruled.Extend(linearB, extLen, smooth: true);
+                if (e2 is not null && e2.IsValid) { ruled.Dispose(); ruled = e2; }
+            }
+
+            result = ruled;
+            return true;
+        }
+        catch
+        {
+            ruled.Dispose();
+            return false;
+        }
+    }
+
+    private static bool IsSurfaceExtensionExcessivelyCurled(Surface before, Surface after, IsoStatus side)
+    {
+        int dir = side is IsoStatus.West or IsoStatus.East ? 0 : 1;
+        if (before.Degree(dir) < 3)
+            return false;
+
+        Interval uBefore = before.Domain(0);
+        Interval vBefore = before.Domain(1);
+        Interval uAfter = after.Domain(0);
+        Interval vAfter = after.Domain(1);
+
+        double[] crossFracs = { 0.25, 0.50, 0.75 };
+        foreach (double f in crossFracs)
+        {
+            double ub, vb, ua, va;
+            switch (side)
+            {
+                case IsoStatus.West:
+                    ub = uBefore.T0; ua = uAfter.T0;
+                    vb = vBefore.ParameterAt(f); va = vb;
+                    break;
+                case IsoStatus.East:
+                    ub = uBefore.T1; ua = uAfter.T1;
+                    vb = vBefore.ParameterAt(f); va = vb;
+                    break;
+                case IsoStatus.South:
+                    ub = uBefore.ParameterAt(f); ua = ub;
+                    vb = vBefore.T0; va = vAfter.T0;
+                    break;
+                default:
+                    ub = uBefore.ParameterAt(f); ua = ub;
+                    vb = vBefore.T1; va = vAfter.T1;
+                    break;
+            }
+
+            Vector3d nb = before.NormalAt(ub, vb);
+            Vector3d na = after.NormalAt(ua, va);
+            if (!nb.Unitize() || !na.Unitize())
+                continue;
+
+            double angDeg = Vector3d.VectorAngle(nb, na) * (180.0 / System.Math.PI);
+            if (angDeg > 28.0)
+                return true;
+
+            // Also check midpoint of the extended strip for sharp inflection / foldback.
+            double um = 0.5 * (ub + ua);
+            double vm = 0.5 * (vb + va);
+            Vector3d nm = after.NormalAt(um, vm);
+            if (nm.Unitize())
+            {
+                double angMid = Vector3d.VectorAngle(nb, nm) * (180.0 / System.Math.PI);
+                if (angMid > 20.0)
+                    return true;
+            }
+        }
+
+        return false;
     }
 
     private static List<int> OrderFaceChain(
@@ -732,30 +917,153 @@ public static class FilletSurfaceSetResolver
     {
         int n = orderedIndices.Count;
         var flags = new bool[n];
+        if (n == 0)
+            return flags;
+
         flags[0] = globalFlip;
+        if (n == 1)
+            return flags;
 
-        for (int k = 1; k < n; k++)
+        // Precompute exact seam contact distance and shared contact point between every pair of faces
+        // so normal propagation walks true geometric adjacency (MST/Prim order) instead of linear index order.
+        // This prevents branching/star topologies (e.g. a base plane touching 4 fillet patches on opposite sides)
+        // from comparing two non-adjacent faces 60+ mm apart and flipping half of the chain 180 degrees.
+        var assigned = new bool[n];
+        assigned[0] = true;
+        int assignedCount = 1;
+
+        static bool TryFindBestSeamContact(
+            (FilletFaceRef Ref, Brep Brep, bool OwnsBrep, BrepFace Face, bool IsSingleFace, BoundingBox Box) a,
+            (FilletFaceRef Ref, Brep Brep, bool OwnsBrep, BrepFace Face, bool IsSingleFace, BoundingBox Box) b,
+            out Point3d seamA,
+            out double uA, out double vA,
+            out double uB, out double vB,
+            out double dist)
         {
-            var prev = items[orderedIndices[k - 1]];
-            var curr = items[orderedIndices[k]];
-            bool prevRev = flags[k - 1];
+            seamA = Point3d.Unset;
+            uA = vA = uB = vB = 0.0;
+            dist = double.MaxValue;
 
-            Vector3d nPrev = EvaluateFaceCenterNormal(prev.Face, prevRev);
-            Vector3d nCurrSame = EvaluateFaceCenterNormal(curr.Face, globalFlip);
-
-            // Check normal agreement at closest boundary point between prev and curr.
-            Point3d currCenter = curr.Box.Center;
-            if (prev.Face.ClosestPoint(currCenter, out double uP, out double vP))
+            // 1. Exact shared edge inside the same Brep (distance == 0).
+            if (a.Ref.ObjectId == b.Ref.ObjectId && ReferenceEquals(a.Brep, b.Brep))
             {
-                Point3d pSeam = prev.Face.PointAt(uP, vP);
-                if (curr.Face.ClosestPoint(pSeam, out double uC, out double vC))
+                var bEdges = new HashSet<int>(b.Face.AdjacentEdges());
+                foreach (int eIdx in a.Face.AdjacentEdges())
                 {
-                    nPrev = EvaluateFaceNormal(prev.Face, uP, vP, prevRev);
-                    nCurrSame = EvaluateFaceNormal(curr.Face, uC, vC, globalFlip);
+                    if (!bEdges.Contains(eIdx) || eIdx < 0 || eIdx >= a.Brep.Edges.Count)
+                        continue;
+                    BrepEdge edge = a.Brep.Edges[eIdx];
+                    Point3d mid = edge.PointAtNormalizedLength(0.5);
+                    if (a.Face.ClosestPoint(mid, out double ua, out double va) &&
+                        b.Face.ClosestPoint(mid, out double ub, out double vb))
+                    {
+                        seamA = mid;
+                        uA = ua; vA = va;
+                        uB = ub; vB = vb;
+                        dist = 0.0;
+                        return true;
+                    }
                 }
             }
 
-            flags[k] = Vector3d.Multiply(nPrev, nCurrSame) < 0.0 ? !globalFlip : globalFlip;
+            // 2. Closest boundary-edge contact between separate faces (probe 3 points per edge on both sides).
+            void ProbeEdges(
+                (FilletFaceRef Ref, Brep Brep, bool OwnsBrep, BrepFace Face, bool IsSingleFace, BoundingBox Box) src,
+                (FilletFaceRef Ref, Brep Brep, bool OwnsBrep, BrepFace Face, bool IsSingleFace, BoundingBox Box) dst,
+                bool srcIsA,
+                ref Point3d bestPt, ref double bUa, ref double bVa, ref double bUb, ref double bVb, ref double bestDist)
+            {
+                double[] fracs = { 0.25, 0.50, 0.75 };
+                foreach (int eIdx in src.Face.AdjacentEdges())
+                {
+                    if (eIdx < 0 || eIdx >= src.Brep.Edges.Count)
+                        continue;
+                    BrepEdge edge = src.Brep.Edges[eIdx];
+                    foreach (double f in fracs)
+                    {
+                        if (!edge.NormalizedLengthParameter(f, out double te))
+                            te = edge.Domain.ParameterAt(f);
+                        Point3d pt = edge.PointAt(te);
+                        if (!dst.Face.ClosestPoint(pt, out double ud, out double vd))
+                            continue;
+                        // Clamp to real trimmed domain so exterior projections never pull far away.
+                        Interval duDom = dst.Face.Domain(0);
+                        Interval dvDom = dst.Face.Domain(1);
+                        double udc = System.Math.Clamp(ud, duDom.T0, duDom.T1);
+                        double vdc = System.Math.Clamp(vd, dvDom.T0, dvDom.T1);
+                        Point3d pd = dst.Face.PointAt(udc, vdc);
+                        double d = pd.DistanceTo(pt);
+                        if (dst.Face.IsPointOnFace(udc, vdc) == PointFaceRelation.Exterior)
+                            d += 1.0;
+
+                        if (d < bestDist && src.Face.ClosestPoint(pt, out double us, out double vs))
+                        {
+                            bestDist = d;
+                            bestPt = pt;
+                            if (srcIsA) { bUa = us; bVa = vs; bUb = udc; bVb = vdc; }
+                            else { bUa = udc; bVa = vdc; bUb = us; bVb = vs; }
+                        }
+                    }
+                }
+            }
+
+            ProbeEdges(a, b, srcIsA: true, ref seamA, ref uA, ref vA, ref uB, ref vB, ref dist);
+            ProbeEdges(b, a, srcIsA: false, ref seamA, ref uA, ref vA, ref uB, ref vB, ref dist);
+            return seamA.IsValid && dist < double.MaxValue * 0.5;
+        }
+
+        while (assignedCount < n)
+        {
+            int bestFrom = -1;
+            int bestTo = -1;
+            double bestDist = double.MaxValue;
+            double bestUa = 0, bestVa = 0, bestUb = 0, bestVb = 0;
+
+            for (int i = 0; i < n; i++)
+            {
+                if (!assigned[i]) continue;
+                var itemA = items[orderedIndices[i]];
+                for (int j = 0; j < n; j++)
+                {
+                    if (assigned[j]) continue;
+                    var itemB = items[orderedIndices[j]];
+                    if (TryFindBestSeamContact(itemA, itemB, out _, out double ua, out double va, out double ub, out double vb, out double d))
+                    {
+                        if (d < bestDist)
+                        {
+                            bestDist = d;
+                            bestFrom = i;
+                            bestTo = j;
+                            bestUa = ua; bestVa = va;
+                            bestUb = ub; bestVb = vb;
+                        }
+                    }
+                }
+            }
+
+            if (bestTo < 0)
+            {
+                // Fallback for completely degenerate inputs: align remaining unassigned faces by center normal.
+                for (int j = 0; j < n; j++)
+                {
+                    if (assigned[j]) continue;
+                    var curr = items[orderedIndices[j]];
+                    Vector3d n0 = EvaluateFaceCenterNormal(items[orderedIndices[0]].Face, flags[0]);
+                    Vector3d nc = EvaluateFaceCenterNormal(curr.Face, globalFlip);
+                    flags[j] = Vector3d.Multiply(n0, nc) < 0.0 ? !globalFlip : globalFlip;
+                    assigned[j] = true;
+                    assignedCount++;
+                }
+                break;
+            }
+
+            var parentItem = items[orderedIndices[bestFrom]];
+            var childItem = items[orderedIndices[bestTo]];
+            Vector3d nParent = EvaluateFaceNormal(parentItem.Face, bestUa, bestVa, flags[bestFrom]);
+            Vector3d nChildSame = EvaluateFaceNormal(childItem.Face, bestUb, bestVb, globalFlip);
+            flags[bestTo] = Vector3d.Multiply(nParent, nChildSame) < 0.0 ? !globalFlip : globalFlip;
+            assigned[bestTo] = true;
+            assignedCount++;
         }
 
         return flags;

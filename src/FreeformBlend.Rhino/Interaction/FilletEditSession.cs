@@ -832,7 +832,7 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
             try
             {
                 Brep? trimmed = sourceBrep.Faces.Count == 1
-                    ? FilletHistoryHandler.TrySplitSingleFaceBrepKeepInterior(sourceBrep, group[0].ContactCurve!, group[0].KeepInteriorPoint, tol)
+                    ? FilletHistoryHandler.TrySplitSingleFaceBrepKeepInterior(sourceBrep, group, tol)
                     : FilletHistoryHandler.TryTrimPolysurfaceFacesKeepInterior(sourceBrep, group, tol);
                 if (trimmed is not null)
                     desiredPreviews[parentId] = trimmed;
@@ -902,76 +902,85 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
 
         try
         {
-            // 1. Apply trimming / COS / untrim restoration inside the single UndoRecord.
-            ApplyParentTrimAndCosOnCommit();
-
-            // 2. Commit the fillet surface / Brep and metadata.
-            using var commitBrep = _currentOutput.Brep.DuplicateBrep();
-            using var nativeHistory = _definition.AutoUpdateHistory
-                ? FilletHistoryHandler.BuildFilletHistoryRecord(_doc, _definition)
-                : null;
-            _definition.UsesNativeHistory = nativeHistory is not null;
-
-            Guid committedId = Guid.Empty;
-
-            if (isEditMode)
+            // Pause both Rhino native History replay and BlendHistoryManager dirty tracking while
+            // committing parent trims + fillet output so upstream fillets (e.g. Step 1/Step 2 fillets
+            // sharing parents with Step 3) never replay and shred the newly trimmed geometry.
+            BlendHistoryManager.RunWithoutDirtyTracking(() =>
             {
-                var targetObj = _doc.Objects.FindId(_existingFilletId);
-                if (targetObj is not null)
+                FilletHistoryHandler.RunWithNativeHistoryUpdatePaused(() =>
                 {
-                    _definition.OwnerObjectId = _existingFilletId;
-                    using var attrs = targetObj.Attributes.Duplicate();
-                    attrs.Visible = true;
-                    _definition.WriteToAttributes(attrs);
+                    // 1. Apply trimming / COS / untrim restoration inside the single UndoRecord.
+                    ApplyParentTrimAndCosOnCommit();
 
-                    bool preparedCopy = BlendHistoryManager.PrepareObjectForManagedReplace(
-                        targetObj,
-                        keepNativeHistory: nativeHistory is not null);
+                    // 2. Commit the fillet surface / Brep and metadata.
+                    using var commitBrep = _currentOutput.Brep.DuplicateBrep();
+                    using var nativeHistory = _definition.AutoUpdateHistory
+                        ? FilletHistoryHandler.BuildFilletHistoryRecord(_doc, _definition)
+                        : null;
+                    _definition.UsesNativeHistory = nativeHistory is not null;
 
-                    using var targetRef = new ObjRef(_doc, _existingFilletId);
-                    if (_doc.Objects.Replace(targetRef, commitBrep))
+                    Guid committedId = Guid.Empty;
+
+                    if (isEditMode)
                     {
-                        var replaced = _doc.Objects.FindId(_existingFilletId);
-                        if (replaced is not null)
+                        var targetObj = _doc.Objects.FindId(_existingFilletId);
+                        if (targetObj is not null)
                         {
-                            _doc.Objects.ModifyAttributes(replaced, attrs, quiet: true);
-                            BlendHistoryManager.FinalizeManagedReplaceHistory(replaced, nativeHistory);
+                            _definition.OwnerObjectId = _existingFilletId;
+                            using var attrs = targetObj.Attributes.Duplicate();
+                            attrs.Visible = true;
+                            _definition.WriteToAttributes(attrs);
+
+                            bool preparedCopy = BlendHistoryManager.PrepareObjectForManagedReplace(
+                                targetObj,
+                                keepNativeHistory: nativeHistory is not null);
+
+                            using var targetRef = new ObjRef(_doc, _existingFilletId);
+                            if (_doc.Objects.Replace(targetRef, commitBrep))
+                            {
+                                var replaced = _doc.Objects.FindId(_existingFilletId);
+                                if (replaced is not null)
+                                {
+                                    _doc.Objects.ModifyAttributes(replaced, attrs, quiet: true);
+                                    BlendHistoryManager.FinalizeManagedReplaceHistory(replaced, nativeHistory);
+                                }
+                                committedId = _existingFilletId;
+                            }
+                            else
+                            {
+                                BlendHistoryManager.RevertPreparedReplace(targetObj, preparedCopy);
+                            }
                         }
-                        committedId = _existingFilletId;
                     }
                     else
                     {
-                        BlendHistoryManager.RevertPreparedReplace(targetObj, preparedCopy);
+                        using var attrs = _doc.CreateDefaultAttributes();
+                        attrs.Visible = true;
+                        _definition.WriteToAttributes(attrs);
+
+                        committedId = nativeHistory is not null
+                            ? _doc.Objects.AddBrep(commitBrep, attrs, nativeHistory, reference: false)
+                            : _doc.Objects.AddBrep(commitBrep, attrs);
+
+                        if (committedId != Guid.Empty)
+                        {
+                            _definition.OwnerObjectId = committedId;
+                            var addedObj = _doc.Objects.FindId(committedId);
+                            if (addedObj is not null)
+                            {
+                                using var updatedAttrs = addedObj.Attributes.Duplicate();
+                                _definition.WriteToAttributes(updatedAttrs);
+                                _doc.Objects.ModifyAttributes(addedObj, updatedAttrs, quiet: true);
+                                if (nativeHistory is not null && !addedObj.HasHistoryRecord())
+                                    addedObj.SetHistory(nativeHistory);
+                            }
+                        }
                     }
-                }
-            }
-            else
-            {
-                using var attrs = _doc.CreateDefaultAttributes();
-                attrs.Visible = true;
-                _definition.WriteToAttributes(attrs);
 
-                committedId = nativeHistory is not null
-                    ? _doc.Objects.AddBrep(commitBrep, attrs, nativeHistory, reference: false)
-                    : _doc.Objects.AddBrep(commitBrep, attrs);
-
-                if (committedId != Guid.Empty)
-                {
-                    _definition.OwnerObjectId = committedId;
-                    var addedObj = _doc.Objects.FindId(committedId);
-                    if (addedObj is not null)
-                    {
-                        using var updatedAttrs = addedObj.Attributes.Duplicate();
-                        _definition.WriteToAttributes(updatedAttrs);
-                        _doc.Objects.ModifyAttributes(addedObj, updatedAttrs, quiet: true);
-                        if (nativeHistory is not null && !addedObj.HasHistoryRecord())
-                            addedObj.SetHistory(nativeHistory);
-                    }
-                }
-            }
-
-            if (committedId != Guid.Empty && preservedModes.Count > 0)
-                LivePreviewObjectHelper.ApplyAnalysisModes(_doc, committedId, preservedModes);
+                    if (committedId != Guid.Empty && preservedModes.Count > 0)
+                        LivePreviewObjectHelper.ApplyAnalysisModes(_doc, committedId, preservedModes);
+                });
+            });
 
             WriteCommitSummary();
         }
@@ -1087,6 +1096,9 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
 
         _definition.Side1PreTrims = newSide1PreTrims;
         _definition.Side2PreTrims = newSide2PreTrims;
+
+        if (trimmedParentIds.Count > 0)
+            FilletHistoryHandler.RecordParentSerialSnapshot(_doc, trimmedParentIds);
     }
 
     private void TrimGroupedParentsOnCommit(
@@ -1127,10 +1139,8 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
                 foreach (var g in group) entryList.Add(g.Entry);
 
                 using Brep? trimmedBrep = preTrimSource.Faces.Count == 1
-                    ? FilletHistoryHandler.TrySplitSingleFaceBrepKeepInterior(
-                        preTrimSource, entryList[0].ContactCurve!, entryList[0].KeepInteriorPoint, tol)
-                    : FilletHistoryHandler.TryTrimPolysurfaceFacesKeepInterior(
-                        preTrimSource, entryList, tol);
+                    ? FilletHistoryHandler.TrySplitSingleFaceBrepKeepInterior(preTrimSource, entryList, tol)
+                    : FilletHistoryHandler.TryTrimPolysurfaceFacesKeepInterior(preTrimSource, entryList, tol);
 
                 if (trimmedBrep is null)
                 {
@@ -1148,6 +1158,10 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
                 var parentObj = _doc.Objects.FindId(parentId);
                 if (parentObj is null)
                     continue;
+
+                // Detach upstream auto-history on a trimmed parent (e.g. a previous fillet trimmed by a later fillet)
+                // so upstream replays never overwrite this downstream trim or pop a broken-history warning.
+                FilletHistoryHandler.DetachUpstreamHistoryOnTrimmedParent(_doc, parentObj);
 
                 var parentModes = LivePreviewObjectHelper.CaptureActiveAnalysisModes(_doc, parentId);
                 using var objRef = new ObjRef(_doc, parentId);

@@ -304,6 +304,12 @@ public sealed class FilletSolveResult
     public required BoundaryContinuityMetrics Side2Metrics { get; init; }
     public BoundaryContinuityMetrics? InterPatchMetrics { get; init; }
 
+    /// <summary>Optional per-patch Side 1 continuity metrics for 3D per-patch badges.</summary>
+    public IReadOnlyList<BoundaryContinuityMetrics>? PatchSide1Metrics { get; init; }
+
+    /// <summary>Optional per-patch Side 2 continuity metrics for 3D per-patch badges.</summary>
+    public IReadOnlyList<BoundaryContinuityMetrics>? PatchSide2Metrics { get; init; }
+
     /// <summary>Measured minimum cross-section radius of curvature across the solved fillet.</summary>
     public double MeasuredMinRadius { get; init; }
 
