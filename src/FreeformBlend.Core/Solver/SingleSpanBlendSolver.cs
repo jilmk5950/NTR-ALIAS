@@ -260,6 +260,21 @@ public static class SingleSpanBlendSolver
         return System.Math.Max(r1, r2);
     }
 
+    internal static BlendSolveResult SolveWithCustomUKnots(
+        EdgeBoundaryInput side1,
+        EdgeBoundaryInput side2,
+        BlendParameters parameters,
+        double[] customUKnots,
+        int uDegree,
+        int vDegree,
+        int vSpans)
+    {
+        int uSpans = System.Math.Max(1, customUKnots.Length - 2 * uDegree - 1);
+        return SolveFixedStructure(
+            side1, side2, parameters, referenceMeanChord: null,
+            uDegree, uSpans, vDegree, vSpans, overrideUKnots: customUKnots);
+    }
+
     private static BlendSolveResult SolveFixedStructure(
         EdgeBoundaryInput side1,
         EdgeBoundaryInput side2,
@@ -268,7 +283,8 @@ public static class SingleSpanBlendSolver
         int uDegree,
         int uSpans,
         int vDegree,
-        int vSpans)
+        int vSpans,
+        double[]? overrideUKnots = null)
     {
         int sampleCount = side1.Samples.Length;
         bool side1HasSurface = Array.Exists(side1.Samples, s => s.HasSurface);
@@ -289,7 +305,9 @@ public static class SingleSpanBlendSolver
 
         int minVDegree = parameters.MinimumVDegree(side1HasSurface, side2HasSurface);
         uDegree = System.Math.Clamp(uDegree, 1, 9);
-        uSpans = System.Math.Clamp(uSpans, 1, MaxExplicitSpans);
+        uSpans = overrideUKnots is not null
+            ? System.Math.Max(1, overrideUKnots.Length - 2 * uDegree - 1)
+            : System.Math.Clamp(uSpans, 1, MaxExplicitSpans);
         vDegree = System.Math.Clamp(System.Math.Max(vDegree, minVDegree), 1, 9);
         vSpans = System.Math.Clamp(vSpans, 1, MaxExplicitSpans);
 
@@ -321,14 +339,16 @@ public static class SingleSpanBlendSolver
         bool exactG0_1 = !exact1 && CanUseExactG0(exactG0Src1, uDegree, uSpans);
         bool exactG0_2 = !exact2 && CanUseExactG0(exactG0Src2, uDegree, uSpans);
 
-        bool useC2BezierUKnots = parameters.ExplicitControl && parameters.BezierSurfaces
+        bool useC2BezierUKnots = overrideUKnots is null && parameters.ExplicitControl && parameters.BezierSurfaces
             && uSpans > 1 && uDegree >= 4
             && !exact1 && !exact2 && !exactG0_1 && !exactG0_2 && !isCustomVsr
             && side1.UntrimmedStrip is null && side2.UntrimmedStrip is null;
-        var uKnots = useC2BezierUKnots
-            ? BSplineBasis.CreateClampedC2BezierKnots(
-                uDegree, uSpans, System.Math.Max(uDegree + uSpans, (sampleCount * 3) / 4))
-            : BSplineBasis.CreateClampedUniformKnots(uDegree, uSpans);
+        var uKnots = overrideUKnots is not null
+            ? (double[])overrideUKnots.Clone()
+            : (useC2BezierUKnots
+                ? BSplineBasis.CreateClampedC2BezierKnots(
+                    uDegree, uSpans, System.Math.Max(uDegree + uSpans, (sampleCount * 3) / 4))
+                : BSplineBasis.CreateClampedUniformKnots(uDegree, uSpans));
         int uCount = uKnots.Length - uDegree - 1;
 
         // Optimize shared monotone U-parameterization (Joint Hoschek) for explicit non-exact rails so

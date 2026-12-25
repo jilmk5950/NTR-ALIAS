@@ -60,6 +60,8 @@ public sealed class FilletRailSolveOutput : IDisposable
     public Vec3? Side2AdjacentStartTangent { get; init; }
     public Vec3? Side2AdjacentEndTangent { get; init; }
     public bool IsClosedLoop { get; init; }
+    public bool HasDiscontinuousSeams { get; init; }
+    public IReadOnlyList<FilletRailStation[]>? PerSegmentStations { get; init; }
 
     public void Dispose()
     {
@@ -266,6 +268,7 @@ public static class FilletRailSolver
                 // March base stations along activeSpine.
                 // For open fillets, march outward from the overlap midpoint so station 0 never starts
                 // on a far extended-surface boundary wall or curled extrapolation branch.
+                bool isMultiFace = set1.Faces.Count > 1 || set2.Faces.Count > 1;
                 var marchedStations = new RawStation[nStations];
                 if (isClosedLoop)
                 {
@@ -275,7 +278,7 @@ public static class FilletRailSolver
                     for (int i = 0; i < nStations; i++)
                     {
                         double uNorm = (double)i / (nStations - 1);
-                        if (i == nStations - 1 && hasPrev)
+                        if (i == nStations - 1 && hasPrev && !isMultiFace)
                         {
                             var closure = marchedStations[0];
                             closure.NormalizedU = 1.0;
@@ -286,19 +289,88 @@ public static class FilletRailSolver
                         if (!activeSpine.NormalizedLengthParameter(uNorm, out double tSpine))
                             tSpine = activeSpine.Domain.ParameterAt(uNorm);
 
-                        if (!TrySolveStationAtSpineParam(
+                        // On multi-face closed loops, u = 0 / 1 often lies directly on a multi-face junction.
+                        // Nudge the face-selection probe slightly into the adjacent segment so station 0 picks
+                        // the outgoing segment's face pair and station N-1 stays on the incoming segment's pair.
+                        Point3d? faceProbeOrigin = null;
+                        Vector3d? tangentOverride = null;
+                        if (isMultiFace && i == 0)
+                        {
+                            double uProbe = System.Math.Min(0.005, 0.25 / System.Math.Max(nStations - 1, 1));
+                            if (!activeSpine.NormalizedLengthParameter(uProbe, out double tProbe))
+                                tProbe = activeSpine.Domain.ParameterAt(uProbe);
+                            faceProbeOrigin = activeSpine.PointAt(tProbe);
+                            Vector3d tStart = activeSpine.TangentAtStart;
+                            if (tStart.Unitize())
+                                tangentOverride = tStart;
+                        }
+                        else if (isMultiFace && i == nStations - 1)
+                        {
+                            double uProbe = System.Math.Max(0.995, 1.0 - 0.25 / System.Math.Max(nStations - 1, 1));
+                            if (!activeSpine.NormalizedLengthParameter(uProbe, out double tProbe))
+                                tProbe = activeSpine.Domain.ParameterAt(uProbe);
+                            faceProbeOrigin = activeSpine.PointAt(tProbe);
+                            Vector3d tEnd = activeSpine.TangentAtEnd;
+                            if (tEnd.Unitize())
+                                tangentOverride = tEnd;
+                        }
+
+                        bool ok = TrySolveStationAtSpineParam(
+                            set1, set2, activeSpine, tSpine, uNorm,
+                            parameters, specify, tol,
+                            variableSizeEvaluator, centerRadiusEvaluator,
+                            hasPrev ? prev : null,
+                            out RawStation solved, out error,
+                            faceProbeOrigin: faceProbeOrigin,
+                            tangentOverride: tangentOverride);
+
+                        if (!ok && hasPrev)
+                        {
+                            ok = TrySolveStationAtSpineParam(
                                 set1, set2, activeSpine, tSpine, uNorm,
                                 parameters, specify, tol,
                                 variableSizeEvaluator, centerRadiusEvaluator,
-                                hasPrev ? prev : null,
-                                out RawStation solved, out error))
-                        {
-                            return false;
+                                prev: null,
+                                out solved, out error,
+                                faceProbeOrigin: faceProbeOrigin,
+                                tangentOverride: tangentOverride);
                         }
+
+                        if (!ok)
+                            return false;
 
                         marchedStations[i] = solved;
                         prev = solved;
                         hasPrev = true;
+                    }
+
+                    // For smooth multi-face closed loops, repair any isolated single-station curled-extension outlier
+                    // before checking closure and extracting differential geometry.
+                    if (isMultiFace && nStations >= 7)
+                    {
+                        RepairClosedLoopOutlierStations(
+                            marchedStations, set1, set2, activeSpine,
+                            parameters, specify, tol,
+                            variableSizeEvaluator, centerRadiusEvaluator);
+                    }
+
+                    // For smooth multi-face closed loops, snap endpoint to station 0 for exact periodic closure;
+                    // for creased/stepped closed loops, preserve the incoming segment's true endpoint.
+                    if (isMultiFace && nStations >= 3)
+                    {
+                        double stepRef = EstimateAverageRailStep(marchedStations);
+                        double jumpTol = System.Math.Max(stepRef * 2.5, tol * 50.0);
+                        double p1Gap = marchedStations[^1].P1.DistanceTo(marchedStations[0].P1);
+                        double p2Gap = marchedStations[^1].P2.DistanceTo(marchedStations[0].P2);
+                        double n1Ang = Vector3d.VectorAngle(marchedStations[^1].N1, marchedStations[0].N1) * (180.0 / System.Math.PI);
+                        double n2Ang = Vector3d.VectorAngle(marchedStations[^1].N2, marchedStations[0].N2) * (180.0 / System.Math.PI);
+                        double spAng = Vector3d.VectorAngle(activeSpine.TangentAtStart, activeSpine.TangentAtEnd) * (180.0 / System.Math.PI);
+                        if (p1Gap <= jumpTol && p2Gap <= jumpTol && n1Ang <= 12.0 && n2Ang <= 12.0 && spAng <= 12.0)
+                        {
+                            var closure = marchedStations[0];
+                            closure.NormalizedU = 1.0;
+                            marchedStations[^1] = closure;
+                        }
                     }
                 }
                 else
@@ -494,6 +566,22 @@ public static class FilletRailSolver
                         parameters.ModifyRange && r1 < 1.0 - 1e-4,
                         tol);
 
+                // Detect multi-face seam discontinuities (geometric steps / spine kinks / face creases)
+                // and re-march each face-pair segment independently when a single continuous C2 surface
+                // cannot represent the loop or chain without large cross-seam distortion.
+                bool hasDiscontinuousSeams = false;
+                List<FilletRailStation[]>? perSegmentStations = null;
+                List<RawStation[]>? perSegmentRawStations = null;
+                if (isMultiFace &&
+                    TrySolveDiscontinuousFaceSegments(
+                        rawStations, set1, set2, activeSpine,
+                        parameters, specify, tol, isClosedLoop, nStations,
+                        variableSizeEvaluator, centerRadiusEvaluator,
+                        out perSegmentStations, out perSegmentRawStations))
+                {
+                    hasDiscontinuousSeams = true;
+                }
+
                 // Build smooth 3D contact curves and refined theoretical spine curve.
                 var pts1 = new Point3d[nStations];
                 var pts2 = new Point3d[nStations];
@@ -507,15 +595,19 @@ public static class FilletRailSolver
                         : rawStations[i].SpinePoint;
                 }
 
-                CurveKnotStyle knotStyle = isClosedLoop ? CurveKnotStyle.ChordPeriodic : CurveKnotStyle.Chord;
+                bool smoothClosedCurve = isClosedLoop && !hasDiscontinuousSeams;
+                CurveKnotStyle knotStyle = smoothClosedCurve ? CurveKnotStyle.ChordPeriodic : CurveKnotStyle.Chord;
                 contact1 = Curve.CreateInterpolatedCurve(pts1, 3, knotStyle) ?? Curve.CreateInterpolatedCurve(pts1, 3) ?? new PolylineCurve(pts1);
                 contact2 = Curve.CreateInterpolatedCurve(pts2, 3, knotStyle) ?? Curve.CreateInterpolatedCurve(pts2, 3) ?? new PolylineCurve(pts2);
 
-                Curve? refinedSpine = Curve.CreateInterpolatedCurve(spinePts, 3, knotStyle) ?? Curve.CreateInterpolatedCurve(spinePts, 3);
-                if (refinedSpine is not null && refinedSpine.IsValid && refinedSpine.GetLength() > tol)
+                if (!hasDiscontinuousSeams)
                 {
-                    activeSpine.Dispose();
-                    activeSpine = refinedSpine;
+                    Curve? refinedSpine = Curve.CreateInterpolatedCurve(spinePts, 3, knotStyle) ?? Curve.CreateInterpolatedCurve(spinePts, 3);
+                    if (refinedSpine is not null && refinedSpine.IsValid && refinedSpine.GetLength() > tol)
+                    {
+                        activeSpine.Dispose();
+                        activeSpine = refinedSpine;
+                    }
                 }
 
                 // Sample full differential geometry (G0/G1/G2/G3) at each contact station.
@@ -529,8 +621,8 @@ public static class FilletRailSolver
 
                 for (int i = 0; i < nStations; i++)
                 {
-                    Vector3d railTan1 = EstimateRailTangent(pts1, i, isClosedLoop);
-                    Vector3d railTan2 = EstimateRailTangent(pts2, i, isClosedLoop);
+                    Vector3d railTan1 = EstimateRailTangent(pts1, i, smoothClosedCurve);
+                    Vector3d railTan2 = EstimateRailTangent(pts2, i, smoothClosedCurve);
 
                     edgeSamples1[i] = BuildContactEdgeSample(
                         rawStations[i].Face1,
@@ -554,8 +646,11 @@ public static class FilletRailSolver
                 }
 
                 // Gently filter seam spikes on non-iso contact rails while keeping exact Positions and endpoints.
-                edgeSamples1 = RhinoEdgeSampler.SmoothNonIsoEdgeSamples(edgeSamples1, iterations: 1);
-                edgeSamples2 = RhinoEdgeSampler.SmoothNonIsoEdgeSamples(edgeSamples2, iterations: 1);
+                if (!hasDiscontinuousSeams)
+                {
+                    edgeSamples1 = RhinoEdgeSampler.SmoothNonIsoEdgeSamples(edgeSamples1, iterations: 1);
+                    edgeSamples2 = RhinoEdgeSampler.SmoothNonIsoEdgeSamples(edgeSamples2, iterations: 1);
+                }
 
                 var finalStations = new FilletRailStation[nStations];
                 for (int i = 0; i < nStations; i++)
@@ -584,8 +679,16 @@ public static class FilletRailSolver
                 Vec3? s2AdjEnd = ExtractAdjacentBoundaryTangent(rawStations[^1].Face2, rawStations[^1].P2, rawStations[^1].N2, edgeSamples2[^1].CrossTangent, rawStations, isSide1: false);
 
                 // Build fallback per-face trim entries (FilletSolveService refines these from final Brep edges).
-                trims1 = BuildParentTrimEntries(rawStations, isSide1: true, edgeSamples1, len1);
-                trims2 = BuildParentTrimEntries(rawStations, isSide1: false, edgeSamples2, len2);
+                if (hasDiscontinuousSeams && perSegmentRawStations is { Count: > 1 } && perSegmentStations is { Count: > 1 })
+                {
+                    trims1 = BuildPerSegmentParentTrimEntries(perSegmentRawStations, perSegmentStations, isSide1: true);
+                    trims2 = BuildPerSegmentParentTrimEntries(perSegmentRawStations, perSegmentStations, isSide1: false);
+                }
+                else
+                {
+                    trims1 = BuildParentTrimEntries(rawStations, isSide1: true, edgeSamples1, len1);
+                    trims2 = BuildParentTrimEntries(rawStations, isSide1: false, edgeSamples2, len2);
+                }
 
                 // Compute midpoint quadrant normal flip arrow anchors.
                 int mid = nStations / 2;
@@ -610,6 +713,8 @@ public static class FilletRailSolver
                     ContactCurve1 = contact1,
                     ContactCurve2 = contact2,
                     IsClosedLoop = isClosedLoop,
+                    HasDiscontinuousSeams = hasDiscontinuousSeams,
+                    PerSegmentStations = perSegmentStations,
                     SeamBreakFractions = seamBreaks,
                     Side1TrimEntries = trims1,
                     Side2TrimEntries = trims2,
@@ -702,13 +807,18 @@ public static class FilletRailSolver
         // 1. For ExistingTheoretical, intersect surfaces and select longest overlap.
         //    For multi-face sets, intersect unextended real faces first so adjacent segments meet
         //    end-to-end at interior seams (joining cleanly) rather than overlapping, then extend outer ends.
+        //    When pre-rounded multi-face chains have micro-gaps, trimmed offset Brep intersection closes
+        //    the full 360° loop cleanly without phantom hole-crossing curves.
         if (parameters.ConstructionType == FilletConstructionType.ExistingTheoretical)
         {
             if (isMultiFace)
             {
                 Curve? multiInt = TryIntersectFaceSets(set1, set2, useExtended: false, intTol, extendOuterEnds: true, nominalSize);
-                if (multiInt is not null)
-                    return multiInt;
+                double probeOff = System.Math.Max(nominalSize * 0.7, tol * 20.0);
+                Curve? trimOff = TryIntersectTrimmedOffsetBreps(set1, set2, probeOff, intTol);
+                Curve? chosen = ChooseBestMultiFaceGuideSpine(trimOff, multiInt);
+                if (chosen is not null)
+                    return chosen;
             }
             Curve? extInt = TryIntersectFaceSets(set1, set2, useExtended: true, intTol, extendOuterEnds: false, nominalSize);
             if (extInt is not null)
@@ -718,14 +828,19 @@ public static class FilletRailSolver
                 return trueInt;
         }
 
-        // 2. For Radius construction, try intersecting offset surfaces at nominalSize first.
+        // 2. For Radius construction, try intersecting trimmed offset Breps (multi-face) or offset surfaces at nominalSize first.
+        //    On multi-face sets with creases, offset intersections can drop a face or break a closed loop,
+        //    while on smooth pre-rounded multi-face chains with micro-gaps, trimmed offset Breps form the exact closed loop.
         if (parameters.ConstructionType == FilletConstructionType.Radius)
         {
             if (isMultiFace)
             {
-                Curve? multiOffInt = TryIntersectOffsetFaceSets(set1, set2, nominalSize, intTol, useExtended: false);
-                if (multiOffInt is not null)
-                    return multiOffInt;
+                Curve? multiOffInt = TryIntersectTrimmedOffsetBreps(set1, set2, nominalSize, intTol)
+                    ?? TryIntersectOffsetFaceSets(set1, set2, nominalSize, intTol, useExtended: false);
+                Curve? multiSrfInt = TryIntersectFaceSets(set1, set2, useExtended: false, intTol, extendOuterEnds: true, nominalSize);
+                Curve? chosen = ChooseBestMultiFaceGuideSpine(multiOffInt, multiSrfInt);
+                if (chosen is not null)
+                    return chosen;
             }
             Curve? offsetInt = TryIntersectOffsetFaceSets(set1, set2, nominalSize, intTol, useExtended: true);
             if (offsetInt is not null)
@@ -733,11 +848,15 @@ public static class FilletRailSolver
         }
 
         // 3. Theoretical intersection of surfaces (unextended + outer-end extension first for multi-face sets).
+        //    For ArcChord multi-face sets, also probe trimmed offset Breps at ~0.7*size to bridge micro-gaps between pre-rounded chains.
         if (isMultiFace)
         {
             Curve? multiSrfInt = TryIntersectFaceSets(set1, set2, useExtended: false, intTol, extendOuterEnds: true, nominalSize);
-            if (multiSrfInt is not null)
-                return multiSrfInt;
+            double probeOff = System.Math.Max(nominalSize * 0.7, tol * 20.0);
+            Curve? multiTrimOff = TryIntersectTrimmedOffsetBreps(set1, set2, probeOff, intTol);
+            Curve? chosen = ChooseBestMultiFaceGuideSpine(multiTrimOff, multiSrfInt);
+            if (chosen is not null)
+                return chosen;
         }
         Curve? srfInt = TryIntersectFaceSets(set1, set2, useExtended: true, intTol, extendOuterEnds: false, nominalSize)
             ?? TryIntersectFaceSets(set1, set2, useExtended: false, intTol, extendOuterEnds: true, nominalSize);
@@ -765,7 +884,8 @@ public static class FilletRailSolver
         bool extendOuterEnds = false,
         double nominalSize = 1.0)
     {
-        var segments = new List<Curve>();
+        var verifiedSegments = new List<Curve>();
+        var allSegments = new List<Curve>();
         try
         {
             foreach (var f1 in set1.Faces)
@@ -775,6 +895,194 @@ public static class FilletRailSolver
                 {
                     Surface s2 = useExtended ? f2.ExtendedSurface : f2.UnderlyingSurface;
                     if (Intersection.SurfaceSurface(s1, s2, tol, out Curve[]? curves, out _) && curves is { Length: > 0 })
+                    {
+                        foreach (var c in curves)
+                        {
+                            if (c is not null && c.IsValid && c.GetLength() > tol * 2.0)
+                            {
+                                allSegments.Add(c);
+                                if (!useExtended && IsCurveOnBothTrimmedFaces(c, f1, f2, tol))
+                                    verifiedSegments.Add(c);
+                            }
+                            else
+                            {
+                                c?.Dispose();
+                            }
+                        }
+                    }
+                }
+            }
+
+            var activeSegments = (!useExtended && verifiedSegments.Count > 0) ? verifiedSegments : allSegments;
+            if (activeSegments.Count == 0)
+                return null;
+
+            Curve? best = JoinAndSelectLongestOverlapCurve(activeSegments, set1, set2, tol);
+            return extendOuterEnds && best is not null
+                ? ExtendGuideCurveOuterEnds(best, nominalSize)
+                : best;
+        }
+        finally
+        {
+            foreach (var s in allSegments)
+                s.Dispose();
+        }
+    }
+
+    private static Curve? ChooseBestMultiFaceGuideSpine(Curve? offsetSpine, Curve? surfaceSpine)
+    {
+        if (offsetSpine is null)
+            return surfaceSpine;
+        if (surfaceSpine is null)
+            return offsetSpine;
+
+        bool offClosed = offsetSpine.IsClosed;
+        bool srfClosed = surfaceSpine.IsClosed;
+
+        if (offClosed && !srfClosed)
+        {
+            surfaceSpine.Dispose();
+            return offsetSpine;
+        }
+        if (srfClosed && !offClosed)
+        {
+            offsetSpine.Dispose();
+            return surfaceSpine;
+        }
+
+        double offLen = offsetSpine.GetLength();
+        double srfLen = surfaceSpine.GetLength();
+        if (offLen < srfLen * 0.75)
+        {
+            offsetSpine.Dispose();
+            return surfaceSpine;
+        }
+
+        surfaceSpine.Dispose();
+        return offsetSpine;
+    }
+
+    private static Curve? TryIntersectTrimmedOffsetBreps(
+        ResolvedFilletFaceSet set1,
+        ResolvedFilletFaceSet set2,
+        double offsetDistance,
+        double tol)
+    {
+        if (offsetDistance <= 1e-4)
+            return null;
+
+        double joinTol = System.Math.Max(tol * 25.0, 0.05);
+        double offTol = System.Math.Max(tol * 5.0, 0.005);
+
+        List<Brep> BuildOrientedOffsetBreps(ResolvedFilletFaceSet set)
+        {
+            var faceBreps = new List<Brep>(set.Faces.Count);
+            var orientedRefNormals = new List<(Point3d MidPt, Vector3d OrientedN)>(set.Faces.Count);
+            var result = new List<Brep>();
+
+            try
+            {
+                foreach (var rf in set.Faces)
+                {
+                    Brep? fb = rf.Face.DuplicateFace(false);
+                    if (fb is null || fb.Faces.Count == 0)
+                    {
+                        fb?.Dispose();
+                        continue;
+                    }
+
+                    Interval uDom = fb.Faces[0].Domain(0);
+                    Interval vDom = fb.Faces[0].Domain(1);
+                    double um = uDom.Mid;
+                    double vm = vDom.Mid;
+                    Point3d midPt = fb.Faces[0].PointAt(um, vm);
+                    Vector3d bN = fb.Faces[0].NormalAt(um, vm);
+                    if (fb.Faces[0].OrientationIsReversed)
+                        bN = -bN;
+                    Vector3d desiredN = rf.EvaluateOrientedNormal(um, vm, useExtended: false);
+                    if (bN.Unitize() && desiredN.Unitize() && Vector3d.Multiply(bN, desiredN) < 0.0)
+                        fb.Flip();
+
+                    faceBreps.Add(fb);
+                    orientedRefNormals.Add((midPt, desiredN));
+                }
+
+                if (faceBreps.Count == 0)
+                    return result;
+
+                Brep[]? joined = faceBreps.Count > 1
+                    ? Brep.JoinBreps(faceBreps, joinTol)
+                    : new[] { faceBreps[0].DuplicateBrep() };
+
+                if (joined is null || joined.Length == 0)
+                    return result;
+
+                foreach (var jb in joined)
+                {
+                    if (jb is null || !jb.IsValid || jb.Faces.Count == 0)
+                    {
+                        jb?.Dispose();
+                        continue;
+                    }
+
+                    // Ensure JoinBreps did not invert the component relative to the set's oriented normals.
+                    Interval uDom = jb.Faces[0].Domain(0);
+                    Interval vDom = jb.Faces[0].Domain(1);
+                    Point3d p0 = jb.Faces[0].PointAt(uDom.Mid, vDom.Mid);
+                    Vector3d n0 = jb.Faces[0].NormalAt(uDom.Mid, vDom.Mid);
+                    if (jb.Faces[0].OrientationIsReversed)
+                        n0 = -n0;
+                    double sign = 1.0;
+                    double bestD = double.MaxValue;
+                    foreach (var (refPt, refN) in orientedRefNormals)
+                    {
+                        double d = refPt.DistanceToSquared(p0);
+                        if (d < bestD)
+                        {
+                            bestD = d;
+                            if (n0.Unitize() && Vector3d.Multiply(n0, refN) < 0.0)
+                                sign = -1.0;
+                            else
+                                sign = 1.0;
+                        }
+                    }
+
+                    Brep[]? offsets = Brep.CreateOffsetBrep(jb, sign * offsetDistance, solid: false, extend: false, tolerance: offTol, out _, out _);
+                    jb.Dispose();
+                    if (offsets is { Length: > 0 })
+                    {
+                        foreach (var ob in offsets)
+                        {
+                            if (ob is not null && ob.IsValid && ob.Faces.Count > 0)
+                                result.Add(ob);
+                            else
+                                ob?.Dispose();
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                foreach (var fb in faceBreps)
+                    fb.Dispose();
+            }
+
+            return result;
+        }
+
+        var off1 = BuildOrientedOffsetBreps(set1);
+        var off2 = BuildOrientedOffsetBreps(set2);
+        var segments = new List<Curve>();
+        try
+        {
+            if (off1.Count == 0 || off2.Count == 0)
+                return null;
+
+            foreach (var b1 in off1)
+            {
+                foreach (var b2 in off2)
+                {
+                    if (Intersection.BrepBrep(b1, b2, offTol, out Curve[]? curves, out _) && curves is { Length: > 0 })
                     {
                         foreach (var c in curves)
                         {
@@ -790,16 +1098,74 @@ public static class FilletRailSolver
             if (segments.Count == 0)
                 return null;
 
-            Curve? best = JoinAndSelectLongestOverlapCurve(segments, set1, set2, tol);
-            return extendOuterEnds && best is not null
-                ? ExtendGuideCurveOuterEnds(best, nominalSize)
-                : best;
+            Curve? best = JoinAndSelectLongestOverlapCurve(segments, set1, set2, joinTol);
+            if (best is not null && best.IsClosed && best is PolyCurve closedPc && closedPc.SegmentCount >= 2)
+            {
+                // Align the periodic seam to the start of the longest segment (when smooth) so u = 0/1
+                // sits on a clean parent-face boundary next to a long smooth arc instead of inside a narrow S-bend.
+                double closeKink = Vector3d.VectorAngle(closedPc.TangentAtEnd, closedPc.TangentAtStart) * (180.0 / System.Math.PI);
+                if (closeKink <= 5.0)
+                {
+                    int longestIdx = 0;
+                    double longestLen = -1.0;
+                    for (int s = 0; s < closedPc.SegmentCount; s++)
+                    {
+                        Curve? sc = closedPc.SegmentCurve(s);
+                        double sl = sc is not null ? sc.GetLength() : 0.0;
+                        if (sl > longestLen)
+                        {
+                            longestLen = sl;
+                            longestIdx = s;
+                        }
+                    }
+                    if (longestIdx > 0)
+                    {
+                        double seamT = closedPc.SegmentDomain(longestIdx).T0;
+                        closedPc.ChangeClosedCurveSeam(seamT);
+                    }
+                }
+            }
+
+            return best is not null
+                ? ExtendGuideCurveOuterEnds(best, offsetDistance)
+                : null;
         }
         finally
         {
-            foreach (var s in segments)
-                s.Dispose();
+            foreach (var b in off1) b.Dispose();
+            foreach (var b in off2) b.Dispose();
+            foreach (var s in segments) s.Dispose();
         }
+    }
+
+    private static bool IsCurveOnBothTrimmedFaces(
+        Curve curve,
+        ResolvedFilletFace f1,
+        ResolvedFilletFace f2,
+        double tol)
+    {
+        const int probes = 9;
+        double distTol = System.Math.Max(tol * 25.0, 0.05);
+        int onBoth = 0;
+
+        for (int i = 1; i <= probes; i++)
+        {
+            double frac = (double)i / (probes + 1);
+            if (!curve.NormalizedLengthParameter(frac, out double t))
+                t = curve.Domain.ParameterAt(frac);
+            Point3d pt = curve.PointAt(t);
+
+            if (!TryComputeExactDistanceToTrimmedFace(f1, pt, out _, out _, out double d1) || d1 > distTol)
+                continue;
+            if (!TryComputeExactDistanceToTrimmedFace(f2, pt, out _, out _, out double d2) || d2 > distTol)
+                continue;
+
+            onBoth++;
+            if (onBoth >= 2)
+                return true;
+        }
+
+        return false;
     }
 
     private static Curve? TryIntersectOffsetFaceSets(
@@ -871,6 +1237,9 @@ public static class FilletRailSolver
 
     private static Curve ExtendGuideCurveOuterEnds(Curve joined, double nominalSize)
     {
+        if (joined.IsClosed)
+            return joined;
+
         double len = joined.GetLength();
         double extLen = System.Math.Max(len * 0.25, System.Math.Max(nominalSize * 2.0, 2.0));
         Curve? extended = joined.Extend(CurveEnd.Both, extLen, CurveExtensionStyle.Smooth);
@@ -1753,13 +2122,15 @@ public static class FilletRailSolver
         Func<FilletRailStation, double, double>? centerRadiusEvaluator,
         RawStation? prev,
         out RawStation solved,
-        out string? error)
+        out string? error,
+        Point3d? faceProbeOrigin = null,
+        Vector3d? tangentOverride = null)
     {
         solved = default;
         error = null;
 
         Point3d planeOrigin = activeSpine.PointAt(tSpine);
-        Vector3d planeTangent = activeSpine.TangentAt(tSpine);
+        Vector3d planeTangent = tangentOverride ?? activeSpine.TangentAt(tSpine);
         if (!planeTangent.Unitize())
             planeTangent = Vector3d.XAxis;
 
@@ -1767,7 +2138,7 @@ public static class FilletRailSolver
         targetSize = System.Math.Max(targetSize, tol * 5.0);
 
         if (!TryInitializeStation(
-                set1, set2, planeOrigin, planeTangent, prev,
+                set1, set2, planeOrigin, faceProbeOrigin ?? planeOrigin, planeTangent, prev, tol,
                 out ResolvedFilletFace f1, out int idx1, out double u1, out double v1,
                 out ResolvedFilletFace f2, out int idx2, out double u2, out double v2))
         {
@@ -1787,10 +2158,10 @@ public static class FilletRailSolver
             out solved);
 
         if (!ok && !prev.HasValue &&
-            set1.TryFindClosestFace(planeOrigin, useExtended: false, out var uf1, out int uidx1, out double uu1, out double uv1, out _) && uf1 is not null &&
-            set2.TryFindClosestFace(planeOrigin, useExtended: false, out var uf2, out int uidx2, out double uu2, out double uv2, out _) && uf2 is not null)
+            TryFindClosestRealTrimmedFace(set1, faceProbeOrigin ?? planeOrigin, out var uf1, out int uidx1, out double uu1, out double uv1, out _) && uf1 is not null &&
+            TryFindClosestRealTrimmedFace(set2, faceProbeOrigin ?? planeOrigin, out var uf2, out int uidx2, out double uu2, out double uv2, out _) && uf2 is not null)
         {
-            // Retry once seeded from the unextended real surfaces to escape curled extended-surface branches.
+            // Retry once seeded from the unextended real trimmed faces to escape curled extended-surface branches.
             ok = SolveSingleStation(
                 set1, set2,
                 uf1, uidx1, uu1, uv1,
@@ -1800,6 +2171,117 @@ public static class FilletRailSolver
                 centerRadiusEvaluator,
                 prevEffRadius,
                 out solved);
+        }
+
+        // On multi-face sets (especially smooth G1/G2 chains under ArcChord where local contact rails shift
+        // across parent seams ahead of or behind the guide spine), verify whether the converged contact points
+        // moved onto an adjacent real trimmed face and re-solve once on that true face pair.
+        if (ok && (set1.Faces.Count > 1 || set2.Faces.Count > 1))
+        {
+            int cur1 = solved.Face1SetIndex;
+            int cur2 = solved.Face2SetIndex;
+            int alt1 = cur1;
+            int alt2 = cur2;
+            double transferMargin = System.Math.Max(tol * 10.0, 0.02);
+
+            if (set1.Faces.Count > 1 &&
+                TryComputeExactDistanceToTrimmedFace(solved.Face1, solved.P1, out _, out _, out double dCur1) &&
+                dCur1 > transferMargin &&
+                TryFindClosestRealTrimmedFace(set1, solved.P1, out _, out int best1, out _, out _, out double dBest1) &&
+                best1 != cur1 && dBest1 + transferMargin < dCur1)
+            {
+                alt1 = best1;
+            }
+
+            if (set2.Faces.Count > 1 &&
+                TryComputeExactDistanceToTrimmedFace(solved.Face2, solved.P2, out _, out _, out double dCur2) &&
+                dCur2 > transferMargin &&
+                TryFindClosestRealTrimmedFace(set2, solved.P2, out _, out int best2, out _, out _, out double dBest2) &&
+                best2 != cur2 && dBest2 + transferMargin < dCur2)
+            {
+                alt2 = best2;
+            }
+
+            if (alt1 != cur1 || alt2 != cur2)
+            {
+                var nf1 = set1.Faces[alt1];
+                var nf2 = set2.Faces[alt2];
+                // Seed the re-solve on the target face's real trimmed point nearest to the converged contact
+                // (or planeOrigin when the old contact ran far onto an extended surface).
+                bool hasSeed1 = TryComputeExactDistanceToTrimmedFace(nf1, solved.P1, out double nu1, out double nv1, out _)
+                    || nf1.ExtendedSurface.ClosestPoint(planeOrigin, out nu1, out nv1);
+                bool hasSeed2 = TryComputeExactDistanceToTrimmedFace(nf2, solved.P2, out double nu2, out double nv2, out _)
+                    || nf2.ExtendedSurface.ClosestPoint(planeOrigin, out nu2, out nv2);
+
+                if (hasSeed1 && hasSeed2)
+                {
+                    bool okAlt = SolveSingleStation(
+                        set1, set2,
+                        nf1, alt1, nu1, nv1,
+                        nf2, alt2, nu2, nv2,
+                        planeOrigin, planeTangent,
+                        uNorm, targetSize, parameters, specify, tol,
+                        centerRadiusEvaluator,
+                        prevEffRadius,
+                        out RawStation transferred);
+
+                    if (!okAlt &&
+                        TryComputeExactDistanceToTrimmedFace(nf1, planeOrigin, out double pu1, out double pv1, out _) &&
+                        TryComputeExactDistanceToTrimmedFace(nf2, planeOrigin, out double pu2, out double pv2, out _))
+                    {
+                        okAlt = SolveSingleStation(
+                            set1, set2,
+                            nf1, alt1, pu1, pv1,
+                            nf2, alt2, pu2, pv2,
+                            planeOrigin, planeTangent,
+                            uNorm, targetSize, parameters, specify, tol,
+                            centerRadiusEvaluator,
+                            prevEffRadius,
+                            out transferred);
+                    }
+
+                    if (okAlt)
+                    {
+                        double oldErr = (TryComputeExactDistanceToTrimmedFace(solved.Face1, solved.P1, out _, out _, out double oe1) ? oe1 : 0.0)
+                                      + (TryComputeExactDistanceToTrimmedFace(solved.Face2, solved.P2, out _, out _, out double oe2) ? oe2 : 0.0);
+                        double newErr = (TryComputeExactDistanceToTrimmedFace(transferred.Face1, transferred.P1, out _, out _, out double ne1) ? ne1 : 0.0)
+                                      + (TryComputeExactDistanceToTrimmedFace(transferred.Face2, transferred.P2, out _, out _, out double ne2) ? ne2 : 0.0);
+                        if (newErr + tol < oldErr)
+                            solved = transferred;
+                    }
+                }
+            }
+        }
+
+        // Last-resort multi-face fallback: if Newton stalled because a curved fillet face curled away on its extension,
+        // try neighboring candidate face pairs ranked by real trimmed-face proximity to planeOrigin.
+        if (!ok && (set1.Faces.Count > 1 || set2.Faces.Count > 1))
+        {
+            Point3d q = faceProbeOrigin ?? planeOrigin;
+            var cand1 = RankFacesByTrimmedDistance(set1, q, maxCount: 2);
+            var cand2 = RankFacesByTrimmedDistance(set2, q, maxCount: 2);
+            foreach (var (cf1, cIdx1, cu1, cv1) in cand1)
+            {
+                foreach (var (cf2, cIdx2, cu2, cv2) in cand2)
+                {
+                    if (cIdx1 == idx1 && cIdx2 == idx2)
+                        continue;
+                    if (SolveSingleStation(
+                            set1, set2,
+                            cf1, cIdx1, cu1, cv1,
+                            cf2, cIdx2, cu2, cv2,
+                            planeOrigin, planeTangent,
+                            uNorm, targetSize, parameters, specify, tol,
+                            centerRadiusEvaluator,
+                            prevEffRadius,
+                            out solved))
+                    {
+                        ok = true;
+                        break;
+                    }
+                }
+                if (ok) break;
+            }
         }
 
         if (!ok)
@@ -1815,8 +2297,10 @@ public static class FilletRailSolver
         ResolvedFilletFaceSet set1,
         ResolvedFilletFaceSet set2,
         Point3d planeOrigin,
+        Point3d faceProbeOrigin,
         Vector3d planeTangent,
         RawStation? prev,
+        double tol,
         out ResolvedFilletFace f1, out int idx1, out double u1, out double v1,
         out ResolvedFilletFace f2, out int idx2, out double u2, out double v2)
     {
@@ -1827,13 +2311,13 @@ public static class FilletRailSolver
             ? prev.Value.P2 + planeTangent * Vector3d.Multiply(planeOrigin - prev.Value.SpinePoint, planeTangent)
             : planeOrigin;
 
-        if (!TryProjectSeedPreferRealBranch(set1, seed1, prev is null, out var rf1, out idx1, out u1, out v1) || rf1 is null)
+        if (!TrySelectFaceAndSeed(set1, planeOrigin, faceProbeOrigin, seed1, prev, isSide1: true, tol, out var rf1, out idx1, out u1, out v1) || rf1 is null)
         {
             f1 = null!; f2 = null!; idx2 = -1; u2 = v2 = 0.0;
             return false;
         }
 
-        if (!TryProjectSeedPreferRealBranch(set2, seed2, prev is null, out var rf2, out idx2, out u2, out v2) || rf2 is null)
+        if (!TrySelectFaceAndSeed(set2, planeOrigin, faceProbeOrigin, seed2, prev, isSide1: false, tol, out var rf2, out idx2, out u2, out v2) || rf2 is null)
         {
             f1 = null!; f2 = null!;
             return false;
@@ -1842,6 +2326,205 @@ public static class FilletRailSolver
         f1 = rf1;
         f2 = rf2;
         return true;
+    }
+
+    private static bool TrySelectFaceAndSeed(
+        ResolvedFilletFaceSet set,
+        Point3d planeOrigin,
+        Point3d faceProbeOrigin,
+        Point3d warmSeed,
+        RawStation? prev,
+        bool isSide1,
+        double tol,
+        out ResolvedFilletFace? face,
+        out int faceIdx,
+        out double u,
+        out double v)
+    {
+        if (set.Faces.Count <= 1)
+            return TryProjectSeedPreferRealBranch(set, warmSeed, prev is null, out face, out faceIdx, out u, out v);
+
+        // Multi-face set: prevent warm-start projection onto an adjacent face's extended surface
+        // from hijacking stations after the spine crosses onto another real trimmed face (e.g. across a hole or crease).
+        if (TryFindClosestRealTrimmedFace(set, faceProbeOrigin, out var spineFace, out int spineIdx, out double su, out double sv, out double spineDist) &&
+            spineFace is not null)
+        {
+            if (prev.HasValue)
+            {
+                int prevIdx = isSide1 ? prev.Value.Face1SetIndex : prev.Value.Face2SetIndex;
+                ResolvedFilletFace prevFace = isSide1 ? prev.Value.Face1 : prev.Value.Face2;
+                double switchMargin = System.Math.Max(tol * 20.0, 0.05);
+
+                if (prevIdx == spineIdx)
+                {
+                    if (prevFace.ExtendedSurface.ClosestPoint(warmSeed, out u, out v))
+                    {
+                        face = prevFace;
+                        faceIdx = prevIdx;
+                        return true;
+                    }
+                }
+                else
+                {
+                    bool prevOnReal = TryDistanceToRealTrimmedFace(prevFace, faceProbeOrigin, out double prevRealDist);
+                    if (prevOnReal && prevRealDist <= spineDist + switchMargin)
+                    {
+                        if (prevFace.ExtendedSurface.ClosestPoint(warmSeed, out u, out v))
+                        {
+                            face = prevFace;
+                            faceIdx = prevIdx;
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            // Switch to (or cold-start on) the real trimmed face owning faceProbeOrigin.
+            face = spineFace;
+            faceIdx = spineIdx;
+            if (spineFace.ExtendedSurface.ClosestPoint(planeOrigin, out u, out v))
+                return true;
+            u = su;
+            v = sv;
+            return true;
+        }
+
+        return TryProjectSeedPreferRealBranch(set, warmSeed, prev is null, out face, out faceIdx, out u, out v);
+    }
+
+    /// <summary>
+    /// Computes the exact 3D distance from <paramref name="query"/> to the REAL trimmed region of <paramref name="rf"/>.
+    /// Unlike a boolean <c>IsPointOnFace != Exterior</c> gate (which rejects points falling 1e-13 outside a trim edge),
+    /// exterior projections measure exact distance to the face's real 3D boundary edges so trim edges have distance 0
+    /// while points inside an empty hole retain their true distance to the hole rim.
+    /// </summary>
+    private static bool TryComputeExactDistanceToTrimmedFace(
+        ResolvedFilletFace rf,
+        Point3d query,
+        out double bestU,
+        out double bestV,
+        out double dist)
+    {
+        bestU = 0.0;
+        bestV = 0.0;
+        dist = double.MaxValue;
+
+        if (!rf.UnderlyingSurface.ClosestPoint(query, out double u, out double v))
+            return false;
+
+        Interval uDom = rf.Face.Domain(0);
+        Interval vDom = rf.Face.Domain(1);
+        double cu = System.Math.Clamp(u, uDom.T0, uDom.T1);
+        double cv = System.Math.Clamp(v, vDom.T0, vDom.T1);
+
+        if (rf.Face.IsPointOnFace(cu, cv) != PointFaceRelation.Exterior)
+        {
+            bestU = cu;
+            bestV = cv;
+            dist = rf.UnderlyingSurface.PointAt(cu, cv).DistanceTo(query);
+            return true;
+        }
+
+        // Exterior to trim loop: measure exact closest point on the face's real boundary edges.
+        Point3d bestEdgePt = Point3d.Unset;
+        double bestEdgeDistSq = double.MaxValue;
+        Brep brep = rf.SourceBrep;
+        foreach (int edgeIdx in rf.Face.AdjacentEdges())
+        {
+            if (edgeIdx < 0 || edgeIdx >= brep.Edges.Count)
+                continue;
+            BrepEdge edge = brep.Edges[edgeIdx];
+            if (edge.ClosestPoint(query, out double et))
+            {
+                Point3d ep = edge.PointAt(et);
+                double dSq = ep.DistanceToSquared(query);
+                if (dSq < bestEdgeDistSq)
+                {
+                    bestEdgeDistSq = dSq;
+                    bestEdgePt = ep;
+                }
+            }
+        }
+
+        if (bestEdgePt.IsValid)
+        {
+            dist = System.Math.Sqrt(bestEdgeDistSq);
+            if (rf.UnderlyingSurface.ClosestPoint(bestEdgePt, out double eu, out double ev))
+            {
+                bestU = System.Math.Clamp(eu, uDom.T0, uDom.T1);
+                bestV = System.Math.Clamp(ev, vDom.T0, vDom.T1);
+            }
+            else
+            {
+                bestU = cu;
+                bestV = cv;
+            }
+            return true;
+        }
+
+        bestU = cu;
+        bestV = cv;
+        dist = rf.UnderlyingSurface.PointAt(cu, cv).DistanceTo(query);
+        return true;
+    }
+
+    private static bool TryDistanceToRealTrimmedFace(
+        ResolvedFilletFace rf,
+        Point3d query,
+        out double dist)
+        => TryComputeExactDistanceToTrimmedFace(rf, query, out _, out _, out dist);
+
+    private static bool TryFindClosestRealTrimmedFace(
+        ResolvedFilletFaceSet set,
+        Point3d query,
+        out ResolvedFilletFace? bestFace,
+        out int bestIndex,
+        out double bestU,
+        out double bestV,
+        out double bestDist)
+    {
+        bestFace = null;
+        bestIndex = -1;
+        bestU = 0.0;
+        bestV = 0.0;
+        bestDist = double.MaxValue;
+
+        for (int i = 0; i < set.Faces.Count; i++)
+        {
+            var rf = set.Faces[i];
+            if (!TryComputeExactDistanceToTrimmedFace(rf, query, out double u, out double v, out double d))
+                continue;
+            if (d < bestDist)
+            {
+                bestDist = d;
+                bestFace = rf;
+                bestIndex = i;
+                bestU = u;
+                bestV = v;
+            }
+        }
+
+        return bestFace is not null;
+    }
+
+    private static List<(ResolvedFilletFace Face, int Index, double U, double V)> RankFacesByTrimmedDistance(
+        ResolvedFilletFaceSet set,
+        Point3d query,
+        int maxCount)
+    {
+        var ranked = new List<(ResolvedFilletFace Face, int Index, double U, double V, double Dist)>(set.Faces.Count);
+        for (int i = 0; i < set.Faces.Count; i++)
+        {
+            var rf = set.Faces[i];
+            if (TryComputeExactDistanceToTrimmedFace(rf, query, out double u, out double v, out double d))
+                ranked.Add((rf, i, u, v, d));
+        }
+        ranked.Sort((a, b) => a.Dist.CompareTo(b.Dist));
+        int take = System.Math.Min(maxCount, ranked.Count);
+        var result = new List<(ResolvedFilletFace, int, double, double)>(take);
+        for (int i = 0; i < take; i++)
+            result.Add((ranked[i].Face, ranked[i].Index, ranked[i].U, ranked[i].V));
+        return result;
     }
 
     private static bool TryProjectSeedPreferRealBranch(
@@ -3081,6 +3764,847 @@ public static class FilletRailSolver
             }
 
             runStart = runEnd + 1;
+        }
+
+        return entries;
+    }
+
+    private static void RepairClosedLoopOutlierStations(
+        RawStation[] stations,
+        ResolvedFilletFaceSet set1,
+        ResolvedFilletFaceSet set2,
+        Curve activeSpine,
+        FilletParameters parameters,
+        FilletSpecifyMode specify,
+        double tol,
+        Func<double, double>? variableSizeEvaluator,
+        Func<FilletRailStation, double, double>? centerRadiusEvaluator)
+    {
+        int n = stations.Length;
+        int period = n - 1;
+        if (period < 6)
+            return;
+
+        // Do not blend across genuine geometric kinks on creased closed loops.
+        if (Vector3d.VectorAngle(activeSpine.TangentAtEnd, activeSpine.TangentAtStart) * (180.0 / System.Math.PI) > 12.0)
+            return;
+        if (activeSpine is PolyCurve pc && pc.SegmentCount >= 2)
+        {
+            for (int s = 1; s < pc.SegmentCount; s++)
+            {
+                if (Vector3d.VectorAngle(pc.SegmentCurve(s - 1).TangentAtEnd, pc.SegmentCurve(s).TangentAtStart) * (180.0 / System.Math.PI) > 12.0)
+                    return;
+            }
+        }
+
+        double avgStep = EstimateAverageRailStep(stations);
+        if (avgStep <= 1e-6)
+            return;
+
+        for (int i = 0; i < period; i++)
+        {
+            int iPrev = (i - 1 + period) % period;
+            int iNext = (i + 1) % period;
+            RawStation curr = stations[i];
+            RawStation prev = stations[iPrev];
+            RawStation next = stations[iNext];
+
+            Point3d mid1 = 0.5 * (prev.P1 + next.P1);
+            Point3d mid2 = 0.5 * (prev.P2 + next.P2);
+            double dev1 = curr.P1.DistanceTo(mid1);
+            double dev2 = curr.P2.DistanceTo(mid2);
+            double neighborAvgR = 0.5 * (prev.EffectiveRadius + next.EffectiveRadius);
+
+            bool radiusCollapsed = neighborAvgR > tol * 20.0 && curr.EffectiveRadius < neighborAvgR * 0.35;
+            bool posSpiked = dev1 > System.Math.Max(avgStep * 1.4, 0.5) || dev2 > System.Math.Max(avgStep * 1.4, 0.5);
+            bool offRealFace = (TryComputeExactDistanceToTrimmedFace(curr.Face1, curr.P1, out _, out _, out double curOff1) && curOff1 > System.Math.Max(tol * 20.0, 0.1))
+                            || (TryComputeExactDistanceToTrimmedFace(curr.Face2, curr.P2, out _, out _, out double curOff2) && curOff2 > System.Math.Max(tol * 20.0, 0.1));
+            if (!radiusCollapsed && !posSpiked && !offRealFace)
+                continue;
+
+            double uNorm = curr.NormalizedU;
+            if (!activeSpine.NormalizedLengthParameter(uNorm, out double tSpine))
+                tSpine = activeSpine.Domain.ParameterAt(uNorm);
+            Point3d planeOrigin = activeSpine.PointAt(tSpine);
+            Vector3d planeTangent = activeSpine.TangentAt(tSpine);
+            if (!planeTangent.Unitize())
+                planeTangent = Vector3d.XAxis;
+            double targetSize = System.Math.Max(EvalTargetSize(parameters, uNorm, variableSizeEvaluator), tol * 5.0);
+
+            var candidates = new List<(ResolvedFilletFace F1, int I1, ResolvedFilletFace F2, int I2)>
+            {
+                (prev.Face1, prev.Face1SetIndex, prev.Face2, prev.Face2SetIndex),
+                (next.Face1, next.Face1SetIndex, next.Face2, next.Face2SetIndex),
+                (prev.Face1, prev.Face1SetIndex, next.Face2, next.Face2SetIndex),
+                (next.Face1, next.Face1SetIndex, prev.Face2, prev.Face2SetIndex)
+            };
+            var rank1 = RankFacesByTrimmedDistance(set1, mid1, maxCount: 2);
+            var rank2 = RankFacesByTrimmedDistance(set2, mid2, maxCount: 2);
+            foreach (var r1 in rank1)
+                foreach (var r2 in rank2)
+                    candidates.Add((r1.Face, r1.Index, r2.Face, r2.Index));
+
+            RawStation best = curr;
+            double bestTrimErr = (TryComputeExactDistanceToTrimmedFace(curr.Face1, curr.P1, out _, out _, out double ce1) ? ce1 : 0.0)
+                               + (TryComputeExactDistanceToTrimmedFace(curr.Face2, curr.P2, out _, out _, out double ce2) ? ce2 : 0.0);
+            double bestErr = dev1 + dev2 + bestTrimErr * 2.0 + (radiusCollapsed ? 10.0 : 0.0);
+            var tried = new HashSet<(int, int)>();
+
+            foreach (var (cf1, ci1, cf2, ci2) in candidates)
+            {
+                if (!tried.Add((ci1, ci2)))
+                    continue;
+                if (!TryComputeExactDistanceToTrimmedFace(cf1, mid1, out double u1, out double v1, out _) ||
+                    !TryComputeExactDistanceToTrimmedFace(cf2, mid2, out double u2, out double v2, out _))
+                    continue;
+
+                if (!SolveSingleStation(
+                        set1, set2,
+                        cf1, ci1, u1, v1,
+                        cf2, ci2, u2, v2,
+                        planeOrigin, planeTangent,
+                        uNorm, targetSize, parameters, specify, tol,
+                        centerRadiusEvaluator,
+                        neighborAvgR,
+                        out RawStation cand))
+                    continue;
+
+                double cDev = cand.P1.DistanceTo(mid1) + cand.P2.DistanceTo(mid2);
+                double cTrim = (TryComputeExactDistanceToTrimmedFace(cand.Face1, cand.P1, out _, out _, out double te1) ? te1 : 0.0)
+                             + (TryComputeExactDistanceToTrimmedFace(cand.Face2, cand.P2, out _, out _, out double te2) ? te2 : 0.0);
+                bool cRadBad = neighborAvgR > tol * 20.0 && cand.EffectiveRadius < neighborAvgR * 0.35;
+                double cErr = cDev + cTrim * 2.0 + (cRadBad ? 10.0 : 0.0);
+                if (cErr < bestErr)
+                {
+                    bestErr = cErr;
+                    best = cand;
+                }
+            }
+
+            stations[i] = best;
+        }
+    }
+
+    private static double EstimateAverageRailStep(RawStation[] stations)
+    {
+        int n = stations.Length;
+        double sum = 0.0;
+        int count = 0;
+        for (int i = 1; i < n; i++)
+        {
+            if (stations[i].Face1SetIndex != stations[i - 1].Face1SetIndex ||
+                stations[i].Face2SetIndex != stations[i - 1].Face2SetIndex)
+                continue;
+            double d = 0.5 * (stations[i].P1.DistanceTo(stations[i - 1].P1) + stations[i].P2.DistanceTo(stations[i - 1].P2));
+            if (d > 1e-8)
+            {
+                sum += d;
+                count++;
+            }
+        }
+        return count > 0 ? sum / count : 1.0;
+    }
+
+    private static bool TrySolveDiscontinuousFaceSegments(
+        RawStation[] rawStations,
+        ResolvedFilletFaceSet set1,
+        ResolvedFilletFaceSet set2,
+        Curve activeSpine,
+        FilletParameters parameters,
+        FilletSpecifyMode specify,
+        double tol,
+        bool isClosedLoop,
+        int totalStations,
+        Func<double, double>? variableSizeEvaluator,
+        Func<FilletRailStation, double, double>? centerRadiusEvaluator,
+        out List<FilletRailStation[]>? perSegmentStations,
+        out List<RawStation[]>? perSegmentRawStations)
+    {
+        perSegmentStations = null;
+        perSegmentRawStations = null;
+
+        int n = rawStations.Length;
+        if (n < 5)
+            return false;
+
+        // Smooth isolated 1-station face-index glitches.
+        var idx1 = new int[n];
+        var idx2 = new int[n];
+        for (int i = 0; i < n; i++)
+        {
+            idx1[i] = rawStations[i].Face1SetIndex;
+            idx2[i] = rawStations[i].Face2SetIndex;
+        }
+        for (int i = 1; i < n - 1; i++)
+        {
+            if (idx1[i] != idx1[i - 1] && idx1[i - 1] == idx1[i + 1]) idx1[i] = idx1[i - 1];
+            if (idx2[i] != idx2[i - 1] && idx2[i - 1] == idx2[i + 1]) idx2[i] = idx2[i - 1];
+        }
+
+        // Collect contiguous (Face1Idx, Face2Idx) runs.
+        var runs = new List<(int F1, int F2, int StartIdx, int EndIdx)>();
+        int runStart = 0;
+        for (int i = 1; i < n; i++)
+        {
+            if (idx1[i] != idx1[runStart] || idx2[i] != idx2[runStart])
+            {
+                runs.Add((idx1[runStart], idx2[runStart], runStart, i - 1));
+                runStart = i;
+            }
+        }
+        runs.Add((idx1[runStart], idx2[runStart], runStart, n - 1));
+
+        if (runs.Count < 2)
+            return false;
+
+        // Check whether any face-pair transition (or closed-loop closure) has a genuine geometric
+        // discontinuity (contact-rail step, parent-face G1 crease at the shared seam, or spine tangent kink).
+        double avgStep = EstimateAverageRailStep(rawStations);
+        double jumpTol = System.Math.Max(avgStep * 3.5, tol * 50.0);
+        bool hasDiscontinuity = false;
+
+        static bool IsFacePairCreasedAtSeam(ResolvedFilletFace fa, ResolvedFilletFace fb, Point3d pA, Point3d pB)
+        {
+            if (ReferenceEquals(fa, fb))
+                return false;
+
+            // Bisect along [pA, pB] to locate the exact shared seam edge where dist(fa) == dist(fb),
+            // preventing a curved G1 fillet face from looking "creased" merely because midP lies 0.7 mm past the edge.
+            double lo = 0.0, hi = 1.0;
+            for (int iter = 0; iter < 8; iter++)
+            {
+                double mid = 0.5 * (lo + hi);
+                Point3d pm = pA + (pB - pA) * mid;
+                double da = TryComputeExactDistanceToTrimmedFace(fa, pm, out _, out _, out double d1) ? d1 : 1e6;
+                double db = TryComputeExactDistanceToTrimmedFace(fb, pm, out _, out _, out double d2) ? d2 : 1e6;
+                if (da <= db) lo = mid; else hi = mid;
+            }
+            Point3d seamPt = pA + (pB - pA) * (0.5 * (lo + hi));
+
+            if (!TryComputeExactDistanceToTrimmedFace(fa, seamPt, out double ua, out double va, out double seamDistA) ||
+                !TryComputeExactDistanceToTrimmedFace(fb, seamPt, out double ub, out double vb, out double seamDistB))
+                return false;
+            // Only flag a crease when both faces meet within local neighborhood of the seam (ignoring non-adjacent faces across a fillet).
+            if (seamDistA > 3.0 || seamDistB > 3.0)
+                return false;
+            Vector3d na = fa.EvaluateOrientedNormal(ua, va, useExtended: false);
+            Vector3d nb = fb.EvaluateOrientedNormal(ub, vb, useExtended: false);
+            return Vector3d.VectorAngle(na, nb) * (180.0 / System.Math.PI) > 30.0;
+        }
+
+        bool IsTransitionDiscontinuous(RawStation a, RawStation b, double uA, double uB, bool isClosure)
+        {
+            double p1Jump = a.P1.DistanceTo(b.P1);
+            double p2Jump = a.P2.DistanceTo(b.P2);
+            if (p1Jump > jumpTol || p2Jump > jumpTol)
+                return true;
+
+            Vector3d tA, tB;
+            if (isClosure)
+            {
+                tA = activeSpine.TangentAtEnd;
+                tB = activeSpine.TangentAtStart;
+                if (tA.Unitize() && tB.Unitize() && Vector3d.VectorAngle(tA, tB) * (180.0 / System.Math.PI) > 12.0)
+                    return true;
+            }
+            else if (activeSpine is PolyCurve pc && pc.SegmentCount >= 2)
+            {
+                double uMid = 0.5 * (uA + uB);
+                if (!activeSpine.NormalizedLengthParameter(uMid, out double tMid))
+                    tMid = activeSpine.Domain.ParameterAt(uMid);
+                double domSpan = System.Math.Max(activeSpine.Domain.Length, 1e-6);
+                for (int s = 1; s < pc.SegmentCount; s++)
+                {
+                    double tBreak = pc.SegmentDomain(s).T0;
+                    if (System.Math.Abs(tBreak - tMid) <= domSpan * 0.03)
+                    {
+                        tA = pc.SegmentCurve(s - 1).TangentAtEnd;
+                        tB = pc.SegmentCurve(s).TangentAtStart;
+                        if (tA.Unitize() && tB.Unitize() && Vector3d.VectorAngle(tA, tB) * (180.0 / System.Math.PI) > 12.0)
+                            return true;
+                    }
+                }
+            }
+
+            if (IsFacePairCreasedAtSeam(a.Face1, b.Face1, a.P1, b.P1) ||
+                IsFacePairCreasedAtSeam(a.Face2, b.Face2, a.P2, b.P2))
+                return true;
+
+            return false;
+        }
+
+        for (int r = 0; r < runs.Count - 1; r++)
+        {
+            int ia = runs[r].EndIdx;
+            int ib = runs[r + 1].StartIdx;
+            if (IsTransitionDiscontinuous(rawStations[ia], rawStations[ib], rawStations[ia].NormalizedU, rawStations[ib].NormalizedU, isClosure: false))
+            {
+                hasDiscontinuity = true;
+                break;
+            }
+        }
+        if (!hasDiscontinuity && isClosedLoop)
+        {
+            if (IsTransitionDiscontinuous(rawStations[^1], rawStations[0], 1.0, 0.0, isClosure: true))
+                hasDiscontinuity = true;
+        }
+
+        if (!hasDiscontinuity)
+            return false;
+
+        // Build per-run spine curves.
+        // When activeSpine is a PolyCurve from Curve.JoinCurves, each segment already corresponds
+        // to an exact parent-face intersection curve — vote each segment's dominant (F1, F2) pair
+        // from its interior so multi-face junction corners never create spurious sliver runs.
+        var segmentSpecs = new List<(int F1, int F2, Curve SegSpine, double GlobalUStart, double GlobalUEnd)>();
+        bool usedPolyCurveSegments = false;
+
+        try
+        {
+            if (activeSpine is PolyCurve pc && pc.SegmentCount >= 2)
+            {
+                double totalLen = System.Math.Max(pc.GetLength(), 1e-6);
+                double accumLen = 0.0;
+                var rawPcSegs = new List<(int F1, int F2, Curve Crv, double Gu0, double Gu1)>(pc.SegmentCount);
+
+                for (int s = 0; s < pc.SegmentCount; s++)
+                {
+                    Curve? sc = pc.SegmentCurve(s);
+                    if (sc is null || !sc.IsValid)
+                        continue;
+                    double scLen = sc.GetLength();
+                    if (scLen <= tol * 2.0)
+                    {
+                        accumLen += scLen;
+                        continue;
+                    }
+
+                    double gu0 = accumLen / totalLen;
+                    accumLen += scLen;
+                    double gu1 = System.Math.Min(1.0, accumLen / totalLen);
+
+                    if (TryVoteDominantFacePairForCurve(sc, set1, set2, out int vf1, out int vf2))
+                    {
+                        rawPcSegs.Add((vf1, vf2, sc.DuplicateCurve(), gu0, gu1));
+                    }
+                }
+
+                // Merge consecutive PolyCurve segments sharing the same (F1, F2) pair.
+                if (rawPcSegs.Count >= 2)
+                {
+                    int idx = 0;
+                    while (idx < rawPcSegs.Count)
+                    {
+                        int end = idx;
+                        while (end + 1 < rawPcSegs.Count &&
+                               rawPcSegs[end + 1].F1 == rawPcSegs[idx].F1 &&
+                               rawPcSegs[end + 1].F2 == rawPcSegs[idx].F2)
+                            end++;
+
+                        if (end == idx)
+                        {
+                            segmentSpecs.Add((rawPcSegs[idx].F1, rawPcSegs[idx].F2, rawPcSegs[idx].Crv, rawPcSegs[idx].Gu0, rawPcSegs[idx].Gu1));
+                        }
+                        else
+                        {
+                            var toJoin = new List<Curve>(end - idx + 1);
+                            for (int k = idx; k <= end; k++) toJoin.Add(rawPcSegs[k].Crv);
+                            Curve[]? merged = Curve.JoinCurves(toJoin, System.Math.Max(tol * 25.0, 0.05));
+                            foreach (var c in toJoin) c.Dispose();
+                            if (merged is { Length: > 0 } && merged[0].IsValid)
+                            {
+                                segmentSpecs.Add((rawPcSegs[idx].F1, rawPcSegs[idx].F2, merged[0], rawPcSegs[idx].Gu0, rawPcSegs[end].Gu1));
+                                for (int k = 1; k < merged.Length; k++) merged[k].Dispose();
+                            }
+                            else if (merged is not null)
+                            {
+                                foreach (var c in merged) c.Dispose();
+                            }
+                        }
+
+                        idx = end + 1;
+                    }
+
+                    // If closed loop wrapped the same face pair across first and last segments, merge them.
+                    if (isClosedLoop && segmentSpecs.Count >= 3 &&
+                        segmentSpecs[0].F1 == segmentSpecs[^1].F1 &&
+                        segmentSpecs[0].F2 == segmentSpecs[^1].F2)
+                    {
+                        var head = segmentSpecs[0];
+                        var tail = segmentSpecs[^1];
+                        Curve[]? wrapped = Curve.JoinCurves(new[] { tail.SegSpine, head.SegSpine }, System.Math.Max(tol * 25.0, 0.05));
+                        if (wrapped is { Length: > 0 } && wrapped[0].IsValid)
+                        {
+                            head.SegSpine.Dispose();
+                            tail.SegSpine.Dispose();
+                            segmentSpecs.RemoveAt(segmentSpecs.Count - 1);
+                            segmentSpecs.RemoveAt(0);
+                            segmentSpecs.Add((head.F1, head.F2, wrapped[0], tail.GlobalUStart, 1.0));
+                            for (int k = 1; k < wrapped.Length; k++) wrapped[k].Dispose();
+                        }
+                        else if (wrapped is not null)
+                        {
+                            foreach (var c in wrapped) c.Dispose();
+                        }
+                    }
+
+                    usedPolyCurveSegments = segmentSpecs.Count >= 2;
+                }
+                else
+                {
+                    foreach (var rs in rawPcSegs) rs.Crv.Dispose();
+                }
+            }
+
+            if (!usedPolyCurveSegments)
+            {
+                // Absorb tiny sliver runs (<= 3 stations and < 5% of total) caused by corner tie-breaking.
+                int minRunStations = System.Math.Max(3, n / 20);
+                var cleanRuns = new List<(int F1, int F2, int StartIdx, int EndIdx)>(runs);
+                for (int r = cleanRuns.Count - 1; r >= 0 && cleanRuns.Count > 2; r--)
+                {
+                    int len = cleanRuns[r].EndIdx - cleanRuns[r].StartIdx + 1;
+                    if (len < minRunStations)
+                    {
+                        if (r > 0)
+                        {
+                            var prevR = cleanRuns[r - 1];
+                            cleanRuns[r - 1] = (prevR.F1, prevR.F2, prevR.StartIdx, cleanRuns[r].EndIdx);
+                        }
+                        else if (r + 1 < cleanRuns.Count)
+                        {
+                            var nextR = cleanRuns[r + 1];
+                            cleanRuns[r + 1] = (nextR.F1, nextR.F2, cleanRuns[r].StartIdx, nextR.EndIdx);
+                        }
+                        cleanRuns.RemoveAt(r);
+                    }
+                }
+
+                // Resolve exact activeSpine parameter boundaries for each run.
+                var boundaries = new double[cleanRuns.Count + 1];
+                boundaries[0] = activeSpine.Domain.T0;
+                boundaries[cleanRuns.Count] = activeSpine.Domain.T1;
+                for (int r = 0; r < cleanRuns.Count - 1; r++)
+                {
+                    int ia = cleanRuns[r].EndIdx;
+                    int ib = cleanRuns[r + 1].StartIdx;
+                    double uA = rawStations[ia].NormalizedU;
+                    double uB = rawStations[ib].NormalizedU;
+                    double uApprox = 0.5 * (uA + uB);
+                    if (!activeSpine.NormalizedLengthParameter(uApprox, out double tApprox))
+                        tApprox = activeSpine.Domain.ParameterAt(uApprox);
+
+                    boundaries[r + 1] = ResolveExactSeamSpineParam(
+                        activeSpine, tApprox,
+                        set1.Faces[cleanRuns[r].F1], set2.Faces[cleanRuns[r].F2],
+                        set1.Faces[cleanRuns[r + 1].F1], set2.Faces[cleanRuns[r + 1].F2],
+                        uA, uB);
+                }
+
+                bool mergeWrap = isClosedLoop && cleanRuns.Count >= 3 &&
+                                 cleanRuns[0].F1 == cleanRuns[^1].F1 && cleanRuns[0].F2 == cleanRuns[^1].F2;
+                int startRun = mergeWrap ? 1 : 0;
+                int endRun = mergeWrap ? cleanRuns.Count - 1 : cleanRuns.Count;
+
+                for (int r = startRun; r < endRun; r++)
+                {
+                    Curve? segCrv = ExtractSegmentSpineCurve(activeSpine, boundaries[r], boundaries[r + 1]);
+                    if (segCrv is null || !segCrv.IsValid || segCrv.GetLength() <= tol * 2.0)
+                    {
+                        segCrv?.Dispose();
+                        continue;
+                    }
+                    double gu0 = rawStations[cleanRuns[r].StartIdx].NormalizedU;
+                    double gu1 = rawStations[cleanRuns[r].EndIdx].NormalizedU;
+                    segmentSpecs.Add((cleanRuns[r].F1, cleanRuns[r].F2, segCrv, gu0, gu1));
+                }
+
+                if (mergeWrap)
+                {
+                    using Curve? tail = ExtractSegmentSpineCurve(activeSpine, boundaries[cleanRuns.Count - 1], boundaries[cleanRuns.Count]);
+                    using Curve? head = ExtractSegmentSpineCurve(activeSpine, boundaries[0], boundaries[1]);
+                    if (tail is not null && head is not null)
+                    {
+                        Curve[]? joinedWrap = Curve.JoinCurves(new[] { tail, head }, System.Math.Max(tol * 25.0, 0.05));
+                        if (joinedWrap is { Length: > 0 } && joinedWrap[0].IsValid && joinedWrap[0].GetLength() > tol * 2.0)
+                        {
+                            segmentSpecs.Add((cleanRuns[0].F1, cleanRuns[0].F2, joinedWrap[0], rawStations[cleanRuns[^1].StartIdx].NormalizedU, 1.0));
+                            for (int k = 1; k < joinedWrap.Length; k++)
+                                joinedWrap[k].Dispose();
+                        }
+                        else if (joinedWrap is not null)
+                        {
+                            foreach (var c in joinedWrap) c.Dispose();
+                        }
+                    }
+                }
+            }
+
+            if (segmentSpecs.Count < 2)
+                return false;
+
+            int segStationCount = System.Math.Clamp(totalStations / segmentSpecs.Count + 16, 33, 65);
+            var segStationsList = new List<FilletRailStation[]>(segmentSpecs.Count);
+            var segRawList = new List<RawStation[]>(segmentSpecs.Count);
+
+            foreach (var spec in segmentSpecs)
+            {
+                var f1 = set1.Faces[spec.F1];
+                var f2 = set2.Faces[spec.F2];
+
+                if (!TryMarchLockedFacePairSegment(
+                        set1, set2, f1, spec.F1, f2, spec.F2,
+                        spec.SegSpine, spec.GlobalUStart, spec.GlobalUEnd,
+                        segStationCount, parameters, specify, tol,
+                        variableSizeEvaluator, centerRadiusEvaluator,
+                        out RawStation[] segRaw, out FilletRailStation[] segFinal))
+                {
+                    return false;
+                }
+
+                segRawList.Add(segRaw);
+                segStationsList.Add(segFinal);
+            }
+
+            perSegmentStations = segStationsList;
+            perSegmentRawStations = segRawList;
+            return true;
+        }
+        finally
+        {
+            foreach (var spec in segmentSpecs)
+                spec.SegSpine.Dispose();
+        }
+    }
+
+    private static bool TryVoteDominantFacePairForCurve(
+        Curve segmentCurve,
+        ResolvedFilletFaceSet set1,
+        ResolvedFilletFaceSet set2,
+        out int bestF1,
+        out int bestF2)
+    {
+        bestF1 = 0;
+        bestF2 = 0;
+        var votes = new Dictionary<(int, int), int>();
+        double[] fracs = { 0.20, 0.35, 0.50, 0.65, 0.80 };
+
+        foreach (double f in fracs)
+        {
+            if (!segmentCurve.NormalizedLengthParameter(f, out double t))
+                t = segmentCurve.Domain.ParameterAt(f);
+            Point3d pt = segmentCurve.PointAt(t);
+            if (!TryFindClosestRealTrimmedFace(set1, pt, out _, out int i1, out _, out _, out _) ||
+                !TryFindClosestRealTrimmedFace(set2, pt, out _, out int i2, out _, out _, out _))
+                continue;
+            var key = (i1, i2);
+            votes[key] = votes.TryGetValue(key, out int c) ? c + 1 : 1;
+        }
+
+        if (votes.Count == 0)
+            return false;
+
+        int maxVotes = -1;
+        foreach (var kv in votes)
+        {
+            if (kv.Value > maxVotes)
+            {
+                maxVotes = kv.Value;
+                bestF1 = kv.Key.Item1;
+                bestF2 = kv.Key.Item2;
+            }
+        }
+        return true;
+    }
+
+    private static double ResolveExactSeamSpineParam(
+        Curve activeSpine,
+        double tApprox,
+        ResolvedFilletFace f1A, ResolvedFilletFace f2A,
+        ResolvedFilletFace f1B, ResolvedFilletFace f2B,
+        double uA, double uB)
+    {
+        double domSpan = System.Math.Max(activeSpine.Domain.Length, 1e-6);
+
+        // If activeSpine is a PolyCurve from Curve.JoinCurves, snap directly to the exact segment break.
+        if (activeSpine is PolyCurve pc && pc.SegmentCount >= 2)
+        {
+            double bestT = tApprox;
+            double bestDiff = domSpan * 0.05;
+            for (int s = 1; s < pc.SegmentCount; s++)
+            {
+                double tSeg = pc.SegmentDomain(s).T0;
+                double diff = System.Math.Abs(tSeg - tApprox);
+                if (diff < bestDiff)
+                {
+                    bestDiff = diff;
+                    bestT = tSeg;
+                }
+            }
+            if (bestDiff < domSpan * 0.05)
+                return bestT;
+        }
+
+        if (!activeSpine.NormalizedLengthParameter(uA, out double tLo)) tLo = activeSpine.Domain.ParameterAt(uA);
+        if (!activeSpine.NormalizedLengthParameter(uB, out double tHi)) tHi = activeSpine.Domain.ParameterAt(uB);
+
+        static double PairDist(ResolvedFilletFace fa, ResolvedFilletFace fb, Point3d pt)
+        {
+            double da = TryDistanceToRealTrimmedFace(fa, pt, out double d1) ? d1 : 1e6;
+            double db = TryDistanceToRealTrimmedFace(fb, pt, out double d2) ? d2 : 1e6;
+            return da + db;
+        }
+
+        for (int iter = 0; iter < 12; iter++)
+        {
+            double tMid = 0.5 * (tLo + tHi);
+            Point3d pm = activeSpine.PointAt(tMid);
+            if (PairDist(f1A, f2A, pm) <= PairDist(f1B, f2B, pm))
+                tLo = tMid;
+            else
+                tHi = tMid;
+        }
+        return 0.5 * (tLo + tHi);
+    }
+
+    private static Curve? ExtractSegmentSpineCurve(Curve activeSpine, double tStart, double tEnd)
+    {
+        if (tEnd <= tStart + 1e-9)
+            return null;
+
+        if (activeSpine is PolyCurve pc)
+        {
+            double tol = System.Math.Max(activeSpine.Domain.Length * 1e-4, 1e-6);
+            for (int s = 0; s < pc.SegmentCount; s++)
+            {
+                Interval segDom = pc.SegmentDomain(s);
+                if (System.Math.Abs(segDom.T0 - tStart) <= tol && System.Math.Abs(segDom.T1 - tEnd) <= tol)
+                {
+                    Curve? exactSeg = pc.SegmentCurve(s);
+                    if (exactSeg is not null && exactSeg.IsValid)
+                        return exactSeg.DuplicateCurve();
+                }
+            }
+        }
+
+        return activeSpine.Trim(tStart, tEnd);
+    }
+
+    private static bool TryMarchLockedFacePairSegment(
+        ResolvedFilletFaceSet set1,
+        ResolvedFilletFaceSet set2,
+        ResolvedFilletFace f1, int idx1,
+        ResolvedFilletFace f2, int idx2,
+        Curve segSpine,
+        double globalUStart,
+        double globalUEnd,
+        int nSeg,
+        FilletParameters parameters,
+        FilletSpecifyMode specify,
+        double tol,
+        Func<double, double>? variableSizeEvaluator,
+        Func<FilletRailStation, double, double>? centerRadiusEvaluator,
+        out RawStation[] rawOut,
+        out FilletRailStation[] stationsOut)
+    {
+        rawOut = Array.Empty<RawStation>();
+        stationsOut = Array.Empty<FilletRailStation>();
+
+        var tParams = new double[nSeg];
+        for (int i = 0; i < nSeg; i++)
+        {
+            double localU = (double)i / (nSeg - 1);
+            if (!segSpine.NormalizedLengthParameter(localU, out double tSp))
+                tSp = segSpine.Domain.ParameterAt(localU);
+            tParams[i] = tSp;
+        }
+
+        bool SolveLocked(int i, RawStation? prev, out RawStation solved)
+        {
+            solved = default;
+            double localU = (double)i / (nSeg - 1);
+            double globalU = globalUStart + (globalUEnd - globalUStart) * localU;
+            Point3d origin = segSpine.PointAt(tParams[i]);
+            Vector3d tangent = i == 0
+                ? segSpine.TangentAtStart
+                : (i == nSeg - 1 ? segSpine.TangentAtEnd : segSpine.TangentAt(tParams[i]));
+            if (!tangent.Unitize())
+                tangent = Vector3d.XAxis;
+
+            double targetSize = System.Math.Max(EvalTargetSize(parameters, globalU, variableSizeEvaluator), tol * 5.0);
+            Point3d seed1 = prev.HasValue
+                ? prev.Value.P1 + tangent * Vector3d.Multiply(origin - prev.Value.SpinePoint, tangent)
+                : origin;
+            Point3d seed2 = prev.HasValue
+                ? prev.Value.P2 + tangent * Vector3d.Multiply(origin - prev.Value.SpinePoint, tangent)
+                : origin;
+
+            if (!f1.ExtendedSurface.ClosestPoint(seed1, out double u1, out double v1) ||
+                !f2.ExtendedSurface.ClosestPoint(seed2, out double u2, out double v2))
+                return false;
+
+            bool ok = SolveSingleStation(
+                set1, set2,
+                f1, idx1, u1, v1,
+                f2, idx2, u2, v2,
+                origin, tangent,
+                localU, targetSize, parameters, specify, tol,
+                centerRadiusEvaluator,
+                prev.HasValue ? prev.Value.EffectiveRadius : null,
+                out solved);
+
+            if (!ok && prev.HasValue &&
+                f1.UnderlyingSurface.ClosestPoint(origin, out double ru1, out double rv1) &&
+                f2.UnderlyingSurface.ClosestPoint(origin, out double ru2, out double rv2))
+            {
+                ok = SolveSingleStation(
+                    set1, set2,
+                    f1, idx1, ru1, rv1,
+                    f2, idx2, ru2, rv2,
+                    origin, tangent,
+                    localU, targetSize, parameters, specify, tol,
+                    centerRadiusEvaluator,
+                    null,
+                    out solved);
+            }
+            return ok;
+        }
+
+        var marched = new RawStation[nSeg];
+        int mid = nSeg / 2;
+        if (!SolveLocked(mid, null, out marched[mid]))
+            return false;
+
+        int validLo = mid;
+        int validHi = mid;
+
+        for (int i = mid + 1; i < nSeg; i++)
+        {
+            if (!SolveLocked(i, marched[i - 1], out marched[i]))
+                break;
+            validHi = i;
+        }
+        for (int i = mid - 1; i >= 0; i--)
+        {
+            if (!SolveLocked(i, marched[i + 1], out marched[i]))
+                break;
+            validLo = i;
+        }
+
+        int validCount = validHi - validLo + 1;
+        if (validCount < 5)
+            return false;
+
+        rawOut = new RawStation[validCount];
+        var pts1 = new Point3d[validCount];
+        var pts2 = new Point3d[validCount];
+        for (int k = 0; k < validCount; k++)
+        {
+            var st = marched[validLo + k];
+            st.NormalizedU = (double)k / (validCount - 1);
+            rawOut[k] = st;
+            pts1[k] = st.P1;
+            pts2[k] = st.P2;
+        }
+
+        double len1 = 0.0, len2 = 0.0;
+        for (int k = 1; k < validCount; k++)
+        {
+            len1 += pts1[k].DistanceTo(pts1[k - 1]);
+            len2 += pts2[k].DistanceTo(pts2[k - 1]);
+        }
+        double probeEps1 = System.Math.Clamp(System.Math.Max(len1, 1e-4) * 1e-3, 1e-4, 0.05);
+        double probeEps2 = System.Math.Clamp(System.Math.Max(len2, 1e-4) * 1e-3, 1e-4, 0.05);
+
+        var es1 = new EdgeSample[validCount];
+        var es2 = new EdgeSample[validCount];
+        for (int k = 0; k < validCount; k++)
+        {
+            Vector3d t1 = EstimateRailTangent(pts1, k, isClosedLoop: false);
+            Vector3d t2 = EstimateRailTangent(pts2, k, isClosedLoop: false);
+            es1[k] = BuildContactEdgeSample(
+                rawOut[k].Face1, rawOut[k].U1, rawOut[k].V1,
+                rawOut[k].P1, rawOut[k].N1, t1,
+                rawOut[k].TheoreticalCorner, rawOut[k].P2, rawOut[k].NormalizedU, probeEps1);
+            es2[k] = BuildContactEdgeSample(
+                rawOut[k].Face2, rawOut[k].U2, rawOut[k].V2,
+                rawOut[k].P2, rawOut[k].N2, t2,
+                rawOut[k].TheoreticalCorner, rawOut[k].P1, rawOut[k].NormalizedU, probeEps2);
+        }
+
+        es1 = RhinoEdgeSampler.SmoothNonIsoEdgeSamples(es1, iterations: 1);
+        es2 = RhinoEdgeSampler.SmoothNonIsoEdgeSamples(es2, iterations: 1);
+
+        stationsOut = new FilletRailStation[validCount];
+        for (int k = 0; k < validCount; k++)
+        {
+            var rs = rawOut[k];
+            stationsOut[k] = new FilletRailStation(
+                NormalizedU: rs.NormalizedU,
+                SpinePoint: RhinoEdgeSampler.ToVec3(rs.SpinePoint),
+                CenterPoint: RhinoEdgeSampler.ToVec3(rs.CenterPoint),
+                TheoreticalCorner: RhinoEdgeSampler.ToVec3(rs.TheoreticalCorner),
+                TargetSize: rs.TargetSize,
+                EffectiveRadius: rs.EffectiveRadius,
+                OpeningAngleRad: rs.OpeningAngleRad,
+                Side1Sample: es1[k],
+                Side2Sample: es2[k]);
+        }
+
+        return true;
+    }
+
+    private static List<FilletParentTrimEntry> BuildPerSegmentParentTrimEntries(
+        List<RawStation[]> perSegmentRaw,
+        List<FilletRailStation[]> perSegmentStations,
+        bool isSide1)
+    {
+        var entries = new List<FilletParentTrimEntry>(perSegmentRaw.Count);
+        for (int s = 0; s < perSegmentRaw.Count; s++)
+        {
+            var raw = perSegmentRaw[s];
+            var sts = perSegmentStations[s];
+            if (raw.Length < 2)
+                continue;
+
+            var face = isSide1 ? raw[0].Face1 : raw[0].Face2;
+            var pts = new Point3d[raw.Length];
+            double totalLen = 0.0;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                pts[i] = isSide1 ? raw[i].P1 : raw[i].P2;
+                if (i > 0) totalLen += pts[i].DistanceTo(pts[i - 1]);
+            }
+
+            Curve? segCrv = pts.Length >= 3
+                ? (Curve.CreateInterpolatedCurve(pts, 3) ?? new PolylineCurve(pts))
+                : new PolylineCurve(pts);
+
+            int midIdx = raw.Length / 2;
+            Point3d midPt = pts[midIdx];
+            Vector3d crossTan = RhinoEdgeSampler.ToVector3d(
+                isSide1 ? sts[midIdx].Side1Sample.CrossTangent : sts[midIdx].Side2Sample.CrossTangent);
+            double step = System.Math.Clamp(totalLen * 0.03, 0.05, System.Math.Max(raw[midIdx].EffectiveRadius * 0.5, 0.25));
+
+            Point3d keepProbe = midPt - crossTan * step;
+            Point3d keepPt = face.UnderlyingSurface.ClosestPoint(keepProbe, out double ku, out double kv)
+                ? face.UnderlyingSurface.PointAt(ku, kv)
+                : keepProbe;
+
+            Point3d discardProbe = midPt + crossTan * step;
+            Point3d discardPt = face.UnderlyingSurface.ClosestPoint(discardProbe, out double du, out double dv)
+                ? face.UnderlyingSurface.PointAt(du, dv)
+                : discardProbe;
+
+            entries.Add(new FilletParentTrimEntry
+            {
+                ObjectId = face.Ref.ObjectId,
+                FaceIndex = face.Ref.FaceIndex,
+                IsSingleFaceBrep = face.IsSingleFaceBrep,
+                ContactCurve = segCrv,
+                KeepInteriorPoint = keepPt,
+                DiscardSidePoint = discardPt
+            });
         }
 
         return entries;

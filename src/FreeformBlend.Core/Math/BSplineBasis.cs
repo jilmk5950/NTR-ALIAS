@@ -616,8 +616,8 @@ public static class BSplineBasis
 
     /// <summary>
     /// Fits a closed clamped B-Spline curve with exact seam continuity (C0 + C1 + C2 when degree >= 2 and
-    /// control count >= 6; otherwise C0) on a symmetric clamped knot vector so C(0)==C(1), C'(0)==C'(1),
-    /// and C''(0)==C''(1) to machine precision.
+    /// control count >= 6; otherwise C0) on any clamped knot vector (uniform or non-uniform) so C(0)==C(1),
+    /// C'(0)==C'(1), and C''(0)==C''(1) to machine precision.
     /// </summary>
     public static Vec3[] FitClosedC2Curve(
         double[] parameters,
@@ -635,21 +635,30 @@ public static class BSplineBasis
         if (nCtrl <= degree)
             throw new ArgumentException("Invalid knot vector length for the specified degree.", nameof(knots));
 
-        // Exact C0/C1/C2 linear elimination of trailing CVs in terms of leading CVs:
+        // Exact C0/C1/C2 linear elimination of trailing CVs in terms of leading CVs for arbitrary clamped knots:
         //   Q_{m-1} = Q_0
-        //   Q_{m-2} = 2*Q_0 - Q_1
-        //   Q_{m-3} = Q_2 + alpha*Q_1 - alpha*Q_0, where alpha = 2 * b21 / b22 from symmetric clamped knots.
+        //   Q_{m-2} = (1 + r1)*Q_0 - r1*Q_1,               where r1 = s11 / e11
+        //   Q_{m-3} = (1 - c1 - c2)*Q_0 + c1*Q_1 + c2*Q_2, where c1 = (s21 + r1*e21)/e22, c2 = s22/e22
         int seamOrder = (degree >= 2 && nCtrl >= 6) ? 2 : (nCtrl >= 4 ? 1 : 0);
         int eliminated = seamOrder + 1; // 3 for C2, 2 for C1, 1 for C0
         int freeCount = nCtrl - eliminated;
 
-        double alpha = -4.0;
-        if (seamOrder == 2)
+        double r1 = 1.0;
+        double c1 = -4.0;
+        double c2 = 1.0;
+        if (seamOrder >= 1)
         {
-            EvaluateStartDerivativeCoefficients(nCtrl, degree, knots, out _, out double b21, out double b22);
-            if (System.Math.Abs(b22) > 1e-12)
-                alpha = 2.0 * b21 / b22;
+            EvaluateStartDerivativeCoefficients(nCtrl, degree, knots, out double s11, out double s21, out double s22);
+            EvaluateEndDerivativeCoefficients(nCtrl, degree, knots, out double e11, out double e21, out double e22);
+            if (System.Math.Abs(e11) > 1e-12)
+                r1 = s11 / e11;
+            if (seamOrder == 2 && System.Math.Abs(e22) > 1e-12)
+            {
+                c1 = (s21 + r1 * e21) / e22;
+                c2 = s22 / e22;
+            }
         }
+        double c0 = 1.0 - c1 - c2;
 
         var ata = new double[freeCount, freeCount];
         var atb = new double[freeCount, 3];
@@ -682,16 +691,16 @@ public static class BSplineBasis
                 }
                 else if (idx == nCtrl - 2 && seamOrder >= 1)
                 {
-                    // Q_{m-2} = 2*Q_0 - Q_1
-                    rowW[0] += 2.0 * w;
-                    rowW[1] -= w;
+                    // Q_{m-2} = (1 + r1)*Q_0 - r1*Q_1
+                    rowW[0] += (1.0 + r1) * w;
+                    rowW[1] -= r1 * w;
                 }
                 else if (idx == nCtrl - 3 && seamOrder >= 2)
                 {
-                    // Q_{m-3} = -alpha*Q_0 + alpha*Q_1 + Q_2
-                    rowW[0] -= alpha * w;
-                    rowW[1] += alpha * w;
-                    rowW[2] += w;
+                    // Q_{m-3} = c0*Q_0 + c1*Q_1 + c2*Q_2
+                    rowW[0] += c0 * w;
+                    rowW[1] += c1 * w;
+                    rowW[2] += c2 * w;
                 }
             }
 
@@ -730,9 +739,9 @@ public static class BSplineBasis
 
         ctrl[nCtrl - 1] = ctrl[0];
         if (seamOrder >= 1)
-            ctrl[nCtrl - 2] = ctrl[0] * 2.0 - ctrl[1];
+            ctrl[nCtrl - 2] = ctrl[0] * (1.0 + r1) - ctrl[1] * r1;
         if (seamOrder >= 2)
-            ctrl[nCtrl - 3] = ctrl[2] + (ctrl[1] - ctrl[0]) * alpha;
+            ctrl[nCtrl - 3] = ctrl[0] * c0 + ctrl[1] * c1 + ctrl[2] * c2;
 
         return ctrl;
     }

@@ -2236,4 +2236,161 @@ public sealed class FilletSolverTests
         Assert.True(m1.MaxCurvatureAbsoluteError < 1e-4);
         Assert.Equal(0.0, m1.MaxCurvatureAliasError);
     }
+
+    private static List<FilletRailStation> BuildClosedCylinderPlaneStations(
+        double cylRadius,
+        double filletRadius,
+        int stationCount = 65)
+    {
+        var stations = new List<FilletRailStation>(stationCount);
+        for (int i = 0; i < stationCount; i++)
+        {
+            double u = (double)i / (stationCount - 1);
+            double phi = u * 2.0 * System.Math.PI;
+            double c = System.Math.Cos(phi);
+            double s = System.Math.Sin(phi);
+
+            Vec3 radialOut = new Vec3(c, s, 0.0);
+            Vec3 eTan = new Vec3(-s, c, 0.0);
+
+            // Outer vertical cylinder of radius cylRadius meeting XY plane (z=0), fillet on outside (+radialOut, +Z).
+            Vec3 n1 = radialOut;
+            Vec3 n2 = Vec3.ZAxis;
+            Vec3 corner = new Vec3(cylRadius * c, cylRadius * s, 0.0);
+            Vec3 center = new Vec3((cylRadius + filletRadius) * c, (cylRadius + filletRadius) * s, filletRadius);
+
+            Vec3 p1 = new Vec3(cylRadius * c, cylRadius * s, filletRadius);
+            Vec3 p2 = new Vec3((cylRadius + filletRadius) * c, (cylRadius + filletRadius) * s, 0.0);
+
+            // Cross tangents point along parent surfaces toward corner (into the fillet).
+            Vec3 c1 = -Vec3.ZAxis;
+            Vec3 c2 = -radialOut;
+
+            // Cylinder curvature along eTan is -1/cylRadius (inward vs outward normal), along c1 (vertical) is 0.
+            var s1 = new EdgeSample(
+                NormalizedU: u, Position: p1, EdgeTangent: eTan, CrossTangent: c1, SurfaceNormal: n1,
+                KappaEE: -1.0 / cylRadius, KappaEC: 0.0, KappaCC: 0.0, HasSurface: true);
+            var s2 = new EdgeSample(
+                NormalizedU: u, Position: p2, EdgeTangent: eTan, CrossTangent: c2, SurfaceNormal: n2,
+                KappaEE: 0.0, KappaEC: 0.0, KappaCC: 0.0, HasSurface: true);
+
+            stations.Add(new FilletRailStation(
+                NormalizedU: u,
+                SpinePoint: corner,
+                CenterPoint: center,
+                TheoreticalCorner: corner,
+                TargetSize: filletRadius,
+                EffectiveRadius: filletRadius,
+                OpeningAngleRad: 0.5 * System.Math.PI,
+                Side1Sample: s1,
+                Side2Sample: s2));
+        }
+
+        return stations;
+    }
+
+    [Theory]
+    [InlineData(FilletSectionType.G2Curvature)]
+    [InlineData(FilletSectionType.G1Circular)]
+    [InlineData(FilletSectionType.G2CurvatureArc)]
+    public void ClosedLoop_SmoothMultiFace_MultipleSurfaces_HonorsSplitWithC2WrapContinuity(FilletSectionType sectionType)
+    {
+        var stations = BuildClosedCylinderPlaneStations(cylRadius: 20.0, filletRadius: 3.0, stationCount: 65);
+        var mergedStations = new[]
+        {
+            new MultiPatchStation(0.0, 0.0),
+            new MultiPatchStation(0.5, 0.5),
+            new MultiPatchStation(1.0, 1.0)
+        };
+
+        var singleRes = FilletSectionSolver.Solve(
+            stations,
+            new FilletParameters
+            {
+                SectionType = sectionType,
+                Size = 3.0,
+                OutputType = BlendOutputType.SingleSurface
+            },
+            mergedStations: mergedStations,
+            positionTolerance: 0.001,
+            isClosedLoop: true);
+
+        Assert.True(singleRes.IsClosedLoop);
+        Assert.NotNull(singleRes.PatchSurfaces);
+        Assert.Single(singleRes.PatchSurfaces!);
+
+        var multiRes = FilletSectionSolver.Solve(
+            stations,
+            new FilletParameters
+            {
+                SectionType = sectionType,
+                Size = 3.0,
+                OutputType = BlendOutputType.MultipleSurfaces
+            },
+            mergedStations: mergedStations,
+            positionTolerance: 0.001,
+            isClosedLoop: true);
+
+        Assert.True(multiRes.IsClosedLoop);
+        Assert.NotNull(multiRes.PatchSurfaces);
+        Assert.Equal(2, multiRes.PatchSurfaces!.Count);
+        Assert.True(multiRes.Side1Metrics.MaxPositionError <= 0.002, $"{sectionType} S1 G0={multiRes.Side1Metrics.MaxPositionError:F5}");
+        Assert.True(multiRes.Side2Metrics.MaxPositionError <= 0.002, $"{sectionType} S2 G0={multiRes.Side2Metrics.MaxPositionError:F5}");
+        Assert.NotNull(multiRes.InterPatchMetrics);
+        Assert.True(multiRes.InterPatchMetrics!.MaxPositionError < 1e-6, $"{sectionType} Inter G0={multiRes.InterPatchMetrics.MaxPositionError:E2}");
+        Assert.True(multiRes.InterPatchMetrics!.MaxTangentAngleDeg < 1e-3, $"{sectionType} Inter G1={multiRes.InterPatchMetrics.MaxTangentAngleDeg:E2}");
+        Assert.True(multiRes.InterPatchMetrics!.MaxCurvatureAbsoluteError < 1e-3, $"{sectionType} Inter G2={multiRes.InterPatchMetrics.MaxCurvatureAbsoluteError:E2}");
+    }
+
+    [Theory]
+    [InlineData(FilletSectionType.G2Curvature)]
+    [InlineData(FilletSectionType.G1Circular)]
+    [InlineData(FilletSectionType.G2CurvatureArc)]
+    [InlineData(FilletSectionType.G1Tangent)]
+    [InlineData(FilletSectionType.G3Curvature)]
+    public void ClosedLoop_DiscontinuousMultiSegment_SolvesCleanIndependentPatches(FilletSectionType sectionType)
+    {
+        // Two stepped planar corner segments representing a closed loop with a geometric step across parent faces.
+        var seg1 = BuildPlanarCornerStations(length: 40.0, radiusFunc: _ => 3.0, openingAngleDeg: 90.0, stationCount: 33).ToArray();
+        var seg2Raw = BuildPlanarCornerStations(length: 40.0, radiusFunc: _ => 3.0, openingAngleDeg: 110.0, stationCount: 33);
+        var offset = new Vec3(0.0, 0.0, 4.0); // 4 mm geometric step between segments
+        var seg2 = new FilletRailStation[seg2Raw.Count];
+        for (int i = 0; i < seg2Raw.Count; i++)
+        {
+            var s = seg2Raw[i];
+            seg2[i] = s with
+            {
+                SpinePoint = s.SpinePoint + offset,
+                CenterPoint = s.CenterPoint + offset,
+                TheoreticalCorner = s.TheoreticalCorner + offset,
+                Side1Sample = s.Side1Sample with { Position = s.Side1Sample.Position + offset },
+                Side2Sample = s.Side2Sample with { Position = s.Side2Sample.Position + offset }
+            };
+        }
+
+        var combined = new List<FilletRailStation>(seg1.Length + seg2.Length);
+        combined.AddRange(seg1);
+        combined.AddRange(seg2);
+
+        var res = FilletSectionSolver.Solve(
+            combined,
+            new FilletParameters
+            {
+                SectionType = sectionType,
+                Size = 3.0,
+                OutputType = BlendOutputType.MultipleSurfaces
+            },
+            positionTolerance: 0.001,
+            isClosedLoop: true,
+            hasDiscontinuousSeams: true,
+            perSegmentStations: new[] { seg1, seg2 });
+
+        Assert.True(res.IsClosedLoop);
+        Assert.NotNull(res.PatchSurfaces);
+        Assert.Equal(2, res.PatchSurfaces!.Count);
+        Assert.True(res.Side1Metrics.MaxPositionError <= 0.001, $"{sectionType} S1 G0={res.Side1Metrics.MaxPositionError:F5}");
+        Assert.True(res.Side2Metrics.MaxPositionError <= 0.001, $"{sectionType} S2 G0={res.Side2Metrics.MaxPositionError:F5}");
+        Assert.True(res.Side1Metrics.MaxTangentAngleDeg <= 0.05, $"{sectionType} S1 G1={res.Side1Metrics.MaxTangentAngleDeg:F4}");
+        Assert.True(res.Side2Metrics.MaxTangentAngleDeg <= 0.05, $"{sectionType} S2 G1={res.Side2Metrics.MaxTangentAngleDeg:F4}");
+    }
 }

@@ -164,11 +164,13 @@ public static class FilletSolveService
             set2 = FilletSurfaceSetResolver.Resolve(doc, def.Side2Faces, p.FlipSide2Normal, parentBrepOverrides);
 
             int maxFaces = System.Math.Max(set1.Faces.Count, set2.Faces.Count);
+            int totalFaces = set1.Faces.Count + set2.Faces.Count;
             int explicitBezierStations = (p.ExplicitControl && p.BezierSurfaces && p.USpans > 1)
                 ? (p.UDegree + 1 + (p.USpans - 1) * System.Math.Max(1, p.UDegree - 2)) * 2 + 17
                 : 65;
+            int multiFaceStations = totalFaces >= 4 ? System.Math.Max(129, totalFaces * 25) : maxFaces * 25;
             int stationCount = System.Math.Clamp(
-                System.Math.Max(65, System.Math.Max(maxFaces * 25, explicitBezierStations)),
+                System.Math.Max(65, System.Math.Max(multiFaceStations, explicitBezierStations)),
                 65, 193);
 
             Func<double, double> varSizeEval = u =>
@@ -196,7 +198,8 @@ public static class FilletSolveService
             // Build MultiPatchStation list (applying ShortEdgeTolerance) and per-patch boundary inputs when OutputType == MultipleSurfaces.
             List<MultiPatchStation>? mergedStations = null;
             List<(EdgeBoundaryInput Side1, EdgeBoundaryInput Side2)>? perPatchInputs = null;
-            if (p.OutputType == BlendOutputType.MultipleSurfaces && railOut.SeamBreakFractions.Count > 0)
+            if ((p.OutputType == BlendOutputType.MultipleSurfaces || railOut.HasDiscontinuousSeams) &&
+                railOut.SeamBreakFractions.Count > 0)
             {
                 var rawInterior = new List<MultiPatchStation>(railOut.SeamBreakFractions.Count);
                 foreach (double uBreak in railOut.SeamBreakFractions)
@@ -207,7 +210,7 @@ public static class FilletSolveService
                 mergedStations = MultiSurfaceBlendSolver.MergeShortSplitStations(
                     rawInterior, len1, len2, p.ShortEdgeTolerance);
 
-                if (mergedStations.Count > 2)
+                if (mergedStations.Count > 2 && !railOut.HasDiscontinuousSeams)
                     perPatchInputs = BuildPerPatchBoundaryInputs(
                         railOut.Stations, mergedStations,
                         railOut.Side1AdjacentStartTangent, railOut.Side1AdjacentEndTangent,
@@ -224,7 +227,9 @@ public static class FilletSolveService
                 side1AdjEnd: railOut.Side1AdjacentEndTangent,
                 side2AdjStart: railOut.Side2AdjacentStartTangent,
                 side2AdjEnd: railOut.Side2AdjacentEndTangent,
-                isClosedLoop: railOut.IsClosedLoop);
+                isClosedLoop: railOut.IsClosedLoop,
+                hasDiscontinuousSeams: railOut.HasDiscontinuousSeams,
+                perSegmentStations: railOut.PerSegmentStations);
 
             def.IsClosedLoop = railOut.IsClosedLoop;
 
@@ -289,10 +294,20 @@ public static class FilletSolveService
 
             // Extract exact Side 1 (v=0) and Side 2 (v=1) boundary curves from the final solved fillet surface(s)
             // so parent face trimming and COS curves match the solved fillet Brep with zero gap.
-            contact1 = ExtractJoinedBoundaryCurve(solved, nurbs, isSide1: true, tol) ?? railOut.ContactCurve1.DuplicateCurve();
-            contact2 = ExtractJoinedBoundaryCurve(solved, nurbs, isSide1: false, tol) ?? railOut.ContactCurve2.DuplicateCurve();
-            trims1 = BuildExactParentTrimEntries(set1, contact1, railOut.Side1TrimEntries, railOut.Stations, isSide1: true, tol);
-            trims2 = BuildExactParentTrimEntries(set2, contact2, railOut.Side2TrimEntries, railOut.Stations, isSide1: false, tol);
+            var boundaryCurves1 = ExtractBoundaryCurves(solved, nurbs, isSide1: true, tol);
+            var boundaryCurves2 = ExtractBoundaryCurves(solved, nurbs, isSide1: false, tol);
+            try
+            {
+                contact1 = SelectLongestDuplicateOrNull(boundaryCurves1) ?? railOut.ContactCurve1.DuplicateCurve();
+                contact2 = SelectLongestDuplicateOrNull(boundaryCurves2) ?? railOut.ContactCurve2.DuplicateCurve();
+                trims1 = BuildExactParentTrimEntries(set1, boundaryCurves1, railOut.Side1TrimEntries, railOut.Stations, isSide1: true, tol);
+                trims2 = BuildExactParentTrimEntries(set2, boundaryCurves2, railOut.Side2TrimEntries, railOut.Stations, isSide1: false, tol);
+            }
+            finally
+            {
+                foreach (var c in boundaryCurves1) c.Dispose();
+                foreach (var c in boundaryCurves2) c.Dispose();
+            }
 
             output = new RhinoFilletOutput
             {
@@ -387,25 +402,37 @@ public static class FilletSolveService
 
             double joinTol = System.Math.Max(modelTol * 2.0, 1e-3);
             Brep[]? joined = Brep.JoinBreps(patchBreps, joinTol);
-            if (joined is { Length: 1 })
+            if (joined is { Length: 1 } && joined[0].IsValid)
                 return joined[0];
 
-            if (joined is { Length: > 1 })
+            if (joined is { Length: > 0 })
             {
                 try
                 {
-                    Brep merged = Brep.MergeBreps(joined, joinTol);
-                    if (merged is not null)
-                        return merged;
+                    var combined = new Brep();
+                    foreach (var j in joined)
+                    {
+                        if (j is not null && j.IsValid)
+                            combined.Append(j);
+                    }
+                    if (combined.Faces.Count > 0 && combined.IsValid)
+                        return combined;
+                    combined.Dispose();
                 }
                 finally
                 {
-                    foreach (var j in joined) j.Dispose();
+                    foreach (var j in joined) j?.Dispose();
                 }
             }
 
-            Brep fallback = Brep.MergeBreps(patchBreps, joinTol);
-            return fallback ?? primaryNurbs.ToBrep() ?? throw new InvalidOperationException("Failed to join multi-patch fillet Breps.");
+            var fallbackCombined = new Brep();
+            foreach (var pb in patchBreps)
+                fallbackCombined.Append(pb);
+            if (fallbackCombined.Faces.Count > 0 && fallbackCombined.IsValid)
+                return fallbackCombined;
+            fallbackCombined.Dispose();
+
+            return primaryNurbs.ToBrep() ?? throw new InvalidOperationException("Failed to join multi-patch fillet Breps.");
         }
         finally
         {
@@ -655,17 +682,23 @@ public static class FilletSolveService
         return list;
     }
 
-    private static Curve? ExtractJoinedBoundaryCurve(
+    private static List<Curve> ExtractBoundaryCurves(
         FilletSolveResult solved,
         NurbsSurface primaryNurbs,
         bool isSide1,
         double tol)
     {
+        var result = new List<Curve>();
         var patches = solved.PatchSurfaces;
         if (patches is null || patches.Count <= 1)
         {
             double vParam = isSide1 ? primaryNurbs.Domain(1).T0 : primaryNurbs.Domain(1).T1;
-            return primaryNurbs.IsoCurve(0, vParam);
+            Curve? iso = primaryNurbs.IsoCurve(0, vParam);
+            if (iso is not null && iso.IsValid)
+                result.Add(iso);
+            else
+                iso?.Dispose();
+            return result;
         }
 
         var segs = new List<Curve>(patches.Count);
@@ -683,37 +716,20 @@ public static class FilletSolveService
             }
 
             if (segs.Count == 0)
-                return null;
-            if (segs.Count == 1)
-            {
-                Curve single = segs[0];
-                segs.Clear();
-                return single;
-            }
+                return result;
 
             Curve[]? joined = Curve.JoinCurves(segs, System.Math.Max(tol * 10.0, 1e-2));
             if (joined is { Length: > 0 })
             {
-                Curve best = joined[0];
-                double bestLen = best.GetLength();
-                for (int i = 1; i < joined.Length; i++)
+                foreach (var c in joined)
                 {
-                    double len = joined[i].GetLength();
-                    if (len > bestLen)
-                    {
-                        best.Dispose();
-                        best = joined[i];
-                        bestLen = len;
-                    }
+                    if (c is not null && c.IsValid)
+                        result.Add(c);
                     else
-                    {
-                        joined[i].Dispose();
-                    }
+                        c?.Dispose();
                 }
-                return best;
             }
-
-            return null;
+            return result;
         }
         finally
         {
@@ -722,15 +738,31 @@ public static class FilletSolveService
         }
     }
 
+    private static Curve? SelectLongestDuplicateOrNull(IReadOnlyList<Curve> curves)
+    {
+        Curve? best = null;
+        double bestLen = 0.0;
+        foreach (var c in curves)
+        {
+            double len = c.GetLength();
+            if (len > bestLen)
+            {
+                bestLen = len;
+                best = c;
+            }
+        }
+        return best?.DuplicateCurve();
+    }
+
     private static List<FilletParentTrimEntry> BuildExactParentTrimEntries(
         ResolvedFilletFaceSet set,
-        Curve? finalBoundaryCurve,
+        IReadOnlyList<Curve> finalBoundaryCurves,
         IReadOnlyList<FilletParentTrimEntry> railFallbacks,
         FilletRailStation[] stations,
         bool isSide1,
         double tol)
     {
-        if (finalBoundaryCurve is null || !finalBoundaryCurve.IsValid)
+        if (finalBoundaryCurves.Count == 0)
             return DuplicateTrimEntries(railFallbacks);
 
         var result = new List<FilletParentTrimEntry>(set.Faces.Count);
@@ -749,45 +781,59 @@ public static class FilletSolveService
             }
 
             Curve? pulledCurve = null;
-            Curve[]? pulled = Curve.PullToBrepFace(finalBoundaryCurve, rf.Face, pullTol);
-            if (pulled is { Length: > 0 })
+            var allPulled = new List<Curve>();
+            try
             {
-                try
+                foreach (var bnd in finalBoundaryCurves)
                 {
-                    if (pulled.Length == 1 && pulled[0].IsValid && pulled[0].GetLength() > tol * 2.0)
+                    if (!bnd.IsValid)
+                        continue;
+                    Curve[]? pulled = Curve.PullToBrepFace(bnd, rf.Face, pullTol);
+                    if (pulled is { Length: > 0 })
                     {
-                        pulledCurve = pulled[0].DuplicateCurve();
-                    }
-                    else
-                    {
-                        Curve[]? joined = Curve.JoinCurves(pulled, System.Math.Max(tol * 10.0, 1e-2));
-                        if (joined is { Length: > 0 })
+                        foreach (var pc in pulled)
                         {
-                            Curve? longest = null;
-                            double maxLen = tol * 2.0;
-                            foreach (var jc in joined)
-                            {
-                                double len = jc.GetLength();
-                                if (len > maxLen)
-                                {
-                                    longest?.Dispose();
-                                    longest = jc;
-                                    maxLen = len;
-                                }
-                                else
-                                {
-                                    jc.Dispose();
-                                }
-                            }
-                            pulledCurve = longest;
+                            if (pc is not null && pc.IsValid && pc.GetLength() > tol * 2.0)
+                                allPulled.Add(pc);
+                            else
+                                pc?.Dispose();
                         }
                     }
                 }
-                finally
+
+                if (allPulled.Count == 1)
                 {
-                    foreach (var p in pulled)
-                        p.Dispose();
+                    pulledCurve = allPulled[0].DuplicateCurve();
                 }
+                else if (allPulled.Count > 1)
+                {
+                    Curve[]? joined = Curve.JoinCurves(allPulled, System.Math.Max(tol * 10.0, 1e-2));
+                    if (joined is { Length: > 0 })
+                    {
+                        Curve? longest = null;
+                        double maxLen = tol * 2.0;
+                        foreach (var jc in joined)
+                        {
+                            double len = jc.GetLength();
+                            if (len > maxLen)
+                            {
+                                longest?.Dispose();
+                                longest = jc;
+                                maxLen = len;
+                            }
+                            else
+                            {
+                                jc.Dispose();
+                            }
+                        }
+                        pulledCurve = longest;
+                    }
+                }
+            }
+            finally
+            {
+                foreach (var p in allPulled)
+                    p.Dispose();
             }
 
             if (pulledCurve is null && fallback is not null)

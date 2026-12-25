@@ -163,12 +163,21 @@ public static class FilletSectionSolver
         Vec3? side1AdjEnd = null,
         Vec3? side2AdjStart = null,
         Vec3? side2AdjEnd = null,
-        bool isClosedLoop = false)
+        bool isClosedLoop = false,
+        bool hasDiscontinuousSeams = false,
+        IReadOnlyList<FilletRailStation[]>? perSegmentStations = null)
     {
         ArgumentNullException.ThrowIfNull(stations);
         ArgumentNullException.ThrowIfNull(parameters);
         if (stations.Count < 2)
             throw new ArgumentException("At least 2 rail stations are required to solve a fillet.", nameof(stations));
+
+        if (hasDiscontinuousSeams && perSegmentStations is { Count: > 1 })
+        {
+            return SolveDiscontinuousSegments(
+                perSegmentStations, parameters, positionTolerance,
+                side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd, isClosedLoop);
+        }
 
         if (isClosedLoop && (parameters.StartFlow != EdgeAlignMode.Default || parameters.EndFlow != EdgeAlignMode.Default))
         {
@@ -527,7 +536,7 @@ public static class FilletSectionSolver
             isClosedLoop,
             out var side1Metrics, out var side2Metrics);
 
-        return FinalizeCircularResult(surface, side1Metrics, side2Metrics, parameters, mergedStations: isClosedLoop ? null : mergedStations, isClosedLoop);
+        return FinalizeCircularResult(surface, side1Metrics, side2Metrics, parameters, mergedStations, isClosedLoop);
     }
 
     private static FilletSolveResult SolveCircularMultiPatch(
@@ -776,12 +785,8 @@ public static class FilletSectionSolver
                 rows[j][i] = cvs[j];
         }
 
-        BSplineSurfaceData BuildDegree5Circular(int uDeg, int uSpans)
+        BSplineSurfaceData BuildDegree5CircularForKnots(int uDeg, double[] uKnots)
         {
-            bool useC2Bezier = !isClosedLoop && parameters.ExplicitControl && parameters.BezierSurfaces && uSpans > 1 && uDeg >= 4;
-            var uKnots = useC2Bezier
-                ? BSplineBasis.CreateClampedC2BezierKnots(uDeg, uSpans, System.Math.Max(uDeg + uSpans, (n * 3) / 4))
-                : BSplineBasis.CreateClampedUniformKnots(uDeg, uSpans);
             var vKnots = BSplineBasis.CreateClampedUniformKnots(5, 1);
 
             var fitted = new Vec3[6][];
@@ -817,6 +822,28 @@ public static class FilletSectionSolver
             }
 
             return surf;
+        }
+
+        BSplineSurfaceData BuildDegree5Circular(int uDeg, int uSpans)
+        {
+            bool useC2Bezier = !isClosedLoop && parameters.ExplicitControl && parameters.BezierSurfaces && uSpans > 1 && uDeg >= 4;
+            var uKnots = useC2Bezier
+                ? BSplineBasis.CreateClampedC2BezierKnots(uDeg, uSpans, System.Math.Max(uDeg + uSpans, (n * 3) / 4))
+                : BSplineBasis.CreateClampedUniformKnots(uDeg, uSpans);
+            return BuildDegree5CircularForKnots(uDeg, uKnots);
+        }
+
+        if (isClosedLoop && !parameters.ExplicitControl && n >= 25)
+        {
+            int uDeg = System.Math.Clamp(System.Math.Min(5, n - 1), 1, 5);
+            return FitClosedAdaptiveSurface(
+                uKnots => BuildDegree5CircularForKnots(uDeg, uKnots),
+                side1Samples, side2Samples,
+                c1: 1, c2: 1,
+                uDeg: uDeg,
+                seedBreaks: null,
+                positionTolerance: positionTolerance,
+                out side1Metrics, out side2Metrics);
         }
 
         int minSpans = isClosedLoop ? 6 : 1;
@@ -980,7 +1007,7 @@ public static class FilletSectionSolver
         }
 
         BoundaryContinuityMetrics? interMetrics = patches.Count > 1
-            ? MeasureInterPatchContinuityRational(patches)
+            ? MeasureInterPatchContinuityRational(patches, isClosedLoop)
             : null;
 
         double minRadius = MeasureMinimumSectionRadiusAcrossPatches(
@@ -1057,43 +1084,96 @@ public static class FilletSectionSolver
             };
         }
 
-        BlendSolveResult blendResult;
-        if (!isClosedLoop && parameters.OutputType == BlendOutputType.MultipleSurfaces)
-        {
-            IReadOnlyList<MultiPatchStation> stationsToUse = mergedStations is { Count: >= 2 }
-                ? mergedStations
-                : new[] { new MultiPatchStation(0.0, 0.0), new MultiPatchStation(1.0, 1.0) };
+        BSplineSurfaceData solvedSurface;
+        BoundaryContinuityMetrics side1Metrics;
+        BoundaryContinuityMetrics side2Metrics;
+        BlendSolveResult? blendResult = null;
 
-            blendResult = MultiSurfaceBlendSolver.SolveMultiple(
-                side1, side2, stationsToUse, perPatchInputs, blendParams, positionTolerance);
+        if (isClosedLoop && !parameters.ExplicitControl && n >= 25)
+        {
+            var (c1Order, c2Order) = parameters.ResolveSideContinuities();
+            bool s1Surf = Array.Exists(s1Samples, s => s.HasSurface);
+            bool s2Surf = Array.Exists(s2Samples, s => s.HasSurface);
+            int c1 = s1Surf ? (int)c1Order : 0;
+            int c2 = s2Surf ? (int)c2Order : 0;
+            int uDeg = System.Math.Clamp(System.Math.Min(5, n - 1), 1, 5);
+            int vDeg = System.Math.Clamp(blendParams.MinimumVDegree(s1Surf, s2Surf), 1, 9);
+            const int vSpans = 1;
+
+            List<double>? seedBreaks = null;
+            if (mergedStations is { Count: > 2 })
+            {
+                seedBreaks = new List<double>(mergedStations.Count - 2);
+                for (int k = 1; k < mergedStations.Count - 1; k++)
+                    seedBreaks.Add(0.5 * (mergedStations[k].U1 + mergedStations[k].U2));
+            }
+
+            solvedSurface = FitClosedAdaptiveSurface(
+                uKnots => BuildClosedBlendSurfaceForKnots(
+                    side1, side2, s1Samples, s2Samples, blendParams, uKnots, uDeg, vDeg, vSpans, c1, c2),
+                s1Samples, s2Samples,
+                c1, c2, uDeg, seedBreaks, positionTolerance,
+                out side1Metrics, out side2Metrics);
         }
         else
         {
-            blendResult = SingleSpanBlendSolver.Solve(side1, side2, blendParams, positionTolerance: positionTolerance);
-        }
+            if (!isClosedLoop && parameters.OutputType == BlendOutputType.MultipleSurfaces)
+            {
+                IReadOnlyList<MultiPatchStation> stationsToUse = mergedStations is { Count: >= 2 }
+                    ? mergedStations
+                    : new[] { new MultiPatchStation(0.0, 0.0), new MultiPatchStation(1.0, 1.0) };
 
-        BSplineSurfaceData solvedSurface = blendResult.Surface;
-        BoundaryContinuityMetrics side1Metrics = blendResult.Side1Metrics;
-        BoundaryContinuityMetrics side2Metrics = blendResult.Side2Metrics;
+                blendResult = MultiSurfaceBlendSolver.SolveMultiple(
+                    side1, side2, stationsToUse, perPatchInputs, blendParams, positionTolerance);
+            }
+            else
+            {
+                blendResult = SingleSpanBlendSolver.Solve(side1, side2, blendParams, positionTolerance: positionTolerance);
+            }
 
-        if (isClosedLoop && blendResult.PatchSurfaces is not { Count: > 1 })
-        {
-            solvedSurface = RefitSurfaceClosedC2AlongU(solvedSurface, minUSpans: 6, sampleCount: System.Math.Max(n, 49));
-            (side1Metrics, side2Metrics) = ContinuityAnalyzer.Analyze(solvedSurface, s1Samples, s2Samples);
+            solvedSurface = blendResult.Surface;
+            side1Metrics = blendResult.Side1Metrics;
+            side2Metrics = blendResult.Side2Metrics;
+
+            if (isClosedLoop && blendResult.PatchSurfaces is not { Count: > 1 })
+            {
+                solvedSurface = RefitSurfaceClosedC2AlongU(solvedSurface, minUSpans: 6, sampleCount: System.Math.Max(n, 49));
+                (side1Metrics, side2Metrics) = ContinuityAnalyzer.Analyze(solvedSurface, s1Samples, s2Samples);
+            }
         }
 
         IReadOnlyList<BSplineSurfaceData> patches;
-        BoundaryContinuityMetrics? interMetrics = blendResult.InterPatchMetrics;
+        BoundaryContinuityMetrics? interMetrics = blendResult?.InterPatchMetrics;
 
-        if (!isClosedLoop && blendResult.PatchSurfaces is { Count: > 0 })
+        if (!isClosedLoop && blendResult?.PatchSurfaces is { Count: > 0 })
         {
             patches = blendResult.PatchSurfaces;
+        }
+        else if (isClosedLoop && parameters.OutputType == BlendOutputType.MultipleSurfaces && mergedStations is { Count: > 2 })
+        {
+            var splitFracs = new List<double>(mergedStations.Count - 2);
+            for (int k = 1; k < mergedStations.Count - 1; k++)
+                splitFracs.Add(0.5 * (mergedStations[k].U1 + mergedStations[k].U2));
+
+            var splitPatches = BSplineBasis.SplitSurfaceU(solvedSurface, splitFracs);
+            if (parameters.BezierSurfaces)
+            {
+                var bezierPatches = new List<BSplineSurfaceData>(splitPatches.Count);
+                foreach (var p in splitPatches)
+                    bezierPatches.AddRange(BSplineBasis.DecomposeSurfaceUToBezier(p));
+                patches = bezierPatches;
+            }
+            else
+            {
+                patches = splitPatches;
+            }
+            interMetrics = patches.Count > 1 ? MeasureInterPatchContinuityRational(patches, isClosedLoop: true) : null;
         }
         else if (parameters.BezierSurfaces && solvedSurface.USpans > 1)
         {
             var bezierPatches = BSplineBasis.DecomposeSurfaceUToBezier(solvedSurface);
             patches = bezierPatches;
-            interMetrics = bezierPatches.Count > 1 ? MeasureInterPatchContinuityRational(bezierPatches) : null;
+            interMetrics = bezierPatches.Count > 1 ? MeasureInterPatchContinuityRational(bezierPatches, isClosedLoop) : null;
         }
         else
         {
@@ -1427,7 +1507,7 @@ public static class FilletSectionSolver
             out var side1Metrics, out var side2Metrics);
 
         return FinalizeG2CurvatureArcResult(
-            surface, side1Metrics, side2Metrics, parameters, effectiveFormFactor, mergedStations: null, isClosedLoop);
+            surface, side1Metrics, side2Metrics, parameters, effectiveFormFactor, mergedStations, isClosedLoop);
     }
 
     private static FilletSolveResult SolveG2CurvatureArcMultiPatchExplicit(
@@ -1721,7 +1801,7 @@ public static class FilletSectionSolver
         }
 
         BoundaryContinuityMetrics? interMetrics = patches.Count > 1
-            ? MeasureInterPatchContinuityRational(patches)
+            ? MeasureInterPatchContinuityRational(patches, isClosedLoop)
             : null;
 
         double minRadius = MeasureMinimumSectionRadiusAcrossPatches(
@@ -1874,12 +1954,9 @@ public static class FilletSectionSolver
                 rows[j][i] = cvs[j];
         }
 
-        BSplineSurfaceData BuildG2ArcSurface(int uDeg, int uSpans)
+        BSplineSurfaceData BuildG2ArcSurfaceForKnots(int uDeg, double[] uKnots)
         {
-            bool useC2Bezier = !isClosedLoop && parameters.ExplicitControl && parameters.BezierSurfaces && uSpans > 1 && uDeg >= 4;
-            var uKnots = useC2Bezier
-                ? BSplineBasis.CreateClampedC2BezierKnots(uDeg, uSpans, System.Math.Max(uDeg + uSpans, (n * 3) / 4))
-                : BSplineBasis.CreateClampedUniformKnots(uDeg, uSpans);
+            int uSpans = System.Math.Max(1, uKnots.Length - 2 * uDeg - 1);
             int uCount = uKnots.Length - uDeg - 1;
 
             var cps = new Vec3[uCount, vCount];
@@ -1940,6 +2017,25 @@ public static class FilletSectionSolver
             }
 
             return surf;
+        }
+
+        BSplineSurfaceData BuildG2ArcSurface(int uDeg, int uSpans)
+        {
+            bool useC2Bezier = !isClosedLoop && parameters.ExplicitControl && parameters.BezierSurfaces && uSpans > 1 && uDeg >= 4;
+            var uKnots = useC2Bezier
+                ? BSplineBasis.CreateClampedC2BezierKnots(uDeg, uSpans, System.Math.Max(uDeg + uSpans, (n * 3) / 4))
+                : BSplineBasis.CreateClampedUniformKnots(uDeg, uSpans);
+            return BuildG2ArcSurfaceForKnots(uDeg, uKnots);
+        }
+
+        if (isClosedLoop && !parameters.ExplicitControl && n >= 25)
+        {
+            int uDeg = System.Math.Clamp(System.Math.Min(5, n - 1), 1, 5);
+            return FitClosedAdaptiveSurface(
+                uKnots => BuildG2ArcSurfaceForKnots(uDeg, uKnots),
+                side1Samples, side2Samples,
+                c1, c2, uDeg, seedBreaks: null, positionTolerance,
+                out side1Metrics, out side2Metrics);
         }
 
         return FitG2ArcWithOptionalAutoRefine(
@@ -3529,30 +3625,495 @@ public static class FilletSectionSolver
         return globalMin;
     }
 
+    private static BSplineSurfaceData BuildClosedBlendSurfaceForKnots(
+        EdgeBoundaryInput side1,
+        EdgeBoundaryInput side2,
+        EdgeSample[] s1Samples,
+        EdgeSample[] s2Samples,
+        BlendParameters blendParams,
+        double[] uKnots,
+        int uDeg,
+        int vDeg,
+        int vSpans,
+        int c1,
+        int c2)
+    {
+        // Densify parent contact samples inside any narrow adaptive knot span (< 3 samples/span)
+        // using smooth periodic cubic Catmull-Rom interpolation so both FitClosedC2Curve and
+        // ReMatchSideContinuity remain strictly overdetermined and well-conditioned at any span depth.
+        BuildSpanSafeClosedSamples(s1Samples, s2Samples, uKnots, uDeg, out EdgeSample[] denseS1, out EdgeSample[] denseS2);
+        var denseSide1 = new EdgeBoundaryInput { Samples = denseS1 };
+        var denseSide2 = new EdgeBoundaryInput { Samples = denseS2 };
+
+        var openResDense = SingleSpanBlendSolver.SolveWithCustomUKnots(denseSide1, denseSide2, blendParams, uKnots, uDeg, vDeg, vSpans);
+        var openSurfDense = openResDense.Surface;
+        int uCount = uKnots.Length - uDeg - 1;
+        int vCount = openSurfDense.VCount;
+        var newCps = new Vec3[uCount, vCount];
+
+        int sn = denseS1.Length;
+        var sampleU = new double[sn];
+        var s1Pos = new Vec3[sn];
+        var s2Pos = new Vec3[sn];
+        for (int i = 0; i < sn; i++)
+        {
+            sampleU[i] = denseS1[i].NormalizedU;
+            s1Pos[i] = denseS1[i].Position;
+            s2Pos[i] = denseS2[i].Position;
+        }
+        Vec3 s1Seam = (s1Pos[0] + s1Pos[sn - 1]) * 0.5;
+        s1Pos[0] = s1Seam; s1Pos[sn - 1] = s1Seam;
+        Vec3 s2Seam = (s2Pos[0] + s2Pos[sn - 1]) * 0.5;
+        s2Pos[0] = s2Seam; s2Pos[sn - 1] = s2Seam;
+
+        Vec3[] row0 = BSplineBasis.FitClosedC2Curve(sampleU, s1Pos, uDeg, uKnots);
+        Vec3[] rowLast = BSplineBasis.FitClosedC2Curve(sampleU, s2Pos, uDeg, uKnots);
+        for (int i = 0; i < uCount; i++)
+        {
+            newCps[i, 0] = row0[i];
+            newCps[i, vCount - 1] = rowLast[i];
+        }
+
+        // Fit interior rows 1..vCount-2 from the open blend surface sampled at dense span-safe parameters,
+        // then re-match exact G1/G2/G3 continuity on the exact closed knot vector.
+        var rowPts = new Vec3[sn];
+        var origRow = new Vec3[openSurfDense.UCount];
+        for (int j = 1; j < vCount - 1; j++)
+        {
+            for (int i = 0; i < openSurfDense.UCount; i++)
+                origRow[i] = openSurfDense.ControlPoints[i, j];
+
+            var rowCurve = new BSplineCurveData
+            {
+                Degree = openSurfDense.UDegree,
+                Knots = openSurfDense.UKnots,
+                ControlPoints = origRow,
+                Weights = null
+            };
+            double uMin = openSurfDense.UKnots[openSurfDense.UDegree];
+            double uMax = openSurfDense.UKnots[openSurfDense.UCount];
+            for (int s = 0; s < sn; s++)
+            {
+                double uEval = uMin + sampleU[s] * (uMax - uMin);
+                BSplineBasis.EvaluateCurve(rowCurve, uEval, out rowPts[s], out _, out _, out _);
+            }
+
+            Vec3 seamAvg = (rowPts[0] + rowPts[sn - 1]) * 0.5;
+            rowPts[0] = seamAvg;
+            rowPts[sn - 1] = seamAvg;
+
+            Vec3[] closedRow = BSplineBasis.FitClosedC2Curve(sampleU, rowPts, uDeg, uKnots);
+            for (int i = 0; i < uCount; i++)
+                newCps[i, j] = closedRow[i];
+        }
+
+        // Re-match G1/G2/G3 continuity directly against dense span-safe parent samples on the exact closed knot vector,
+        // then re-enforce exact periodic C2 seam closure on the adjusted rows.
+        BSplineBasis.EvaluateStartDerivativeCoefficients(
+            vCount, openSurfDense.VDegree, openSurfDense.VKnots,
+            out double b11, out double b21, out double b22,
+            out double b31, out double b32, out double b33);
+
+        if (c1 >= 1)
+        {
+            SingleSpanBlendSolver.ReMatchSideContinuity(
+                newCps, denseSide1, uDeg, uKnots,
+                isSide2: false, c1, b11, b21, b22, b31, b32, b33,
+                normalFairingWeight: 0.0, startPlaneNormal: null, endPlaneNormal: null);
+            for (int r = 1; r <= System.Math.Min(c1, vCount - 2); r++)
+                EnforceClosedRowC2(newCps, r, uDeg, uKnots);
+        }
+        if (c2 >= 1)
+        {
+            SingleSpanBlendSolver.ReMatchSideContinuity(
+                newCps, denseSide2, uDeg, uKnots,
+                isSide2: true, c2, b11, b21, b22, b31, b32, b33,
+                normalFairingWeight: 0.0, startPlaneNormal: null, endPlaneNormal: null);
+            for (int r = 1; r <= System.Math.Min(c2, vCount - 2); r++)
+                EnforceClosedRowC2(newCps, vCount - 1 - r, uDeg, uKnots);
+        }
+
+        return new BSplineSurfaceData
+        {
+            UDegree = uDeg,
+            VDegree = openSurfDense.VDegree,
+            UKnots = (double[])uKnots.Clone(),
+            VKnots = (double[])openSurfDense.VKnots.Clone(),
+            ControlPoints = newCps,
+            Weights = null
+        };
+    }
+
+    private static void BuildSpanSafeClosedSamples(
+        EdgeSample[] s1,
+        EdgeSample[] s2,
+        double[] uKnots,
+        int uDeg,
+        out EdgeSample[] denseS1,
+        out EdgeSample[] denseS2)
+    {
+        int uCount = uKnots.Length - uDeg - 1;
+        var evalU = new List<double>(s1.Length + uCount * 4);
+        for (int i = 0; i < s1.Length; i++)
+            evalU.Add(s1[i].NormalizedU);
+
+        // Ensure every knot span [k_i, k_{i+1}] has at least 4 well-spaced interior evaluation parameters.
+        for (int i = uDeg; i < uCount; i++)
+        {
+            double a = uKnots[i];
+            double b = uKnots[i + 1];
+            double w = b - a;
+            if (w <= 1e-9)
+                continue;
+            evalU.Add(a + 0.20 * w);
+            evalU.Add(a + 0.40 * w);
+            evalU.Add(a + 0.60 * w);
+            evalU.Add(a + 0.80 * w);
+        }
+
+        evalU.Sort();
+        var uniqueU = new List<double>(evalU.Count);
+        foreach (double u in evalU)
+        {
+            double uc = System.Math.Clamp(u, 0.0, 1.0);
+            if (uniqueU.Count == 0 || uc - uniqueU[^1] > 1e-7)
+                uniqueU.Add(uc);
+        }
+        if (uniqueU[^1] < 1.0 - 1e-7)
+            uniqueU.Add(1.0);
+        else
+            uniqueU[^1] = 1.0;
+
+        denseS1 = new EdgeSample[uniqueU.Count];
+        denseS2 = new EdgeSample[uniqueU.Count];
+        for (int i = 0; i < uniqueU.Count; i++)
+        {
+            double u = uniqueU[i];
+            denseS1[i] = EvaluatePeriodicCatmullRomEdgeSample(s1, u);
+            denseS2[i] = EvaluatePeriodicCatmullRomEdgeSample(s2, u);
+        }
+    }
+
+    private static EdgeSample EvaluatePeriodicCatmullRomEdgeSample(EdgeSample[] samples, double u)
+    {
+        int n = samples.Length;
+        int period = n - 1;
+        if (period <= 1)
+            return samples[0] with { NormalizedU = u };
+
+        double uc = System.Math.Clamp(u, 0.0, 1.0);
+        int hi = 1;
+        while (hi < n - 1 && samples[hi].NormalizedU < uc)
+            hi++;
+        int lo = hi - 1;
+        double denom = System.Math.Max(samples[hi].NormalizedU - samples[lo].NormalizedU, 1e-9);
+        double t = System.Math.Clamp((uc - samples[lo].NormalizedU) / denom, 0.0, 1.0);
+
+        if (t <= 1e-7)
+            return samples[lo] with { NormalizedU = uc };
+        if (t >= 1.0 - 1e-7)
+            return samples[hi] with { NormalizedU = uc };
+
+        int i0 = (lo - 1 + period) % period;
+        int i1 = lo % period;
+        int i2 = hi % period;
+        int i3 = (hi + 1) % period;
+
+        static Vec3 CatmullRom(Vec3 p0, Vec3 p1, Vec3 p2, Vec3 p3, double s)
+        {
+            double s2 = s * s;
+            double s3 = s2 * s;
+            return 0.5 * (
+                (2.0 * p1) +
+                (-p0 + p2) * s +
+                (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * s2 +
+                (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * s3);
+        }
+
+        var a = samples[lo];
+        var b = samples[hi];
+        Vec3 pos = CatmullRom(samples[i0].Position, samples[i1].Position, samples[i2].Position, samples[i3].Position, t);
+        Vec3 eTan = CatmullRom(samples[i0].EdgeTangent, samples[i1].EdgeTangent, samples[i2].EdgeTangent, samples[i3].EdgeTangent, t)
+            .UnitizeOrDefault(Vec3.Lerp(a.EdgeTangent, b.EdgeTangent, t).UnitizeOrDefault(a.EdgeTangent));
+        Vec3 cTan = CatmullRom(samples[i0].CrossTangent, samples[i1].CrossTangent, samples[i2].CrossTangent, samples[i3].CrossTangent, t)
+            .UnitizeOrDefault(Vec3.Lerp(a.CrossTangent, b.CrossTangent, t).UnitizeOrDefault(a.CrossTangent));
+        Vec3 nrm = CatmullRom(samples[i0].SurfaceNormal, samples[i1].SurfaceNormal, samples[i2].SurfaceNormal, samples[i3].SurfaceNormal, t)
+            .UnitizeOrDefault(Vec3.Lerp(a.SurfaceNormal, b.SurfaceNormal, t).UnitizeOrDefault(a.SurfaceNormal));
+
+        return new EdgeSample(
+            NormalizedU: uc,
+            Position: pos,
+            EdgeTangent: eTan,
+            CrossTangent: cTan,
+            SurfaceNormal: nrm,
+            KappaEE: a.KappaEE + (b.KappaEE - a.KappaEE) * t,
+            KappaEC: a.KappaEC + (b.KappaEC - a.KappaEC) * t,
+            KappaCC: a.KappaCC + (b.KappaCC - a.KappaCC) * t,
+            HasSurface: a.HasSurface && b.HasSurface,
+            CrossCurvatureRate: a.CrossCurvatureRate + (b.CrossCurvatureRate - a.CrossCurvatureRate) * t);
+    }
+
+    /// <summary>
+    /// Error-driven adaptive non-uniform knot refinement for smooth closed loops:
+    /// starts from coarse knots (aligned with parent face seams when present) and bisects only the
+    /// knot spans exceeding G0/G1/G2 tolerance, concentrating spans in sharp S-bends while keeping
+    /// smooth regions sparse (matching Alias adaptive Bezier/NURBS topology).
+    /// </summary>
+    private static BSplineSurfaceData FitClosedAdaptiveSurface(
+        Func<double[], BSplineSurfaceData> buildForKnots,
+        EdgeSample[] side1Samples,
+        EdgeSample[] side2Samples,
+        int c1,
+        int c2,
+        int uDeg,
+        IReadOnlyList<double>? seedBreaks,
+        double positionTolerance,
+        out BoundaryContinuityMetrics side1Metrics,
+        out BoundaryContinuityMetrics side2Metrics)
+    {
+        double g0Tol = System.Math.Max(positionTolerance, 1e-6);
+        int sampleCount = side1Samples.Length;
+        int maxSpans = System.Math.Clamp((sampleCount * 3) / 4 - uDeg, 16, 72);
+
+        // Seed interior breaks: include parent seam breaks (when well-separated) and ensure no initial span exceeds 1/10.
+        var breaks = new List<double> { 0.0, 1.0 };
+        if (seedBreaks is not null)
+        {
+            foreach (double b in seedBreaks)
+            {
+                if (b > 0.02 && b < 0.98)
+                    breaks.Add(b);
+            }
+        }
+        breaks.Sort();
+
+        var clean = new List<double> { 0.0 };
+        for (int i = 1; i < breaks.Count - 1; i++)
+        {
+            if (breaks[i] - clean[^1] >= 0.02 && 1.0 - breaks[i] >= 0.02)
+                clean.Add(breaks[i]);
+        }
+        clean.Add(1.0);
+
+        var initial = new List<double> { 0.0 };
+        for (int i = 0; i < clean.Count - 1; i++)
+        {
+            double a = clean[i];
+            double b = clean[i + 1];
+            double w = b - a;
+            int sub = System.Math.Max(1, (int)System.Math.Ceiling(w / 0.10));
+            for (int k = 1; k <= sub; k++)
+                initial.Add(a + w * k / sub);
+        }
+        breaks = BalanceSeamBoundarySpans(initial);
+
+        static List<double> BalanceSeamBoundarySpans(List<double> brk)
+        {
+            // Keep the first and last span widths within 2x of each other so C2 seam elimination
+            // at u = 0/1 stays well-conditioned even when a sharp S-bend touches u = 0.
+            var res = new List<double>(brk);
+            for (int guard = 0; guard < 3 && res.Count >= 3; guard++)
+            {
+                double wFirst = res[1] - res[0];
+                double wLast = res[^1] - res[^2];
+                if (wLast > wFirst * 2.0 && wLast >= 0.008)
+                {
+                    res.Insert(res.Count - 1, res[^1] - System.Math.Min(wFirst * 1.5, wLast * 0.5));
+                }
+                else if (wFirst > wLast * 2.0 && wFirst >= 0.008)
+                {
+                    res.Insert(1, res[0] + System.Math.Min(wLast * 1.5, wFirst * 0.5));
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return res;
+        }
+
+        static double[] BuildClampedKnotsFromBreaks(int deg, List<double> brk)
+        {
+            int interior = System.Math.Max(0, brk.Count - 2);
+            var knots = new double[2 * (deg + 1) + interior];
+            for (int i = 0; i <= deg; i++) knots[i] = 0.0;
+            for (int i = 0; i < interior; i++) knots[deg + 1 + i] = brk[i + 1];
+            for (int i = 0; i <= deg; i++) knots[deg + 1 + interior + i] = 1.0;
+            return knots;
+        }
+
+        // Smooth composite objective so refinement never stalls when G2 hits 1.0 while G0/G1 are rapidly dropping.
+        double ComputeCompositeObjective(BoundaryContinuityMetrics m1, BoundaryContinuityMetrics m2)
+        {
+            double g0 = System.Math.Max(m1.MaxPositionError, m2.MaxPositionError) / g0Tol;
+            double g1 = (c1 >= 1 || c2 >= 1)
+                ? System.Math.Max(c1 >= 1 ? m1.MaxTangentAngleDeg : 0.0, c2 >= 1 ? m2.MaxTangentAngleDeg : 0.0) / 0.1
+                : 0.0;
+            double g2 = (c1 >= 2 || c2 >= 2)
+                ? System.Math.Max(
+                    c1 >= 2 && m1.MaxCurvatureAbsoluteError > 1e-4 ? m1.MaxCurvatureAliasError : 0.0,
+                    c2 >= 2 && m2.MaxCurvatureAbsoluteError > 1e-4 ? m2.MaxCurvatureAliasError : 0.0) / 0.05
+                : 0.0;
+            return g0 + 0.5 * g1 + 0.25 * g2;
+        }
+
+        BSplineSurfaceData bestSurf = buildForKnots(BuildClampedKnotsFromBreaks(uDeg, breaks));
+        var (bestM1, bestM2) = ContinuityAnalyzer.Analyze(bestSurf, side1Samples, side2Samples);
+        double bestMaxScore = ComputeG0G1G2Score(bestM1, bestM2, c1, c2, g0Tol);
+        double bestObj = ComputeCompositeObjective(bestM1, bestM2);
+
+        BSplineSurfaceData currentSurf = bestSurf;
+        var currentBreaks = breaks;
+
+        const int maxRounds = 6;
+        for (int round = 0; round < maxRounds && bestMaxScore > 1.0; round++)
+        {
+            int curSpans = currentBreaks.Count - 1;
+            if (curSpans >= maxSpans)
+                break;
+
+            var intervalMaxRatio = new double[curSpans];
+            var intervalSampleCount = new int[curSpans];
+
+            void AccumulateSide(EdgeSample[] samples, double vParam, double vSign, int cOrder)
+            {
+                for (int s = 0; s < samples.Length; s++)
+                {
+                    var sample = samples[s];
+                    double u = System.Math.Clamp(sample.NormalizedU, 0.0, 1.0);
+                    int iv = 0;
+                    while (iv < curSpans - 1 && currentBreaks[iv + 1] < u)
+                        iv++;
+                    intervalSampleCount[iv]++;
+
+                    BSplineBasis.EvaluateSurfaceRational(
+                        currentSurf, u, vParam,
+                        out var p, out var su, out var sv, out _, out _, out var svv);
+
+                    double ratio = Vec3.Distance(p, sample.Position) / g0Tol;
+                    if (sample.HasSurface && cOrder >= 1)
+                    {
+                        Vec3 dep = sv * vSign;
+                        if (dep.TryUnitize(out var uDep))
+                        {
+                            double sinA = System.Math.Clamp(System.Math.Abs(Vec3.Dot(uDep, sample.SurfaceNormal)), 0.0, 1.0);
+                            double tanDeg = System.Math.Asin(sinA) * (180.0 / System.Math.PI);
+                            if (Vec3.Dot(uDep, sample.CrossTangent) < 0.0) tanDeg = 180.0 - tanDeg;
+                            Vec3 bn = Vec3.Cross(su, sv);
+                            if (bn.TryUnitize(out var ubn))
+                            {
+                                if (Vec3.Dot(ubn, sample.SurfaceNormal) < 0.0 && Vec3.Dot(uDep, sample.CrossTangent) >= 0.0)
+                                    ubn = -ubn;
+                                tanDeg = System.Math.Max(tanDeg, Vec3.AngleDegrees(ubn, sample.SurfaceNormal));
+                            }
+                            ratio = System.Math.Max(ratio, tanDeg / 0.1);
+                        }
+
+                        if (cOrder >= 2 && sv.LengthSquared > 1e-12 &&
+                            dep.ProjectOntoPlane(sample.SurfaceNormal).TryUnitize(out var tanDir))
+                        {
+                            double bk = Vec3.Dot(svv, sample.SurfaceNormal) / sv.LengthSquared;
+                            double pk = sample.NormalCurvatureAlong(tanDir);
+                            double absE = System.Math.Abs(bk - pk);
+                            double sumM = System.Math.Abs(bk) + System.Math.Abs(pk);
+                            if (absE > 1e-4 && sumM > 1e-6)
+                                ratio = System.Math.Max(ratio, System.Math.Clamp(absE / sumM, 0.0, 1.0) / 0.05);
+                        }
+                    }
+
+                    if (ratio > intervalMaxRatio[iv])
+                        intervalMaxRatio[iv] = ratio;
+                }
+            }
+
+            AccumulateSide(side1Samples, 0.0, +1.0, c1);
+            AccumulateSide(side2Samples, 1.0, -1.0, c2);
+
+            var toSplit = new List<(int Idx, double Ratio)>();
+            for (int iv = 0; iv < curSpans; iv++)
+            {
+                double w = currentBreaks[iv + 1] - currentBreaks[iv];
+                if (intervalMaxRatio[iv] > 1.0 && w >= 0.004)
+                    toSplit.Add((iv, intervalMaxRatio[iv]));
+            }
+
+            if (toSplit.Count == 0)
+                break;
+
+            toSplit.Sort((a, b) => b.Ratio.CompareTo(a.Ratio));
+            int budget = maxSpans - curSpans;
+            var splitSet = new HashSet<int>();
+            for (int i = 0; i < System.Math.Min(toSplit.Count, budget); i++)
+                splitSet.Add(toSplit[i].Idx);
+
+            var nextBreaks = new List<double>(currentBreaks.Count + splitSet.Count);
+            for (int iv = 0; iv < curSpans; iv++)
+            {
+                nextBreaks.Add(currentBreaks[iv]);
+                if (splitSet.Contains(iv))
+                    nextBreaks.Add(0.5 * (currentBreaks[iv] + currentBreaks[iv + 1]));
+            }
+            nextBreaks.Add(1.0);
+            nextBreaks = BalanceSeamBoundarySpans(nextBreaks);
+            if (nextBreaks.Count - 1 > maxSpans + 4)
+                break;
+
+            var candSurf = buildForKnots(BuildClampedKnotsFromBreaks(uDeg, nextBreaks));
+            var (cm1, cm2) = ContinuityAnalyzer.Analyze(candSurf, side1Samples, side2Samples);
+            double candMaxScore = ComputeG0G1G2Score(cm1, cm2, c1, c2, g0Tol);
+            double candObj = ComputeCompositeObjective(cm1, cm2);
+
+            currentSurf = candSurf;
+            currentBreaks = nextBreaks;
+
+            if (candObj < bestObj)
+            {
+                bestSurf = candSurf;
+                bestM1 = cm1;
+                bestM2 = cm2;
+                bestMaxScore = candMaxScore;
+                bestObj = candObj;
+            }
+            else if (candObj > bestObj * 1.5 && round >= 2)
+            {
+                break;
+            }
+        }
+
+        side1Metrics = bestM1;
+        side2Metrics = bestM2;
+        return bestSurf;
+    }
+
     private static void EnforceClosedRowC2(Vec3[,] cps, int rowIdx, int uDeg, double[] uKnots)
     {
         int uCount = cps.GetLength(0);
         if (uCount < 6 || uDeg < 2)
             return;
 
+        BSplineBasis.EvaluateStartDerivativeCoefficients(uCount, uDeg, uKnots, out double s11, out double s21, out double s22);
+        BSplineBasis.EvaluateEndDerivativeCoefficients(uCount, uDeg, uKnots, out double e11, out double e21, out double e22);
+
         Vec3 seam = (cps[0, rowIdx] + cps[uCount - 1, rowIdx]) * 0.5;
         cps[0, rowIdx] = seam;
         cps[uCount - 1, rowIdx] = seam;
 
-        Vec3 d1Avg = ((cps[1, rowIdx] - seam) + (seam - cps[uCount - 2, rowIdx])) * 0.5;
-        cps[1, rowIdx] = seam + d1Avg;
-        cps[uCount - 2, rowIdx] = seam - d1Avg;
-
-        BSplineBasis.EvaluateStartDerivativeCoefficients(uCount, uDeg, uKnots, out _, out double b21, out double b22);
-        if (System.Math.Abs(b22) > 1e-12)
+        if (System.Math.Abs(s11) > 1e-12 && System.Math.Abs(e11) > 1e-12)
         {
-            double alpha = 2.0 * b21 / b22;
-            // Average symmetric C2 combination so both sides share the tiny adjustment evenly.
-            Vec3 c2Start = (cps[1, rowIdx] - seam) * b21 + (cps[2, rowIdx] - seam) * b22;
-            Vec3 c2End = (cps[uCount - 2, rowIdx] - seam) * b21 + (cps[uCount - 3, rowIdx] - seam) * b22;
-            Vec3 c2Avg = (c2Start + c2End) * 0.5;
-            cps[2, rowIdx] = seam + (c2Avg - (cps[1, rowIdx] - seam) * b21) / b22;
-            cps[uCount - 3, rowIdx] = cps[2, rowIdx] + (cps[1, rowIdx] - seam) * alpha;
+            Vec3 d1Start = (cps[1, rowIdx] - seam) * s11;
+            Vec3 d1End = (seam - cps[uCount - 2, rowIdx]) * e11;
+            Vec3 d1Avg = (d1Start + d1End) * 0.5;
+            cps[1, rowIdx] = seam + d1Avg / s11;
+            cps[uCount - 2, rowIdx] = seam - d1Avg / e11;
+
+            if (System.Math.Abs(s22) > 1e-12 && System.Math.Abs(e22) > 1e-12)
+            {
+                Vec3 c2Start = (cps[1, rowIdx] - seam) * s21 + (cps[2, rowIdx] - seam) * s22;
+                Vec3 c2End = (cps[uCount - 2, rowIdx] - seam) * e21 + (cps[uCount - 3, rowIdx] - seam) * e22;
+                Vec3 c2Avg = (c2Start + c2End) * 0.5;
+                cps[2, rowIdx] = seam + (c2Avg - (cps[1, rowIdx] - seam) * s21) / s22;
+                cps[uCount - 3, rowIdx] = seam + (c2Avg - (cps[uCount - 2, rowIdx] - seam) * e21) / e22;
+            }
         }
     }
 
@@ -3868,7 +4429,115 @@ public static class FilletSectionSolver
         };
     }
 
-    private static BoundaryContinuityMetrics MeasureInterPatchContinuityRational(IReadOnlyList<BSplineSurfaceData> patches)
+    private static FilletSolveResult SolveDiscontinuousSegments(
+        IReadOnlyList<FilletRailStation[]> perSegmentStations,
+        FilletParameters parameters,
+        double positionTolerance,
+        Vec3? side1AdjStart,
+        Vec3? side1AdjEnd,
+        Vec3? side2AdjStart,
+        Vec3? side2AdjEnd,
+        bool isClosedLoop)
+    {
+        var allPatches = new List<BSplineSurfaceData>(perSegmentStations.Count);
+        var worstS1 = new BoundaryContinuityMetrics();
+        var worstS2 = new BoundaryContinuityMetrics();
+        BoundaryContinuityMetrics? worstInter = null;
+        double effectiveFF = parameters.FormFactor;
+        bool anyMinRadiusAdjusted = false;
+        bool allMinRadiusAchieved = true;
+        bool allCenterRadiusAchieved = true;
+        double reachMin = 0.0;
+        double reachMax = double.PositiveInfinity;
+
+        int segCount = perSegmentStations.Count;
+        for (int k = 0; k < segCount; k++)
+        {
+            var segStations = perSegmentStations[k];
+            if (segStations.Length < 2)
+                continue;
+
+            var segParams = parameters with
+            {
+                OutputType = BlendOutputType.SingleSurface,
+                StartFlow = (!isClosedLoop && k == 0) ? parameters.StartFlow : EdgeAlignMode.Default,
+                EndFlow = (!isClosedLoop && k == segCount - 1) ? parameters.EndFlow : EdgeAlignMode.Default
+            };
+
+            var segResult = Solve(
+                segStations,
+                segParams,
+                mergedStations: null,
+                perPatchInputs: null,
+                positionTolerance: positionTolerance,
+                side1AdjStart: (!isClosedLoop && k == 0) ? side1AdjStart : null,
+                side1AdjEnd: (!isClosedLoop && k == segCount - 1) ? side1AdjEnd : null,
+                side2AdjStart: (!isClosedLoop && k == 0) ? side2AdjStart : null,
+                side2AdjEnd: (!isClosedLoop && k == segCount - 1) ? side2AdjEnd : null,
+                isClosedLoop: false,
+                hasDiscontinuousSeams: false,
+                perSegmentStations: null);
+
+            if (segResult.PatchSurfaces is { Count: > 0 })
+                allPatches.AddRange(segResult.PatchSurfaces);
+            else
+                allPatches.Add(segResult.Surface);
+
+            worstS1 = CombineWorstMetrics(worstS1, segResult.Side1Metrics);
+            worstS2 = CombineWorstMetrics(worstS2, segResult.Side2Metrics);
+            if (segResult.InterPatchMetrics is not null)
+            {
+                worstInter = worstInter is null
+                    ? segResult.InterPatchMetrics
+                    : CombineWorstMetrics(worstInter, segResult.InterPatchMetrics);
+            }
+
+            if (k == 0)
+            {
+                effectiveFF = segResult.EffectiveFormFactor;
+                reachMin = segResult.ReachableMinCenterRadius;
+                reachMax = segResult.ReachableMaxCenterRadius;
+            }
+            anyMinRadiusAdjusted |= segResult.MinRadiusAdjusted;
+            allMinRadiusAchieved &= segResult.MinRadiusAchieved;
+            allCenterRadiusAchieved &= segResult.CenterRadiusAchieved;
+        }
+
+        double minRadius = MeasureMinimumSectionRadiusAcrossPatches(
+            allPatches, out double minRadiusU, out double minRadiusV, out Vec3 minRadiusPt, out Vec3 minRadiusNrm);
+        double centerRadius = MeasureSectionCenterRadiusAcrossPatches(allPatches);
+        var primary = allPatches[0];
+
+        return new FilletSolveResult
+        {
+            Surface = primary,
+            PatchSurfaces = allPatches,
+            EffectiveUDegree = primary.UDegree,
+            EffectiveUSpans = primary.USpans,
+            EffectiveVDegree = primary.VDegree,
+            EffectiveVSpans = primary.VSpans,
+            Side1Metrics = worstS1,
+            Side2Metrics = worstS2,
+            InterPatchMetrics = worstInter,
+            MeasuredMinRadius = minRadius,
+            MeasuredMinRadiusU = minRadiusU,
+            MeasuredMinRadiusV = minRadiusV,
+            MeasuredMinRadiusPoint = double.IsFinite(minRadius) ? minRadiusPt : null,
+            MeasuredMinRadiusNormal = double.IsFinite(minRadius) ? minRadiusNrm : null,
+            MeasuredCenterRadius = centerRadius,
+            IsClosedLoop = isClosedLoop,
+            EffectiveFormFactor = effectiveFF,
+            CenterRadiusAchieved = allCenterRadiusAchieved,
+            ReachableMinCenterRadius = reachMin,
+            ReachableMaxCenterRadius = reachMax,
+            MinRadiusAdjusted = anyMinRadiusAdjusted,
+            MinRadiusAchieved = allMinRadiusAchieved
+        };
+    }
+
+    private static BoundaryContinuityMetrics MeasureInterPatchContinuityRational(
+        IReadOnlyList<BSplineSurfaceData> patches,
+        bool isClosedLoop = false)
     {
         double maxPos = 0.0;
         double maxAng = 0.0;
@@ -3878,10 +4547,11 @@ public static class FilletSectionSolver
         Vec3 posPt = Vec3.Zero, angPt = Vec3.Zero, curvPt = Vec3.Zero;
 
         const int vSamples = 21;
-        for (int k = 0; k < patches.Count - 1; k++)
+        int seamCount = isClosedLoop && patches.Count > 1 ? patches.Count : patches.Count - 1;
+        for (int k = 0; k < seamCount; k++)
         {
             var left = patches[k];
-            var right = patches[k + 1];
+            var right = patches[(k + 1) % patches.Count];
 
             for (int s = 0; s < vSamples; s++)
             {
