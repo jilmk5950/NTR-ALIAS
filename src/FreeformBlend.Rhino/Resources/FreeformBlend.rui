@@ -66,6 +66,9 @@
       <tool_bar_item guid="874b8d29-e439-b773-2d58-2273545d63b4">
         <left_macro_id>3575cad1-0d4b-e7ca-6b6d-ec489988021d</left_macro_id>
       </tool_bar_item>
+      <tool_bar_item guid="2b954130-4208-63d7-d4ba-382ffdb50499">
+        <left_macro_id>c58e7813-2c8e-d425-1d4e-ef11a516d250</left_macro_id>
+      </tool_bar_item>
     </tool_bar>
   </tool_bars>
   <macros>
@@ -353,6 +356,21 @@
         <locale_2052>CrvPlanar</locale_2052>
       </button_text>
       <script>! _FreeformCurvePlanarize</script>
+    </macro_item>
+    <macro_item guid="c58e7813-2c8e-d425-1d4e-ef11a516d250" bitmap_id="2d70e6f6-cb3f-70d5-b40d-b0313090ed28">
+      <text>
+        <locale_1033>Curve Stretch (曲线拉伸)</locale_1033>
+        <locale_2052>Curve Stretch (曲线拉伸)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Curve Stretch (曲线拉伸)</locale_1033>
+        <locale_2052>Curve Stretch (曲线拉伸)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>CrvStretch</locale_1033>
+        <locale_2052>CrvStretch</locale_2052>
+      </button_text>
+      <script>! _FreeformCurveStretch</script>
     </macro_item>
   </macros>
   <icons>
@@ -895,6 +913,46 @@
           <!-- Flattened planar curve on plane -->
           <path d="M 7.5 22.5 Q 16 19.8 24.5 22.2" fill="none" stroke="#6B3A00" stroke-width="3.6" stroke-linecap="round"/>
           <path d="M 7.5 22.5 Q 16 19.8 24.5 22.2" fill="none" stroke="#FFB833" stroke-width="2.0" stroke-linecap="round"/>
+        </svg>
+      </dark>
+    </icon>
+    <icon guid="2d70e6f6-cb3f-70d5-b40d-b0313090ed28" name="FreeformCurveStretch.svg">
+      <light>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <!-- Original curve dashed green proxy -->
+          <path d="M 5.5 24 C 10 14, 17 11, 21.5 14" fill="none" stroke="#10B981" stroke-width="1.5" stroke-dasharray="2.4 2.0" stroke-linecap="round"/>
+          <!-- Stretched curve (dark outline + warm gold/cyan core) -->
+          <path d="M 5.5 24 C 10.5 10, 20 6, 26.5 9.5" fill="none" stroke="#183654" stroke-width="3.4" stroke-linecap="round"/>
+          <path d="M 5.5 24 C 10.5 10, 20 6, 26.5 9.5" fill="none" stroke="#5EB4F5" stroke-width="1.9" stroke-linecap="round"/>
+          <!-- Stretch pull arrow from original end to stretched end -->
+          <path d="M 21.5 14 L 25.4 10.6" fill="none" stroke="#F59E0B" stroke-width="1.7" stroke-linecap="round"/>
+          <path d="M 22.7 10.2 L 26.0 10.0 L 25.1 13.2" fill="none" stroke="#F59E0B" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          <!-- Start handle ring -->
+          <circle cx="5.5" cy="24" r="2.6" fill="#0F172A" stroke="#FACC15" stroke-width="1.4"/>
+          <!-- Mid handle ring + purple slide triangle -->
+          <circle cx="15.2" cy="11.2" r="2.4" fill="#0F172A" stroke="#FFFFFF" stroke-width="1.4"/>
+          <polygon points="15.2,7.6 13.3,4.2 17.1,4.2" fill="#D946EF" stroke="#4A044E" stroke-width="0.8" stroke-linejoin="round"/>
+          <!-- End active handle ring -->
+          <circle cx="26.5" cy="9.5" r="2.7" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.4"/>
+        </svg>
+      </light>
+      <dark>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <!-- Original curve dashed green proxy -->
+          <path d="M 5.5 24 C 10 14, 17 11, 21.5 14" fill="none" stroke="#10B981" stroke-width="1.5" stroke-dasharray="2.4 2.0" stroke-linecap="round"/>
+          <!-- Stretched curve (dark outline + warm gold/cyan core) -->
+          <path d="M 5.5 24 C 10.5 10, 20 6, 26.5 9.5" fill="none" stroke="#183654" stroke-width="3.4" stroke-linecap="round"/>
+          <path d="M 5.5 24 C 10.5 10, 20 6, 26.5 9.5" fill="none" stroke="#5EB4F5" stroke-width="1.9" stroke-linecap="round"/>
+          <!-- Stretch pull arrow from original end to stretched end -->
+          <path d="M 21.5 14 L 25.4 10.6" fill="none" stroke="#F59E0B" stroke-width="1.7" stroke-linecap="round"/>
+          <path d="M 22.7 10.2 L 26.0 10.0 L 25.1 13.2" fill="none" stroke="#F59E0B" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          <!-- Start handle ring -->
+          <circle cx="5.5" cy="24" r="2.6" fill="#0F172A" stroke="#FACC15" stroke-width="1.4"/>
+          <!-- Mid handle ring + purple slide triangle -->
+          <circle cx="15.2" cy="11.2" r="2.4" fill="#0F172A" stroke="#FFFFFF" stroke-width="1.4"/>
+          <polygon points="15.2,7.6 13.3,4.2 17.1,4.2" fill="#D946EF" stroke="#4A044E" stroke-width="0.8" stroke-linejoin="round"/>
+          <!-- End active handle ring -->
+          <circle cx="26.5" cy="9.5" r="2.7" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.4"/>
         </svg>
       </dark>
     </icon>

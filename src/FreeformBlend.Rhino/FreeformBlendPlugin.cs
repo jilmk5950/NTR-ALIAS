@@ -8,6 +8,7 @@ using FreeformBlend.Core.PlanarizeCurve;
 using FreeformBlend.Core.PlanarizeHull;
 using FreeformBlend.Core.Solver;
 using FreeformBlend.Core.Square;
+using FreeformBlend.Core.Stretch;
 using FreeformBlend.Core.SymmetricModeling;
 using FreeformBlend.Rhino.Interaction;
 using FreeformBlend.Rhino.Persistence;
@@ -861,6 +862,43 @@ public sealed class FreeformBlendPlugin : PlugIn
         Settings.SetBool("CurvePlanarizePref.ProxyDisplay", p.ProxyDisplay);
         Settings.SetBool("CurvePlanarizePref.CheckDeviation", p.CheckDeviation);
         Settings.SetBool("CurvePlanarizePref.ShowPlane", p.ShowPlane);
+    }
+
+    /// <summary>
+    /// Reads persisted UI and tool preferences for FreeformCurveStretch.
+    /// </summary>
+    public CurveStretchPreferences ReadCurveStretchPreferences()
+    {
+        return new CurveStretchPreferences
+        {
+            ParameterMode = (CurveStretchParameterMode)System.Math.Clamp(
+                Settings.GetInteger("CurveStretchPref.ParameterMode", (int)CurveStretchParameterMode.Locked), 0, 1),
+            KeepOriginals = Settings.GetBool("CurveStretchPref.KeepOriginals", false),
+            ShowControlPolygon = Settings.GetBool("CurveStretchPref.ShowControlPolygon", false),
+            ProxyDisplay = Settings.GetBool("CurveStretchPref.ProxyDisplay", true),
+            ShowCurvatureComb = Settings.GetBool("CurveStretchPref.ShowCurvatureComb", false),
+            CombScale = System.Math.Clamp(Settings.GetDouble("CurveStretchPref.CombScale", 1.0), 0.05, 20.0),
+            CombDensity = System.Math.Clamp(Settings.GetInteger("CurveStretchPref.CombDensity", 48), 12, 160),
+            DragSensitivity = System.Math.Clamp(Settings.GetDouble("CurveStretchPref.DragSensitivity", 0.0), 0.0, 100.0)
+        };
+    }
+
+    /// <summary>
+    /// Persists UI and tool preferences for FreeformCurveStretch across sessions.
+    /// </summary>
+    public void SaveCurveStretchPreferences(CurveStretchPreferences p)
+    {
+        if (p is null)
+            return;
+
+        Settings.SetInteger("CurveStretchPref.ParameterMode", (int)p.ParameterMode);
+        Settings.SetBool("CurveStretchPref.KeepOriginals", p.KeepOriginals);
+        Settings.SetBool("CurveStretchPref.ShowControlPolygon", p.ShowControlPolygon);
+        Settings.SetBool("CurveStretchPref.ProxyDisplay", p.ProxyDisplay);
+        Settings.SetBool("CurveStretchPref.ShowCurvatureComb", p.ShowCurvatureComb);
+        Settings.SetDouble("CurveStretchPref.CombScale", System.Math.Clamp(p.CombScale, 0.05, 20.0));
+        Settings.SetInteger("CurveStretchPref.CombDensity", System.Math.Clamp(p.CombDensity, 12, 160));
+        Settings.SetDouble("CurveStretchPref.DragSensitivity", System.Math.Clamp(p.DragSensitivity, 0.0, 100.0));
     }
 
     /// <summary>

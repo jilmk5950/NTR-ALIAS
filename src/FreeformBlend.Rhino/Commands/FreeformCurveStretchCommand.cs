@@ -1,0 +1,103 @@
+using System;
+using FreeformBlend.Core.Stretch;
+using FreeformBlend.Rhino.Geometry;
+using FreeformBlend.Rhino.Interaction;
+using FreeformBlend.Rhino.Shared;
+using Rhino;
+using Rhino.Commands;
+using Rhino.DocObjects;
+using Rhino.Geometry;
+using Rhino.Input;
+using Rhino.Input.Custom;
+
+namespace FreeformBlend.Rhino.Commands;
+
+/// <summary>
+/// Autodesk Alias 2026-style Curve Edit > Stretch command for Rhino 9.
+/// Accepts a single standalone open curve, provides interactive control handles (+ / - up to Degree + 1),
+/// purple slide triangles, per-handle persistent Tangent Manipulators (Arrow Head, Scale Square,
+/// X/Y/Z Dotted Rotation Arcs, X/Y/Z Axis Orientation Lines), Locked/Floating parameter modes,
+/// Rhino OSnap + Alias Ctrl+Alt curve snapping, Keep Originals, green Proxy Display, Curvature Comb,
+/// and atomic Rhino Undo commit.
+/// </summary>
+public sealed class FreeformCurveStretchCommand : Command
+{
+    public static FreeformCurveStretchCommand? Instance { get; private set; }
+
+    public FreeformCurveStretchCommand()
+    {
+        Instance = this;
+    }
+
+    public override string EnglishName => "FreeformCurveStretch";
+
+    protected override Result RunCommand(RhinoDoc doc, RunMode mode)
+    {
+        if (ViewportInputGuard.WasJustConfirmedByViewportKey())
+            return Result.Cancel;
+
+        // Cancel any open modeless session before picking so temporary live preview objects are never pickable.
+        ActiveSessionManager.CancelActiveSession();
+
+        if (!TryPickOpenCurve(doc, out ObjRef? pickedRef) || pickedRef is null)
+            return Result.Cancel;
+
+        var solveService = new CurveStretchSolveService();
+        try
+        {
+            if (!solveService.Initialize(doc, pickedRef, out string initErr))
+            {
+                RhinoApp.WriteLine($"FreeformCurveStretch: {initErr}");
+                solveService.Dispose();
+                return Result.Failure;
+            }
+
+            CurveStretchPreferences prefs =
+                FreeformBlendPlugin.Instance?.ReadCurveStretchPreferences()
+                ?? CurveStretchPreferences.Default;
+
+            CurveStretchEditSession.Start(doc, solveService, prefs);
+            return Result.Success;
+        }
+        catch (Exception ex)
+        {
+            RhinoApp.WriteLine($"FreeformCurveStretch: {ex.Message}");
+            solveService.Dispose();
+            return Result.Failure;
+        }
+        finally
+        {
+            pickedRef.Dispose();
+        }
+    }
+
+    private static bool TryPickOpenCurve(RhinoDoc doc, out ObjRef? pickedRef)
+    {
+        pickedRef = null;
+
+        using var go = new GetObject();
+        go.SetCommandPrompt("Select open curve to stretch");
+        go.GeometryFilter = ObjectType.Curve;
+        go.SubObjectSelect = false;
+        go.GroupSelect = false;
+        go.EnablePreSelect(true, true);
+        go.DeselectAllBeforePostSelect = true;
+        go.SetCustomGeometryFilter((rhObj, geometry, componentIndex) =>
+        {
+            if (rhObj is null || geometry is not Curve crv)
+                return false;
+            if (componentIndex.ComponentIndexType != ComponentIndexType.InvalidType)
+                return false;
+            return crv.IsValid && !crv.IsClosed && !crv.IsPeriodic;
+        });
+
+        GetResult res = go.Get();
+        if (res != GetResult.Object || go.ObjectCount == 0)
+            return false;
+
+        pickedRef = go.Object(0);
+        doc.Objects.UnselectAll();
+        doc.Views.Redraw();
+        return pickedRef is not null && pickedRef.ObjectId != Guid.Empty;
+    }
+}

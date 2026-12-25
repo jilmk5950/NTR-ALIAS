@@ -1,12 +1,12 @@
 ﻿<#
 .SYNOPSIS
-    Generates FreeformBlend.rui (Rhino 8/9 SVG-native toolbar file) from the 11 standalone SVG icons.
+    Generates FreeformBlend.rui (Rhino 8/9 SVG-native toolbar file) from the standalone SVG icons.
 .DESCRIPTION
     Builds a deterministic RhinoUI v5.0 XML toolbar container with:
     - 1 Toolbar Group + 1 Toolbar ("FreeformBlend")
-    - 11 buttons organized by workflow (Surface Creation -> Surface Edit & Align -> Curve Tools)
-    - 19 bilingual (English + Simplified Chinese) macros (8 buttons map Query Edit to Right-Click)
-    - 11 embedded Light/Dark SVG icon entries
+    - 12 buttons organized by workflow (Surface Creation -> Surface Edit & Align -> Curve Tools)
+    - 20 bilingual (English + Simplified Chinese) macros (8 buttons map Query Edit to Right-Click)
+    - 12 embedded Light/Dark SVG icon entries
 #>
 [CmdletBinding()]
 param(
@@ -125,6 +125,14 @@ $buttons = @(
         ShortText     = "CrvPlanar"
         LeftCommand   = "FreeformCurvePlanarize"
         LeftTooltip   = "Curve Planarize (曲线平面化)"
+        RightCommand  = $null
+        RightTooltip  = $null
+    },
+    @{
+        Icon          = "FreeformCurveStretch"
+        ShortText     = "CrvStretch"
+        LeftCommand   = "FreeformCurveStretch"
+        LeftTooltip   = "Curve Stretch (曲线拉伸)"
         RightCommand  = $null
         RightTooltip  = $null
     }
@@ -276,4 +284,4 @@ if (-not (Test-Path $outDir)) {
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($OutputPath, $ruiContent, $utf8NoBom)
 
-Write-Host "Generated $OutputPath successfully (11 buttons, 19 macros, 11 SVG icons)."
+Write-Host "Generated $OutputPath successfully (12 buttons, 20 macros, 12 SVG icons)."
