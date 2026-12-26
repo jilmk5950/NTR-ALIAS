@@ -121,6 +121,7 @@ public sealed class CurveStretchSolveService : IDisposable
 
     public bool TrySolve(
         CurveStretchState state,
+        BSplineCurveData? baseCurve,
         bool computeComb,
         int combDensity,
         int priorityHandleIndex,
@@ -133,8 +134,10 @@ public sealed class CurveStretchSolveService : IDisposable
             return false;
 
         int samples = computeComb ? System.Math.Clamp(combDensity, 12, 160) : 0;
+        var effBase = baseCurve ?? state.CurrentCurve ?? Prepared.OriginalCurve;
         var coreRes = CurveStretchSolver.Solve(
             Prepared,
+            effBase,
             state,
             priorityHandleIndex,
             priorityIsTangent,

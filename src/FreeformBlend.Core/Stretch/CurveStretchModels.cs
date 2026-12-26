@@ -63,6 +63,8 @@ public sealed record CurveStretchHandle
 
 /// <summary>
 /// Immutable interactive session snapshot stored in the in-session Undo/Redo stack.
+/// Carries <see cref="CurrentCurve"/> so incremental edits, purple-triangle sliding, handle redistribution,
+/// and Tangent Off preserve exact live geometry without rebounding to the session's original curve.
 /// </summary>
 public sealed record CurveStretchState
 {
@@ -70,6 +72,9 @@ public sealed record CurveStretchState
     public int ActiveHandleIndex { get; init; }
     public IReadOnlyList<CurveStretchHandle> Handles { get; init; } = Array.Empty<CurveStretchHandle>();
     public int NextHandleId { get; init; } = 1;
+
+    /// <summary>Current live curve geometry snapshot for incremental Alias-style editing.</summary>
+    public BSplineCurveData? CurrentCurve { get; init; }
 
     public CurveStretchHandle? ActiveHandle =>
         ActiveHandleIndex >= 0 && ActiveHandleIndex < Handles.Count
@@ -93,6 +98,21 @@ public sealed record CurveStretchState
                 return false;
         }
 
+        if (CurrentCurve is null != other.CurrentCurve is null)
+            return false;
+
+        if (CurrentCurve is not null && other.CurrentCurve is not null)
+        {
+            if (CurrentCurve.Count != other.CurrentCurve.Count)
+                return false;
+
+            for (int i = 0; i < CurrentCurve.Count; i++)
+            {
+                if (Vec3.Distance(CurrentCurve.ControlPoints[i], other.CurrentCurve.ControlPoints[i]) > tol)
+                    return false;
+            }
+        }
+
         return true;
     }
 }
@@ -104,7 +124,7 @@ public sealed record CurveStretchPreferences
 {
     public CurveStretchParameterMode ParameterMode { get; init; } = CurveStretchParameterMode.Locked;
     public bool KeepOriginals { get; init; } = false;
-    public bool ShowControlPolygon { get; init; } = false;
+    public bool ShowControlPolygon { get; init; } = true;
     public bool ProxyDisplay { get; init; } = true;
     public bool ShowCurvatureComb { get; init; } = false;
     public double CombScale { get; init; } = 1.0;
@@ -134,8 +154,16 @@ public sealed class CurveStretchPreparedCurve
     public required double DomainSpan { get; init; }
     public required double ArcLength { get; init; }
     public required double CharacteristicLength { get; init; }
+    /// <summary>Geometric bending+stretch energy matrix (E_2 + 0.01 E_1) used as the Floating parameter objective.</summary>
     public required double[,] EnergyMatrix { get; init; }
     public required double EnergyScale { get; init; }
+
+    /// <summary>
+    /// Unit-trace normalized derivative energy matrices E_k = int R^(k)(u) R^(k)(u)^T du for k = 1 .. Degree
+    /// (index 0 unused). Used to assemble the order-adaptive shape energy E_{>= min(r, p)} that yields exact
+    /// lowest-degree polynomial deformation (uniform CV acceleration, zero spurious curvature reversal).
+    /// </summary>
+    public required double[][,] OrderEnergyMatrices { get; init; }
 
     public int Degree => OriginalCurve.Degree;
     public int ControlPointCount => OriginalCurve.Count;

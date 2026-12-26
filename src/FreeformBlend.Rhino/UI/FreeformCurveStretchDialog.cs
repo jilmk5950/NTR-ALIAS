@@ -26,9 +26,9 @@ public sealed class FreeformCurveStretchDialog : AliasControlFormBase
 
     // --- Stretch Options ---
     private readonly DropDown _parameterDropDown = ControlWindowPrimitives.CreateCompactDropDown("Locked", "Floating");
-    private readonly Button _removeHandleBtn = ControlWindowPrimitives.CreateButton("- Handles", 72, "Remove an interior control handle (min 2)");
+    private readonly Button _removeHandleBtn = ControlWindowPrimitives.CreateButton("- Handles", 72, "Decrease handle count and redistribute handles uniformly along curve (min 2)");
     private readonly Label _handleCountLabel = ControlWindowPrimitives.MakeCenteredMutedLabel("2 / 4", 54);
-    private readonly Button _addHandleBtn = ControlWindowPrimitives.CreateButton("+ Handles", 72, "Insert a new control handle (max Degree + 1)");
+    private readonly Button _addHandleBtn = ControlWindowPrimitives.CreateButton("+ Handles", 72, "Increase handle count and redistribute handles uniformly along curve (max Degree + 1)");
 
     private readonly DropDown _activeHandleDropDown = ControlWindowPrimitives.CreateCompactDropDown();
     private readonly NumericStepper _paramStepper = ControlWindowPrimitives.CreateStepper(0.0, 1.0, 0.01, 3, 70, "Normalized curve parameter t of the active handle");
@@ -68,7 +68,7 @@ public sealed class FreeformCurveStretchDialog : AliasControlFormBase
     };
     private readonly Label _tipLabel = new()
     {
-        Text = "Tip: Ctrl+Alt = Curve Snap | Purple △ = Slide | Right-Click = Go",
+        Text = "Tip: Gumball = Axis/Plane | Center = Free/Snap | △ = Slide",
         Font = ControlWindowPrimitives.DiagFont,
         TextColor = ControlWindowPrimitives.MutedTextColor,
         Wrap = WrapMode.Word

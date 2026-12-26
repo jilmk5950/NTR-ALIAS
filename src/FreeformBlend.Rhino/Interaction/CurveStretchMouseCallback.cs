@@ -36,7 +36,7 @@ public sealed class CurveStretchMouseCallback : MouseCallback
     private readonly Func<Guid> _getTargetObjectId;
     private readonly Func<Guid> _getLivePreviewId;
     private readonly Func<double> _getDragSensitivity;
-    private readonly Action<CurveStretchState, bool, int, bool> _onStateEdited;
+    private readonly Action<CurveStretchState, BSplineCurveData?, bool, int, bool> _onStateEdited;
     private readonly Action _onDragCompleted;
     private readonly Action _onQuickRightClickConfirm;
     private readonly Action _requestRedraw;
@@ -57,6 +57,7 @@ public sealed class CurveStretchMouseCallback : MouseCallback
     private double _dragStartTangentScale = 1.0;
     private double _dragStartAxisScalar;
     private Vector3d _dragRotAxis = Vector3d.ZAxis;
+    private Vector3d _dragGumballAxis = Vector3d.XAxis;
     private ScalarDragTracker _scalarTracker;
     private bool _hasMovedDuringDrag;
 
@@ -71,7 +72,7 @@ public sealed class CurveStretchMouseCallback : MouseCallback
         Func<Guid> getTargetObjectId,
         Func<Guid> getLivePreviewId,
         Func<double> getDragSensitivity,
-        Action<CurveStretchState, bool, int, bool> onStateEdited,
+        Action<CurveStretchState, BSplineCurveData?, bool, int, bool> onStateEdited,
         Action onDragCompleted,
         Action onQuickRightClickConfirm,
         Action requestRedraw)
@@ -148,7 +149,7 @@ public sealed class CurveStretchMouseCallback : MouseCallback
             if (hit.HandleIndex >= 0 && hit.HandleIndex < state.Handles.Count && state.ActiveHandleIndex != hit.HandleIndex)
             {
                 state = state with { ActiveHandleIndex = hit.HandleIndex };
-                _onStateEdited(state, false, hit.HandleIndex, false);
+                _onStateEdited(state, state.CurrentCurve, false, hit.HandleIndex, false);
             }
 
             switch (hit.Kind)
@@ -174,6 +175,20 @@ public sealed class CurveStretchMouseCallback : MouseCallback
                 case CurveStretchHitKind.TangentArcY:
                 case CurveStretchHitKind.TangentArcZ:
                     BeginTangentArcDrag(mouseRay, state, hit.HandleIndex, hit.Kind);
+                    break;
+
+                case CurveStretchHitKind.GumballAxisX:
+                case CurveStretchHitKind.GumballAxisY:
+                case CurveStretchHitKind.GumballAxisZ:
+                    _snapHelper.BuildCache(_doc, _getTargetObjectId(), _getLivePreviewId());
+                    BeginGumballAxisDrag(viewport, sx, sy, mouseRay, state, hit.HandleIndex, hit.Kind);
+                    break;
+
+                case CurveStretchHitKind.GumballPlaneXY:
+                case CurveStretchHitKind.GumballPlaneYZ:
+                case CurveStretchHitKind.GumballPlaneXZ:
+                    _snapHelper.BuildCache(_doc, _getTargetObjectId(), _getLivePreviewId());
+                    BeginGumballPlaneDrag(mouseRay, state, hit.HandleIndex, hit.Kind);
                     break;
             }
         }
@@ -234,6 +249,18 @@ public sealed class CurveStretchMouseCallback : MouseCallback
                 case CurveStretchHitKind.TangentArcY:
                 case CurveStretchHitKind.TangentArcZ:
                     UpdateTangentArcDrag(mouseRay, sensitivity);
+                    break;
+
+                case CurveStretchHitKind.GumballAxisX:
+                case CurveStretchHitKind.GumballAxisY:
+                case CurveStretchHitKind.GumballAxisZ:
+                    UpdateGumballAxisDrag(viewport, sx, sy, mouseRay, sensitivity);
+                    break;
+
+                case CurveStretchHitKind.GumballPlaneXY:
+                case CurveStretchHitKind.GumballPlaneYZ:
+                case CurveStretchHitKind.GumballPlaneXZ:
+                    UpdateGumballPlaneDrag(viewport, sx, sy, mouseRay, sensitivity);
                     break;
             }
         }
@@ -310,7 +337,7 @@ public sealed class CurveStretchMouseCallback : MouseCallback
                 state,
                 handleIndex,
                 new Vec3(snap.Point.X, snap.Point.Y, snap.Point.Z));
-            _onStateEdited(snappedState, true, handleIndex, false);
+            _onStateEdited(snappedState, state.CurrentCurve, true, handleIndex, false);
         }
         else
         {
@@ -352,7 +379,7 @@ public sealed class CurveStretchMouseCallback : MouseCallback
             baseState,
             idx,
             new Vec3(newWorldPos.X, newWorldPos.Y, newWorldPos.Z));
-        _onStateEdited(updated, true, idx, false);
+        _onStateEdited(updated, baseState.CurrentCurve, true, idx, false);
     }
 
     private void BeginSlideTriangleDrag(CurveStretchState state, int handleIndex)
@@ -382,7 +409,7 @@ public sealed class CurveStretchMouseCallback : MouseCallback
         var updated = CurveStretchSolver.SlideHandleParameter(prepared, _dragStartState, idx, frac, _dragStartCoreCurve);
         _hasMovedDuringDrag = true;
         _conduit.ActiveDragBadgeText = $"t = {updated.Handles[idx].Parameter:F3}";
-        _onStateEdited(updated, true, idx, false);
+        _onStateEdited(updated, _dragStartState.CurrentCurve, true, idx, false);
     }
 
     private void BeginTangentArrowDrag(
@@ -435,7 +462,7 @@ public sealed class CurveStretchMouseCallback : MouseCallback
             _dragStartState,
             idx,
             new Vec3(nextPos.X, nextPos.Y, nextPos.Z));
-        _onStateEdited(updated, true, idx, false);
+        _onStateEdited(updated, _dragStartState.CurrentCurve, true, idx, false);
     }
 
     private void BeginTangentScaleDrag(
@@ -454,13 +481,15 @@ public sealed class CurveStretchMouseCallback : MouseCallback
         _dragStartHandlePos = origin;
         _dragStartUnitTangent = unitTan;
         _dragStartTangentScale = System.Math.Clamp(h.TangentScale, CurveStretchSolver.MinTangentScale, CurveStretchSolver.MaxTangentScale);
-        _dragStartBaseTangentLen = System.Math.Max(origin.DistanceTo(sqPt), 1e-3);
+        // Use a fixed screen-space reference length so drag sensitivity stays linear as the visual rod elongates/shrinks.
+        double wpp = ConduitPrimitives.EstimateWorldUnitsPerPixel(viewport, origin, _conduit.CharacteristicLength);
+        _dragStartBaseTangentLen = System.Math.Max(wpp * 42.0, 1e-3);
 
         double raw0 = MouseDragPrimitives.TryComputeAxisDragDistance(viewport, sx, sy, mouseRay, origin, unitTan, out double d0)
             ? d0
             : _dragStartBaseTangentLen;
         _scalarTracker.Reset();
-        _scalarTracker.Seed(raw0, _dragStartTangentScale);
+        _scalarTracker.Seed(raw0 / _dragStartBaseTangentLen, _dragStartTangentScale);
 
         _activeDrag = new CurveStretchHitTarget(CurveStretchHitKind.TangentScaleSquare, handleIndex);
         _conduit.ActiveDragTarget = _activeDrag;
@@ -494,7 +523,7 @@ public sealed class CurveStretchMouseCallback : MouseCallback
         _hasMovedDuringDrag = true;
         _conduit.ActiveDragBadgeText = $"Scale {nextScale:F2}x";
         var updated = CurveStretchSolver.WithHandleTangentScale(_dragStartState, idx, nextScale);
-        _onStateEdited(updated, true, idx, true);
+        _onStateEdited(updated, _dragStartState.CurrentCurve, true, idx, true);
     }
 
     private void BeginTangentArcDrag(
@@ -554,7 +583,168 @@ public sealed class CurveStretchMouseCallback : MouseCallback
         _hasMovedDuringDrag = true;
         _conduit.ActiveDragBadgeText = $"Rot {axisName}: {deltaDeg:+0.0;-0.0;0.0}°";
         var updated = CurveStretchSolver.WithHandleTangent(_dragStartState, idx, rotated);
-        _onStateEdited(updated, true, idx, true);
+        _onStateEdited(updated, _dragStartState.CurrentCurve, true, idx, true);
+    }
+
+    private void BeginGumballAxisDrag(
+        RhinoViewport viewport,
+        double sx,
+        double sy,
+        Line mouseRay,
+        CurveStretchState state,
+        int handleIndex,
+        CurveStretchHitKind axisKind)
+    {
+        if (!_conduit.TryGetHandleWorldPose(handleIndex, out Point3d origin, out _))
+            origin = RhinoEdgeSampler.ToPoint3d(state.Handles[handleIndex].Position);
+
+        _dragGumballAxis = axisKind switch
+        {
+            CurveStretchHitKind.GumballAxisX => Vector3d.XAxis,
+            CurveStretchHitKind.GumballAxisY => Vector3d.YAxis,
+            _ => Vector3d.ZAxis
+        };
+
+        _dragStartState = state;
+        _dragStartHandlePos = origin;
+        double d0 = MouseDragPrimitives.TryComputeAxisDragDistance(viewport, sx, sy, mouseRay, origin, _dragGumballAxis, out double dist0)
+            ? dist0
+            : 0.0;
+        _scalarTracker.Reset();
+        _scalarTracker.Seed(d0, 0.0);
+
+        _activeDrag = new CurveStretchHitTarget(axisKind, handleIndex);
+        _conduit.ActiveDragTarget = _activeDrag;
+        _conduit.ActiveDragBadgeText = string.Empty;
+        _conduit.CurrentSnapHit = null;
+        _hasMovedDuringDrag = false;
+        _requestRedraw();
+    }
+
+    private void UpdateGumballAxisDrag(
+        RhinoViewport viewport,
+        double sx,
+        double sy,
+        Line mouseRay,
+        double sensitivity)
+    {
+        if (_dragStartState is null)
+            return;
+
+        double signedDelta;
+        if (_snapHelper.TrySnap(viewport, sx, sy, mouseRay, forceCurveSnap: false, out StretchSnapHit snapHit))
+        {
+            // Project scene snap point onto the 1D Gumball axis for exact axis-aligned snapping.
+            signedDelta = Vector3d.Multiply(snapHit.Point - _dragStartHandlePos, _dragGumballAxis);
+            _conduit.CurrentSnapHit = snapHit;
+        }
+        else
+        {
+            _conduit.CurrentSnapHit = null;
+            if (!MouseDragPrimitives.TryComputeAxisDragDistance(viewport, sx, sy, mouseRay, _dragStartHandlePos, _dragGumballAxis, out double rawDist))
+                return;
+            signedDelta = _scalarTracker.Advance(rawDist, 0.0, sensitivity);
+        }
+
+        Point3d nextPos = _dragStartHandlePos + _dragGumballAxis * signedDelta;
+        if (!nextPos.IsValid)
+            return;
+
+        string axisName = _activeDrag.Kind switch
+        {
+            CurveStretchHitKind.GumballAxisX => "X",
+            CurveStretchHitKind.GumballAxisY => "Y",
+            _ => "Z"
+        };
+
+        int idx = _activeDrag.HandleIndex;
+        _hasMovedDuringDrag = true;
+        _conduit.ActiveDragBadgeText = $"Δ{axisName}: {signedDelta:+0.00;-0.00;0.00}";
+        var updated = CurveStretchSolver.WithHandlePosition(
+            _dragStartState,
+            idx,
+            new Vec3(nextPos.X, nextPos.Y, nextPos.Z));
+        _onStateEdited(updated, _dragStartState.CurrentCurve, true, idx, false);
+    }
+
+    private void BeginGumballPlaneDrag(
+        Line mouseRay,
+        CurveStretchState state,
+        int handleIndex,
+        CurveStretchHitKind planeKind)
+    {
+        if (!_conduit.TryGetHandleWorldPose(handleIndex, out Point3d origin, out _))
+            origin = RhinoEdgeSampler.ToPoint3d(state.Handles[handleIndex].Position);
+
+        _dragPlane = planeKind switch
+        {
+            CurveStretchHitKind.GumballPlaneXY => new Plane(origin, Vector3d.XAxis, Vector3d.YAxis),
+            CurveStretchHitKind.GumballPlaneYZ => new Plane(origin, Vector3d.YAxis, Vector3d.ZAxis),
+            _ => new Plane(origin, Vector3d.XAxis, Vector3d.ZAxis)
+        };
+
+        _dragStartState = state;
+        _dragStartHandlePos = origin;
+        _dragStartPlaneHit = MouseDragPrimitives.TryIntersectRayPlane(mouseRay, _dragPlane, out Point3d hitPt)
+            ? hitPt
+            : origin;
+
+        _activeDrag = new CurveStretchHitTarget(planeKind, handleIndex);
+        _conduit.ActiveDragTarget = _activeDrag;
+        _conduit.ActiveDragBadgeText = string.Empty;
+        _conduit.CurrentSnapHit = null;
+        _hasMovedDuringDrag = false;
+        _requestRedraw();
+    }
+
+    private void UpdateGumballPlaneDrag(
+        RhinoViewport viewport,
+        double sx,
+        double sy,
+        Line mouseRay,
+        double sensitivity)
+    {
+        if (_dragStartState is null)
+            return;
+
+        Point3d nextPos;
+        if (_snapHelper.TrySnap(viewport, sx, sy, mouseRay, forceCurveSnap: false, out StretchSnapHit snapHit))
+        {
+            // Project scene snap point onto the constrained Gumball plane.
+            nextPos = _dragPlane.ClosestPoint(snapHit.Point);
+            _conduit.CurrentSnapHit = snapHit;
+        }
+        else
+        {
+            _conduit.CurrentSnapHit = null;
+            if (!MouseDragPrimitives.TryIntersectRayPlane(mouseRay, _dragPlane, out Point3d curHit))
+                return;
+
+            Vector3d delta = (curHit - _dragStartPlaneHit) * sensitivity;
+            nextPos = _dragStartHandlePos + delta;
+        }
+
+        if (!nextPos.IsValid)
+            return;
+
+        Vector3d total = nextPos - _dragStartHandlePos;
+        double du = Vector3d.Multiply(total, _dragPlane.XAxis);
+        double dv = Vector3d.Multiply(total, _dragPlane.YAxis);
+        string planeName = _activeDrag.Kind switch
+        {
+            CurveStretchHitKind.GumballPlaneXY => "XY",
+            CurveStretchHitKind.GumballPlaneYZ => "YZ",
+            _ => "XZ"
+        };
+
+        int idx = _activeDrag.HandleIndex;
+        _hasMovedDuringDrag = true;
+        _conduit.ActiveDragBadgeText = $"Δ{planeName}: {du:+0.00;-0.00;0.00}, {dv:+0.00;-0.00;0.00}";
+        var updated = CurveStretchSolver.WithHandlePosition(
+            _dragStartState,
+            idx,
+            new Vec3(nextPos.X, nextPos.Y, nextPos.Z));
+        _onStateEdited(updated, _dragStartState.CurrentCurve, true, idx, false);
     }
 
     private void ApplyAxisOrientationClick(CurveStretchState state, int handleIndex, CurveStretchHitKind axisKind)
@@ -571,7 +761,7 @@ public sealed class CurveStretchMouseCallback : MouseCallback
 
         Vec3 aligned = CurveStretchSolver.OrientTangentAlongAxis(state.Handles[handleIndex].TangentVector, axis, flipIfAligned: true);
         var updated = CurveStretchSolver.WithHandleTangent(state, handleIndex, aligned);
-        _onStateEdited(updated, false, handleIndex, true);
+        _onStateEdited(updated, state.CurrentCurve, false, handleIndex, true);
         _onDragCompleted();
     }
 
@@ -599,7 +789,7 @@ public sealed class CurveStretchMouseCallback : MouseCallback
                 viewport,
                 out int activeTanIdx,
                 out Point3d tanOrigin,
-                out _,
+                out Vector3d unitTan,
                 out Point3d scaleSqPt,
                 out Point3d arrowTipPt,
                 out double arcRadius,
@@ -613,15 +803,44 @@ public sealed class CurveStretchMouseCallback : MouseCallback
             else if (MouseDragPrimitives.TryHitTestSegment(viewport, sx, sy, scaleSqPt, arrowTipPt, 10.0, out double dShaft))
                 Consider(CurveStretchHitKind.TangentArrow, activeTanIdx, dShaft, bonus: 1.5);
 
-            // Axis orientation stubs (exclude inner 35% near origin so handle center remains easy to pick).
+            // Bidirectional dashed axis orientation lines (exclude inner 28% near origin so handle center remains easy to pick).
             HitTestAxisStub(viewport, sx, sy, tanOrigin, Vector3d.XAxis, axisStubLen, CurveStretchHitKind.TangentAxisX, activeTanIdx, Consider);
             HitTestAxisStub(viewport, sx, sy, tanOrigin, Vector3d.YAxis, axisStubLen, CurveStretchHitKind.TangentAxisY, activeTanIdx, Consider);
             HitTestAxisStub(viewport, sx, sy, tanOrigin, Vector3d.ZAxis, axisStubLen, CurveStretchHitKind.TangentAxisZ, activeTanIdx, Consider);
 
-            // Dotted rotation arcs.
-            HitTestRotationArc(viewport, sx, sy, tanOrigin, Vector3d.YAxis, Vector3d.ZAxis, arcRadius, CurveStretchHitKind.TangentArcX, activeTanIdx, Consider);
-            HitTestRotationArc(viewport, sx, sy, tanOrigin, Vector3d.ZAxis, Vector3d.XAxis, arcRadius, CurveStretchHitKind.TangentArcY, activeTanIdx, Consider);
-            HitTestRotationArc(viewport, sx, sy, tanOrigin, Vector3d.XAxis, Vector3d.YAxis, arcRadius, CurveStretchHitKind.TangentArcZ, activeTanIdx, Consider);
+            // 90° dotted quarter-arcs matching ConduitPrimitives / CurveStretchDisplayConduit.TryGetQuarterArcFrame.
+            if (CurveStretchDisplayConduit.TryGetQuarterArcFrame(unitTan, Vector3d.XAxis, Vector3d.YAxis, Vector3d.ZAxis, out Vector3d xU, out Vector3d xV))
+                HitTestQuarterArc(viewport, sx, sy, tanOrigin, xU, xV, arcRadius, CurveStretchHitKind.TangentArcX, activeTanIdx, Consider);
+            if (CurveStretchDisplayConduit.TryGetQuarterArcFrame(unitTan, Vector3d.YAxis, Vector3d.ZAxis, Vector3d.XAxis, out Vector3d yU, out Vector3d yV))
+                HitTestQuarterArc(viewport, sx, sy, tanOrigin, yU, yV, arcRadius, CurveStretchHitKind.TangentArcY, activeTanIdx, Consider);
+            if (CurveStretchDisplayConduit.TryGetQuarterArcFrame(unitTan, Vector3d.ZAxis, Vector3d.XAxis, Vector3d.YAxis, out Vector3d zU, out Vector3d zV))
+                HitTestQuarterArc(viewport, sx, sy, tanOrigin, zU, zV, arcRadius, CurveStretchHitKind.TangentArcZ, activeTanIdx, Consider);
+        }
+
+        else if (_conduit.TryGetActiveGumballGeometry(
+                viewport,
+                out int activeGbIdx,
+                out Point3d gbOrigin,
+                out double gbStart,
+                out double gbTip,
+                out double gbPlaneIn,
+                out double gbPlaneOut))
+        {
+            // Gumball 1D axis arrows (higher priority than plane quads).
+            if (CurveStretchDisplayConduit.IsGumballAxisVisible(viewport, Vector3d.XAxis))
+                HitTestGumballAxis(viewport, sx, sy, gbOrigin, Vector3d.XAxis, gbStart, gbTip, CurveStretchHitKind.GumballAxisX, activeGbIdx, Consider);
+            if (CurveStretchDisplayConduit.IsGumballAxisVisible(viewport, Vector3d.YAxis))
+                HitTestGumballAxis(viewport, sx, sy, gbOrigin, Vector3d.YAxis, gbStart, gbTip, CurveStretchHitKind.GumballAxisY, activeGbIdx, Consider);
+            if (CurveStretchDisplayConduit.IsGumballAxisVisible(viewport, Vector3d.ZAxis))
+                HitTestGumballAxis(viewport, sx, sy, gbOrigin, Vector3d.ZAxis, gbStart, gbTip, CurveStretchHitKind.GumballAxisZ, activeGbIdx, Consider);
+
+            // Gumball 2D plane squares.
+            if (CurveStretchDisplayConduit.IsGumballPlaneVisible(viewport, Vector3d.ZAxis))
+                HitTestGumballPlaneQuad(viewport, sx, sy, gbOrigin, Vector3d.XAxis, Vector3d.YAxis, gbPlaneIn, gbPlaneOut, CurveStretchHitKind.GumballPlaneXY, activeGbIdx, Consider);
+            if (CurveStretchDisplayConduit.IsGumballPlaneVisible(viewport, Vector3d.XAxis))
+                HitTestGumballPlaneQuad(viewport, sx, sy, gbOrigin, Vector3d.YAxis, Vector3d.ZAxis, gbPlaneIn, gbPlaneOut, CurveStretchHitKind.GumballPlaneYZ, activeGbIdx, Consider);
+            if (CurveStretchDisplayConduit.IsGumballPlaneVisible(viewport, Vector3d.YAxis))
+                HitTestGumballPlaneQuad(viewport, sx, sy, gbOrigin, Vector3d.XAxis, Vector3d.ZAxis, gbPlaneIn, gbPlaneOut, CurveStretchHitKind.GumballPlaneXZ, activeGbIdx, Consider);
         }
 
         // 2. All handle points & purple slide triangles.
@@ -660,13 +879,18 @@ public sealed class CurveStretchMouseCallback : MouseCallback
         int handleIdx,
         Action<CurveStretchHitKind, int, double, double> consider)
     {
-        Point3d pStart = origin + axis * (length * 0.38);
-        Point3d pEnd = origin + axis * length;
-        if (MouseDragPrimitives.TryHitTestSegment(viewport, sx, sy, pStart, pEnd, 10.0, out double dSeg))
-            consider(kind, handleIdx, dSeg, 1.0);
+        Point3d posStart = origin + axis * (length * 0.28);
+        Point3d posEnd = origin + axis * length;
+        if (MouseDragPrimitives.TryHitTestSegment(viewport, sx, sy, posStart, posEnd, 10.0, out double dPos))
+            consider(kind, handleIdx, dPos, 1.0);
+
+        Point3d negStart = origin - axis * (length * 0.28);
+        Point3d negEnd = origin - axis * length;
+        if (MouseDragPrimitives.TryHitTestSegment(viewport, sx, sy, negStart, negEnd, 10.0, out double dNeg))
+            consider(kind, handleIdx, dNeg, 1.0);
     }
 
-    private static void HitTestRotationArc(
+    private static void HitTestQuarterArc(
         RhinoViewport viewport,
         double sx,
         double sy,
@@ -678,13 +902,13 @@ public sealed class CurveStretchMouseCallback : MouseCallback
         int handleIdx,
         Action<CurveStretchHitKind, int, double, double> consider)
     {
-        const int segs = 28;
+        const int segs = 12;
         double best = ArcHitRadiusPx;
         Point3d prev = origin + uAxis * radius;
 
         for (int i = 1; i <= segs; i++)
         {
-            double a = (2.0 * System.Math.PI) * i / segs;
+            double a = (0.5 * System.Math.PI) * i / segs;
             Point3d curr = origin + (uAxis * System.Math.Cos(a) + vAxis * System.Math.Sin(a)) * radius;
             if (MouseDragPrimitives.TryHitTestSegment(viewport, sx, sy, prev, curr, best, out double d))
                 best = d;
@@ -693,6 +917,83 @@ public sealed class CurveStretchMouseCallback : MouseCallback
 
         if (best < ArcHitRadiusPx)
             consider(kind, handleIdx, best, 0.5);
+    }
+
+    private static void HitTestGumballAxis(
+        RhinoViewport viewport,
+        double sx,
+        double sy,
+        Point3d origin,
+        Vector3d axis,
+        double startDist,
+        double tipDist,
+        CurveStretchHitKind kind,
+        int handleIdx,
+        Action<CurveStretchHitKind, int, double, double> consider)
+    {
+        Point3d pStart = origin + axis * startDist;
+        Point3d pTip = origin + axis * tipDist;
+        if (MouseDragPrimitives.TryHitTestPoint(viewport, sx, sy, pTip, 13.0, out double dTip))
+            consider(kind, handleIdx, dTip, 2.2);
+        else if (MouseDragPrimitives.TryHitTestSegment(viewport, sx, sy, pStart, pTip, 9.5, out double dSeg))
+            consider(kind, handleIdx, dSeg, 1.4);
+    }
+
+    private static void HitTestGumballPlaneQuad(
+        RhinoViewport viewport,
+        double sx,
+        double sy,
+        Point3d origin,
+        Vector3d uAxis,
+        Vector3d vAxis,
+        double innerDist,
+        double outerDist,
+        CurveStretchHitKind kind,
+        int handleIdx,
+        Action<CurveStretchHitKind, int, double, double> consider)
+    {
+        Point3d p00 = origin + uAxis * innerDist + vAxis * innerDist;
+        Point3d p10 = origin + uAxis * outerDist + vAxis * innerDist;
+        Point3d p11 = origin + uAxis * outerDist + vAxis * outerDist;
+        Point3d p01 = origin + uAxis * innerDist + vAxis * outerDist;
+
+        if (!MouseDragPrimitives.IsInFrontOfCamera(viewport, p00) ||
+            !MouseDragPrimitives.IsInFrontOfCamera(viewport, p10) ||
+            !MouseDragPrimitives.IsInFrontOfCamera(viewport, p11) ||
+            !MouseDragPrimitives.IsInFrontOfCamera(viewport, p01))
+        {
+            return;
+        }
+
+        Point2d c0 = viewport.WorldToClient(p00);
+        Point2d c1 = viewport.WorldToClient(p10);
+        Point2d c2 = viewport.WorldToClient(p11);
+        Point2d c3 = viewport.WorldToClient(p01);
+        if (!c0.IsValid || !c1.IsValid || !c2.IsValid || !c3.IsValid)
+            return;
+
+        if (IsPointInsideConvexQuad2D(sx, sy, c0, c1, c2, c3))
+        {
+            double cx = 0.25 * (c0.X + c1.X + c2.X + c3.X);
+            double cy = 0.25 * (c0.Y + c1.Y + c2.Y + c3.Y);
+            double dCenter = MouseDragPrimitives.Dist2D(sx - cx, sy - cy);
+            consider(kind, handleIdx, System.Math.Min(dCenter, 6.0), 0.5);
+        }
+    }
+
+    private static bool IsPointInsideConvexQuad2D(double px, double py, Point2d a, Point2d b, Point2d c, Point2d d)
+    {
+        static double Cross(Point2d u, Point2d v, double x, double y) =>
+            (v.X - u.X) * (y - u.Y) - (v.Y - u.Y) * (x - u.X);
+
+        double s0 = Cross(a, b, px, py);
+        double s1 = Cross(b, c, px, py);
+        double s2 = Cross(c, d, px, py);
+        double s3 = Cross(d, a, px, py);
+
+        bool hasNeg = s0 < 0 || s1 < 0 || s2 < 0 || s3 < 0;
+        bool hasPos = s0 > 0 || s1 > 0 || s2 > 0 || s3 > 0;
+        return !(hasNeg && hasPos);
     }
 
     private static bool TryComputePlaneAngleDeg(Line mouseRay, Plane plane, out double angleDeg)

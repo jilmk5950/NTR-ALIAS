@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using Eto.Forms;
 using FreeformBlend.Core.Math;
+using FreeformBlend.Core.Models;
 using FreeformBlend.Core.Stretch;
 using FreeformBlend.Rhino.Geometry;
 using FreeformBlend.Rhino.Shared;
@@ -50,6 +51,7 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
     private CurveStretchState _state;
     private CurveStretchPreferences _prefs;
     private CurveStretchRhinoOutput? _currentOutput;
+    private BSplineCurveData? _activeDragBaseCurve;
     private int _lastPriorityHandleIndex = -1;
     private bool _lastPriorityIsTangent;
     private bool _isInInteractiveDrag;
@@ -187,17 +189,10 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
 
         _state = _state with { ParameterMode = mode };
         _prefs = _prefs with { ParameterMode = mode };
+        _conduit.State = _state;
         _undoStack.Push(_state);
-        Recompute(syncLiveDocument: true);
-
-        // If switching to Floating immediately improves interior parameters, commit them onto state.
-        if (mode == CurveStretchParameterMode.Floating && _currentOutput?.CoreResult is { Success: true } cr)
-        {
-            _state = CurveStretchSolver.CommitEffectiveParameters(_state, cr.EffectiveParameters);
-            _conduit.State = _state;
-        }
-
         SyncFullDialogState();
+        _doc.Views.Redraw();
     }
 
     private void OnAddHandleRequested()
@@ -205,27 +200,28 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
         if (_closed || _isCommitting || _solveService.Prepared is null)
             return;
 
-        var curCurve = _currentOutput?.CoreResult?.Curve ?? _solveService.Prepared.OriginalCurve;
-        if (!CurveStretchSolver.TryAddHandle(_solveService.Prepared, _state, curCurve, out var next))
+        if (!CurveStretchSolver.TryAddHandle(_solveService.Prepared, _state, out var next))
             return;
 
         _state = next;
+        _activeDragBaseCurve = null;
         _undoStack.Push(_state);
-        Recompute(syncLiveDocument: true);
+        Recompute(syncLiveDocument: true, baseCurve: _state.CurrentCurve);
         SyncFullDialogState();
     }
 
     private void OnRemoveHandleRequested()
     {
-        if (_closed || _isCommitting)
+        if (_closed || _isCommitting || _solveService.Prepared is null)
             return;
 
-        if (!CurveStretchSolver.TryRemoveHandle(_state, out var next))
+        if (!CurveStretchSolver.TryRemoveHandle(_solveService.Prepared, _state, out var next))
             return;
 
         _state = next;
+        _activeDragBaseCurve = null;
         _undoStack.Push(_state);
-        Recompute(syncLiveDocument: true);
+        Recompute(syncLiveDocument: true, baseCurve: _state.CurrentCurve);
         SyncFullDialogState();
     }
 
@@ -245,16 +241,15 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
         if (_closed || _isCommitting || _solveService.Prepared is null)
             return;
 
-        var curCurve = _currentOutput?.CoreResult?.Curve ?? _solveService.Prepared.OriginalCurve;
         _state = CurveStretchSolver.SlideHandleParameter(
             _solveService.Prepared,
             _state,
             _state.ActiveHandleIndex,
-            targetU,
-            curCurve);
+            targetU);
 
+        _activeDragBaseCurve = null;
         _undoStack.Push(_state);
-        Recompute(syncLiveDocument: true);
+        Recompute(syncLiveDocument: true, baseCurve: _state.CurrentCurve);
         SyncFullDialogState();
     }
 
@@ -263,17 +258,16 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
         if (_closed || _isCommitting || _solveService.Prepared is null || _state.ActiveHandle is null)
             return;
 
-        var curCurve = _currentOutput?.CoreResult?.Curve ?? _solveService.Prepared.OriginalCurve;
         bool nextEnabled = !_state.ActiveHandle.TangentEnabled;
         _state = CurveStretchSolver.SetHandleTangentEnabled(
             _solveService.Prepared,
             _state,
-            curCurve,
             _state.ActiveHandleIndex,
             nextEnabled);
 
+        _activeDragBaseCurve = null;
         _undoStack.Push(_state);
-        Recompute(syncLiveDocument: true);
+        Recompute(syncLiveDocument: true, baseCurve: _state.CurrentCurve);
         SyncFullDialogState();
     }
 
@@ -297,15 +291,16 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
         _state = _state with { Handles = list };
         _lastPriorityHandleIndex = _state.ActiveHandleIndex;
         _lastPriorityIsTangent = true;
-        _undoStack.Push(_state);
-        Recompute(syncLiveDocument: true);
-        SyncFullDialogState();
+        SolveAndCommitDiscreteEdit();
     }
 
     private void OnDialogTangentScaleChanged(double scale, bool isDragging)
     {
         if (_closed || _isCommitting || _state.ActiveHandle is not { TangentEnabled: true })
             return;
+
+        if (isDragging && !_isInInteractiveDrag)
+            _activeDragBaseCurve = _state.CurrentCurve;
 
         _state = CurveStretchSolver.WithHandleTangentScale(_state, _state.ActiveHandleIndex, scale);
         _lastPriorityHandleIndex = _state.ActiveHandleIndex;
@@ -321,9 +316,7 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
             _isInInteractiveDrag = false;
             _pendingReleaseRecompute = false;
             SyncHiddenIds(hideLivePreview: false);
-            _undoStack.Push(_state);
-            Recompute(syncLiveDocument: true);
-            SyncFullDialogState();
+            SolveAndCommitDiscreteEdit();
         }
     }
 
@@ -336,9 +329,7 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
         _state = CurveStretchSolver.WithHandleTangent(_state, _state.ActiveHandleIndex, aligned);
         _lastPriorityHandleIndex = _state.ActiveHandleIndex;
         _lastPriorityIsTangent = true;
-        _undoStack.Push(_state);
-        Recompute(syncLiveDocument: true);
-        SyncFullDialogState();
+        SolveAndCommitDiscreteEdit();
     }
 
     private void OnFlipTangentRequested()
@@ -349,8 +340,20 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
         _state = CurveStretchSolver.WithHandleTangent(_state, _state.ActiveHandleIndex, -active.TangentVector);
         _lastPriorityHandleIndex = _state.ActiveHandleIndex;
         _lastPriorityIsTangent = true;
+        SolveAndCommitDiscreteEdit();
+    }
+
+    private void SolveAndCommitDiscreteEdit()
+    {
+        var baseCurve = _state.CurrentCurve;
+        _activeDragBaseCurve = null;
+        Recompute(syncLiveDocument: true, baseCurve: baseCurve);
+        if (_solveService.Prepared is not null && _currentOutput?.CoreResult is { Success: true } cr)
+        {
+            _state = CurveStretchSolver.CommitSolvedCurve(_solveService.Prepared, _state, cr);
+            _conduit.State = _state;
+        }
         _undoStack.Push(_state);
-        Recompute(syncLiveDocument: true);
         SyncFullDialogState();
     }
 
@@ -382,12 +385,18 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
         }
     }
 
-    private void OnViewportStateEdited(CurveStretchState updated, bool isDragging, int priorityHandleIdx, bool priorityIsTan)
+    private void OnViewportStateEdited(
+        CurveStretchState updated,
+        BSplineCurveData? dragBaseCurve,
+        bool isDragging,
+        int priorityHandleIdx,
+        bool priorityIsTan)
     {
         if (_closed || _isCommitting)
             return;
 
         _state = updated;
+        _activeDragBaseCurve = dragBaseCurve ?? updated.CurrentCurve;
         _lastPriorityHandleIndex = priorityHandleIdx;
         _lastPriorityIsTangent = priorityIsTan;
         _conduit.State = _state;
@@ -416,7 +425,7 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
         _pendingReleaseRecompute = true;
 
         SyncHiddenIds(hideLivePreview: true);
-        Recompute(syncLiveDocument: false);
+        Recompute(syncLiveDocument: false, baseCurve: _activeDragBaseCurve ?? _state.CurrentCurve);
 
         if (fromViewport)
             _dialog.SyncDragValuesOnly(_state, _currentOutput);
@@ -428,20 +437,21 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
             return;
 
         bool wasDragging = _isInInteractiveDrag;
+        var baseCurve = _activeDragBaseCurve ?? _state.CurrentCurve;
         _isInInteractiveDrag = false;
+        _activeDragBaseCurve = null;
         SyncHiddenIds(hideLivePreview: false);
 
-        if (_pendingReleaseRecompute || wasDragging)
+        if (_pendingReleaseRecompute || wasDragging || baseCurve is not null)
         {
             _pendingReleaseRecompute = false;
-            Recompute(syncLiveDocument: true);
+            Recompute(syncLiveDocument: true, baseCurve: baseCurve);
         }
 
-        // Persist Floating interior parameter updates back onto the handles cleanly on release.
-        if (_state.ParameterMode == CurveStretchParameterMode.Floating &&
-            _currentOutput?.CoreResult is { Success: true } cr)
+        // Commit solved curve and Floating interior parameters onto live state.
+        if (_solveService.Prepared is not null && _currentOutput?.CoreResult is { Success: true } cr)
         {
-            _state = CurveStretchSolver.CommitEffectiveParameters(_state, cr.EffectiveParameters);
+            _state = CurveStretchSolver.CommitSolvedCurve(_solveService.Prepared, _state, cr);
             _conduit.State = _state;
         }
 
@@ -456,10 +466,11 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
             return;
 
         _pendingReleaseRecompute = false;
+        _activeDragBaseCurve = null;
         _state = prev;
         _prefs = _prefs with { ParameterMode = _state.ParameterMode };
         _conduit.State = _state;
-        Recompute(syncLiveDocument: true);
+        Recompute(syncLiveDocument: true, baseCurve: _state.CurrentCurve);
         SyncFullDialogState();
     }
 
@@ -469,10 +480,11 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
             return;
 
         _pendingReleaseRecompute = false;
+        _activeDragBaseCurve = null;
         _state = next;
         _prefs = _prefs with { ParameterMode = _state.ParameterMode };
         _conduit.State = _state;
-        Recompute(syncLiveDocument: true);
+        Recompute(syncLiveDocument: true, baseCurve: _state.CurrentCurve);
         SyncFullDialogState();
     }
 
@@ -482,12 +494,13 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
             return;
 
         _pendingReleaseRecompute = false;
+        _activeDragBaseCurve = null;
         _state = CurveStretchSolver.CreateInitialState(_solveService.Prepared, _state.ParameterMode);
         _lastPriorityHandleIndex = -1;
         _lastPriorityIsTangent = false;
         _conduit.State = _state;
         _undoStack.Push(_state);
-        Recompute(syncLiveDocument: true);
+        Recompute(syncLiveDocument: true, baseCurve: _state.CurrentCurve);
         SyncFullDialogState();
     }
 
@@ -497,13 +510,14 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
         _dialog.SyncState(_state, _prefs, maxHandles, _currentOutput, _undoStack.CanUndo, _undoStack.CanRedo);
     }
 
-    private void Recompute(bool syncLiveDocument)
+    private void Recompute(bool syncLiveDocument, BSplineCurveData? baseCurve = null)
     {
         _currentOutput?.Dispose();
         _currentOutput = null;
 
         bool solved = _solveService.TrySolve(
             _state,
+            baseCurve ?? _state.CurrentCurve,
             computeComb: _prefs.ShowCurvatureComb,
             combDensity: _prefs.CombDensity,
             priorityHandleIndex: _lastPriorityHandleIndex,
@@ -725,6 +739,7 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
         _conduit.HasLiveDocumentObject = false;
         _conduit.HiddenOriginalObjectId = Guid.Empty;
         _conduit.HiddenLivePreviewId = Guid.Empty;
+        _conduit.Dispose();
 
         if (!_documentClosing)
         {

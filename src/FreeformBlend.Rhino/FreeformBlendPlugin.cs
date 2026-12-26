@@ -874,7 +874,7 @@ public sealed class FreeformBlendPlugin : PlugIn
             ParameterMode = (CurveStretchParameterMode)System.Math.Clamp(
                 Settings.GetInteger("CurveStretchPref.ParameterMode", (int)CurveStretchParameterMode.Locked), 0, 1),
             KeepOriginals = Settings.GetBool("CurveStretchPref.KeepOriginals", false),
-            ShowControlPolygon = Settings.GetBool("CurveStretchPref.ShowControlPolygon", false),
+            ShowControlPolygon = Settings.GetBool("CurveStretchPref.ShowControlPolygonV2", true),
             ProxyDisplay = Settings.GetBool("CurveStretchPref.ProxyDisplay", true),
             ShowCurvatureComb = Settings.GetBool("CurveStretchPref.ShowCurvatureComb", false),
             CombScale = System.Math.Clamp(Settings.GetDouble("CurveStretchPref.CombScale", 1.0), 0.05, 20.0),
@@ -893,7 +893,7 @@ public sealed class FreeformBlendPlugin : PlugIn
 
         Settings.SetInteger("CurveStretchPref.ParameterMode", (int)p.ParameterMode);
         Settings.SetBool("CurveStretchPref.KeepOriginals", p.KeepOriginals);
-        Settings.SetBool("CurveStretchPref.ShowControlPolygon", p.ShowControlPolygon);
+        Settings.SetBool("CurveStretchPref.ShowControlPolygonV2", p.ShowControlPolygon);
         Settings.SetBool("CurveStretchPref.ProxyDisplay", p.ProxyDisplay);
         Settings.SetBool("CurveStretchPref.ShowCurvatureComb", p.ShowCurvatureComb);
         Settings.SetDouble("CurveStretchPref.CombScale", System.Math.Clamp(p.CombScale, 0.05, 20.0));

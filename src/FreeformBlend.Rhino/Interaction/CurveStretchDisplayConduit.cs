@@ -26,7 +26,13 @@ public enum CurveStretchHitKind
     TangentArcZ = 7,
     TangentAxisX = 8,
     TangentAxisY = 9,
-    TangentAxisZ = 10
+    TangentAxisZ = 10,
+    GumballAxisX = 11,
+    GumballAxisY = 12,
+    GumballAxisZ = 13,
+    GumballPlaneXY = 14,
+    GumballPlaneYZ = 15,
+    GumballPlaneXZ = 16
 }
 
 public readonly record struct CurveStretchHitTarget(CurveStretchHitKind Kind, int HandleIndex)
@@ -46,7 +52,7 @@ public readonly record struct CurveStretchHitTarget(CurveStretchHitKind Kind, in
 ///   X/Y/Z Dotted Rotation Arcs, X/Y/Z Axis Orientation Lines) plus compact lock indicators on other tangent-locked handles
 /// - Rhino-style OSnap / Curve Snap reticle and badge during handle dragging
 /// </summary>
-public sealed class CurveStretchDisplayConduit : DisplayConduit
+public sealed class CurveStretchDisplayConduit : DisplayConduit, IDisposable
 {
     public static readonly Color PreviewCurveColor = Color.FromArgb(48, 215, 250);
     public static readonly Color ProxyCurveColor = Color.FromArgb(72, 208, 122);
@@ -54,20 +60,56 @@ public sealed class CurveStretchDisplayConduit : DisplayConduit
     public static readonly Color HandleActiveColor = Color.White;
     public static readonly Color SlideTriangleColor = Color.FromArgb(204, 86, 240);
     public static readonly Color LockedTangentStubColor = Color.FromArgb(65, 210, 195);
-    public static readonly Color TangentArrowColor = Color.FromArgb(28, 130, 255);
-    public static readonly Color TangentScaleColor = Color.FromArgb(75, 232, 150);
+    public static readonly Color TangentArrowColor = Color.FromArgb(65, 215, 245);
+    public static readonly Color TangentScaleColor = Color.FromArgb(65, 215, 245);
     public static readonly Color AxisXColor = Color.FromArgb(235, 68, 62);
     public static readonly Color AxisYColor = Color.FromArgb(62, 212, 92);
     public static readonly Color AxisZColor = Color.FromArgb(68, 145, 255);
     public static readonly Color CombSpikeColor = Color.FromArgb(40, 220, 245);
     public static readonly Color CombEnvelopeColor = Color.FromArgb(155, 244, 255);
 
-    private const double TangentShaftPixels = 72.0;
-    private const double TangentScaleSquarePixels = 44.0;
+    private const double BaseTangentShaftPixels = 68.0;
     private const double TangentArcRadiusPixels = 46.0;
-    private const double TangentAxisStubPixels = 34.0;
+    private const double TangentAxisStubPixels = 40.0;
+    private const double GumballAxisStartPixels = 12.0;
+    private const double GumballAxisTipPixels = 56.0;
+    private const double GumballPlaneInnerPixels = 17.0;
+    private const double GumballPlaneOuterPixels = 31.0;
     private const double SlideTriangleOffsetPixels = 16.0;
     private const double SlideTriangleSizePixels = 9.0;
+
+    private readonly DisplayMaterial _planeXyMaterial;
+    private readonly DisplayMaterial _planeYzMaterial;
+    private readonly DisplayMaterial _planeXzMaterial;
+    private readonly DisplayMaterial _planeHighlightMaterial;
+    private bool _disposed;
+
+    public CurveStretchDisplayConduit()
+    {
+        _planeXyMaterial = CreatePlaneQuadMaterial(AxisZColor, 0.72);
+        _planeYzMaterial = CreatePlaneQuadMaterial(AxisXColor, 0.72);
+        _planeXzMaterial = CreatePlaneQuadMaterial(AxisYColor, 0.72);
+        _planeHighlightMaterial = CreatePlaneQuadMaterial(ConduitPrimitives.HighlightGoldColor, 0.48);
+    }
+
+    private static DisplayMaterial CreatePlaneQuadMaterial(Color color, double transparency) => new(color, transparency)
+    {
+        Specular = Color.White,
+        Shine = 0.1,
+        IsTwoSided = true
+    };
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        Enabled = false;
+        _planeXyMaterial.Dispose();
+        _planeYzMaterial.Dispose();
+        _planeXzMaterial.Dispose();
+        _planeHighlightMaterial.Dispose();
+    }
 
     public CurveStretchState? State { get; set; }
     public CurveStretchRhinoOutput? Output { get; set; }
@@ -79,7 +121,7 @@ public sealed class CurveStretchDisplayConduit : DisplayConduit
     public Guid HiddenLivePreviewId { get; set; } = Guid.Empty;
     public bool HasLiveDocumentObject { get; set; }
 
-    public bool ShowControlPolygon { get; set; }
+    public bool ShowControlPolygon { get; set; } = true;
     public bool ProxyDisplay { get; set; } = true;
     public bool ShowCurvatureComb { get; set; }
     public double CombScale { get; set; } = 1.0;
@@ -228,11 +270,109 @@ public sealed class CurveStretchDisplayConduit : DisplayConduit
         if (!double.IsFinite(wpp) || wpp <= 1e-8)
             wpp = System.Math.Max(CharacteristicLength * 0.005, 1e-3);
 
-        scaleSquarePt = origin + unitTangent * (wpp * TangentScaleSquarePixels);
-        arrowTipPt = origin + unitTangent * (wpp * TangentShaftPixels);
+        double visualScale = System.Math.Clamp(active.TangentScale, 0.35, 2.5);
+        double shaftPx = System.Math.Clamp(BaseTangentShaftPixels * visualScale, 32.0, 150.0);
+        double squarePx = System.Math.Clamp(shaftPx * 0.56, 18.0, 92.0);
+
+        scaleSquarePt = origin + unitTangent * (wpp * squarePx);
+        arrowTipPt = origin + unitTangent * (wpp * shaftPx);
         arcRadius = wpp * TangentArcRadiusPixels;
         axisStubLen = wpp * TangentAxisStubPixels;
         return origin.IsValid && arrowTipPt.IsValid;
+    }
+
+    /// <summary>
+    /// Computes an orthonormal [start, end] quarter-arc frame in the plane perpendicular to <paramref name="rotAxis"/>
+    /// starting along the projection of <paramref name="unitTan"/> so the 90° dotted rotation arc follows the tangent.
+    /// Shared by drawing and mouse hit-testing.
+    /// </summary>
+    public static bool TryGetQuarterArcFrame(
+        Vector3d unitTan,
+        Vector3d rotAxis,
+        Vector3d fallbackU,
+        Vector3d fallbackV,
+        out Vector3d arcStartU,
+        out Vector3d arcEndV)
+    {
+        Vector3d axis = rotAxis;
+        if (!axis.Unitize())
+        {
+            arcStartU = fallbackU;
+            arcEndV = fallbackV;
+            return false;
+        }
+
+        Vector3d proj = unitTan - axis * Vector3d.Multiply(unitTan, axis);
+        if (proj.Length > 0.08 && proj.Unitize())
+        {
+            arcStartU = proj;
+            arcEndV = Vector3d.CrossProduct(axis, arcStartU);
+            if (arcEndV.Unitize())
+                return true;
+        }
+
+        arcStartU = fallbackU;
+        arcEndV = fallbackV;
+        return arcStartU.Unitize() && arcEndV.Unitize();
+    }
+
+    /// <summary>
+    /// Computes shared 3D geometry of the Rhino-style Gumball (X/Y/Z axis arrows + XY/YZ/XZ plane quads)
+    /// on the active handle whenever Tangent Manipulator is off.
+    /// </summary>
+    public bool TryGetActiveGumballGeometry(
+        RhinoViewport viewport,
+        out int activeHandleIndex,
+        out Point3d origin,
+        out double axisStartDist,
+        out double axisTipDist,
+        out double planeInnerDist,
+        out double planeOuterDist)
+    {
+        activeHandleIndex = -1;
+        origin = Point3d.Unset;
+        axisStartDist = 0.0;
+        axisTipDist = 0.0;
+        planeInnerDist = 0.0;
+        planeOuterDist = 0.0;
+
+        if (State is not { } state || state.ActiveHandle is not { TangentEnabled: false })
+            return false;
+
+        activeHandleIndex = state.ActiveHandleIndex;
+        if (!TryGetHandleWorldPose(activeHandleIndex, out origin, out _))
+            return false;
+
+        if (!ConduitPrimitives.IsPointInFrontOfNearPlane(viewport, origin))
+            return false;
+
+        double wpp = ConduitPrimitives.EstimateWorldUnitsPerPixel(viewport, origin, CharacteristicLength);
+        if (!double.IsFinite(wpp) || wpp <= 1e-8)
+            wpp = System.Math.Max(CharacteristicLength * 0.005, 1e-3);
+
+        axisStartDist = wpp * GumballAxisStartPixels;
+        axisTipDist = wpp * GumballAxisTipPixels;
+        planeInnerDist = wpp * GumballPlaneInnerPixels;
+        planeOuterDist = wpp * GumballPlaneOuterPixels;
+        return origin.IsValid;
+    }
+
+    /// <summary>Hides any Gumball axis pointing nearly straight into/out of the camera (e.g. Z in Top view).</summary>
+    public static bool IsGumballAxisVisible(RhinoViewport viewport, Vector3d unitAxis)
+    {
+        Vector3d camDir = viewport.CameraDirection;
+        if (!camDir.IsValid || !camDir.Unitize())
+            return true;
+        return System.Math.Abs(Vector3d.Multiply(camDir, unitAxis)) <= 0.95;
+    }
+
+    /// <summary>Hides any Gumball plane square that is nearly edge-on to the camera.</summary>
+    public static bool IsGumballPlaneVisible(RhinoViewport viewport, Vector3d unitPlaneNormal)
+    {
+        Vector3d camDir = viewport.CameraDirection;
+        if (!camDir.IsValid || !camDir.Unitize())
+            return true;
+        return System.Math.Abs(Vector3d.Multiply(camDir, unitPlaneNormal)) >= 0.18;
     }
 
     protected override void ObjectCulling(CullObjectEventArgs e)
@@ -375,7 +515,7 @@ public sealed class CurveStretchDisplayConduit : DisplayConduit
             if (State is not { Handles.Count: > 0 } state)
                 return;
 
-            // 2. Active handle 3D Tangent Manipulator (drawn behind handle markers so the center dot stays crisp).
+            // 2. Active handle 3D manipulator: Tangent Manipulator when Tangent On, Rhino-style Gumball when Tangent Off.
             if (TryGetActiveTangentManipulatorGeometry(
                     viewport,
                     out int activeTanIdx,
@@ -396,6 +536,25 @@ public sealed class CurveStretchDisplayConduit : DisplayConduit
                     arrowTipPt,
                     arcRadius,
                     axisStubLen);
+            }
+            else if (TryGetActiveGumballGeometry(
+                    viewport,
+                    out int activeGbIdx,
+                    out Point3d gbOrigin,
+                    out double gbStart,
+                    out double gbTip,
+                    out double gbPlaneIn,
+                    out double gbPlaneOut))
+            {
+                DrawGumballManipulator(
+                    display,
+                    viewport,
+                    activeGbIdx,
+                    gbOrigin,
+                    gbStart,
+                    gbTip,
+                    gbPlaneIn,
+                    gbPlaneOut);
             }
 
             // 3. All control handles + purple slide triangles + inactive tangent-lock indicators.
@@ -466,6 +625,110 @@ public sealed class CurveStretchDisplayConduit : DisplayConduit
         }
     }
 
+    private void DrawGumballManipulator(
+        DisplayPipeline display,
+        RhinoViewport viewport,
+        int handleIndex,
+        Point3d origin,
+        double axisStart,
+        double axisTip,
+        double planeInner,
+        double planeOuter)
+    {
+        // A. Planar drag squares (XY = Blue, YZ = Red, XZ = Green), hidden when nearly edge-on.
+        if (IsGumballPlaneVisible(viewport, Vector3d.ZAxis))
+        {
+            DrawGumballPlaneQuad(
+                display, origin, Vector3d.XAxis, Vector3d.YAxis, planeInner, planeOuter,
+                AxisZColor, _planeXyMaterial,
+                IsHighlighted(new CurveStretchHitTarget(CurveStretchHitKind.GumballPlaneXY, handleIndex)));
+        }
+        if (IsGumballPlaneVisible(viewport, Vector3d.XAxis))
+        {
+            DrawGumballPlaneQuad(
+                display, origin, Vector3d.YAxis, Vector3d.ZAxis, planeInner, planeOuter,
+                AxisXColor, _planeYzMaterial,
+                IsHighlighted(new CurveStretchHitTarget(CurveStretchHitKind.GumballPlaneYZ, handleIndex)));
+        }
+        if (IsGumballPlaneVisible(viewport, Vector3d.YAxis))
+        {
+            DrawGumballPlaneQuad(
+                display, origin, Vector3d.XAxis, Vector3d.ZAxis, planeInner, planeOuter,
+                AxisYColor, _planeXzMaterial,
+                IsHighlighted(new CurveStretchHitTarget(CurveStretchHitKind.GumballPlaneXZ, handleIndex)));
+        }
+
+        // B. 1D Axis translation arrows (X = Red, Y = Green, Z = Blue), hidden when nearly head-on.
+        if (IsGumballAxisVisible(viewport, Vector3d.XAxis))
+        {
+            DrawGumballAxisArrow(
+                display, viewport, origin, Vector3d.XAxis, axisStart, axisTip, AxisXColor,
+                IsHighlighted(new CurveStretchHitTarget(CurveStretchHitKind.GumballAxisX, handleIndex)));
+        }
+        if (IsGumballAxisVisible(viewport, Vector3d.YAxis))
+        {
+            DrawGumballAxisArrow(
+                display, viewport, origin, Vector3d.YAxis, axisStart, axisTip, AxisYColor,
+                IsHighlighted(new CurveStretchHitTarget(CurveStretchHitKind.GumballAxisY, handleIndex)));
+        }
+        if (IsGumballAxisVisible(viewport, Vector3d.ZAxis))
+        {
+            DrawGumballAxisArrow(
+                display, viewport, origin, Vector3d.ZAxis, axisStart, axisTip, AxisZColor,
+                IsHighlighted(new CurveStretchHitTarget(CurveStretchHitKind.GumballAxisZ, handleIndex)));
+        }
+    }
+
+    private void DrawGumballPlaneQuad(
+        DisplayPipeline display,
+        Point3d origin,
+        Vector3d uAxis,
+        Vector3d vAxis,
+        double innerDist,
+        double outerDist,
+        Color borderColor,
+        DisplayMaterial baseMaterial,
+        bool highlighted)
+    {
+        Point3d p00 = origin + uAxis * innerDist + vAxis * innerDist;
+        Point3d p10 = origin + uAxis * outerDist + vAxis * innerDist;
+        Point3d p11 = origin + uAxis * outerDist + vAxis * outerDist;
+        Point3d p01 = origin + uAxis * innerDist + vAxis * outerDist;
+
+        using var mesh = new Mesh();
+        mesh.Vertices.Add(p00);
+        mesh.Vertices.Add(p10);
+        mesh.Vertices.Add(p11);
+        mesh.Vertices.Add(p01);
+        mesh.Faces.AddFace(0, 1, 2, 3);
+        mesh.Normals.ComputeNormals();
+
+        display.DrawMeshShaded(mesh, highlighted ? _planeHighlightMaterial : baseMaterial);
+
+        Color edgeColor = highlighted ? Color.White : borderColor;
+        int thickness = highlighted ? 2 : 1;
+        display.DrawPolyline([p00, p10, p11, p01, p00], edgeColor, thickness);
+    }
+
+    private static void DrawGumballAxisArrow(
+        DisplayPipeline display,
+        RhinoViewport viewport,
+        Point3d origin,
+        Vector3d axis,
+        double startDist,
+        double tipDist,
+        Color baseColor,
+        bool highlighted)
+    {
+        Point3d pStart = origin + axis * startDist;
+        Point3d pTip = origin + axis * tipDist;
+        Color color = highlighted ? ConduitPrimitives.HighlightGoldColor : baseColor;
+
+        display.DrawLine(pStart, pTip, color, highlighted ? 3 : 2);
+        if (ConduitPrimitives.IsPointInFrontOfNearPlane(viewport, pTip))
+            display.DrawArrowHead(pTip, axis, color, highlighted ? 16.0 : 13.0, 0.0);
+    }
+
     private void DrawTangentManipulator(
         DisplayPipeline display,
         RhinoViewport viewport,
@@ -477,25 +740,34 @@ public sealed class CurveStretchDisplayConduit : DisplayConduit
         double arcRadius,
         double axisStubLen)
     {
-        // A. X / Y / Z Dotted Rotation Arcs (orthogonal planes around World X, Y, Z).
-        DrawDottedRotationArc(
-            display, origin, Vector3d.XAxis, Vector3d.YAxis, Vector3d.ZAxis, arcRadius,
-            AxisXColor, IsHighlighted(new CurveStretchHitTarget(CurveStretchHitKind.TangentArcX, handleIndex)));
-        DrawDottedRotationArc(
-            display, origin, Vector3d.YAxis, Vector3d.ZAxis, Vector3d.XAxis, arcRadius,
-            AxisYColor, IsHighlighted(new CurveStretchHitTarget(CurveStretchHitKind.TangentArcY, handleIndex)));
-        DrawDottedRotationArc(
-            display, origin, Vector3d.ZAxis, Vector3d.XAxis, Vector3d.YAxis, arcRadius,
-            AxisZColor, IsHighlighted(new CurveStretchHitTarget(CurveStretchHitKind.TangentArcZ, handleIndex)));
+        // A. X / Y / Z 90° Dotted Quarter-Arcs (Alias-style, white when active/hovered and following tangent).
+        if (TryGetQuarterArcFrame(unitTan, Vector3d.XAxis, Vector3d.YAxis, Vector3d.ZAxis, out Vector3d xU, out Vector3d xV))
+        {
+            DrawDottedQuarterArc(
+                display, origin, xU, xV, arcRadius,
+                AxisXColor, IsHighlighted(new CurveStretchHitTarget(CurveStretchHitKind.TangentArcX, handleIndex)));
+        }
+        if (TryGetQuarterArcFrame(unitTan, Vector3d.YAxis, Vector3d.ZAxis, Vector3d.XAxis, out Vector3d yU, out Vector3d yV))
+        {
+            DrawDottedQuarterArc(
+                display, origin, yU, yV, arcRadius,
+                AxisYColor, IsHighlighted(new CurveStretchHitTarget(CurveStretchHitKind.TangentArcY, handleIndex)));
+        }
+        if (TryGetQuarterArcFrame(unitTan, Vector3d.ZAxis, Vector3d.XAxis, Vector3d.YAxis, out Vector3d zU, out Vector3d zV))
+        {
+            DrawDottedQuarterArc(
+                display, origin, zU, zV, arcRadius,
+                AxisZColor, IsHighlighted(new CurveStretchHitTarget(CurveStretchHitKind.TangentArcZ, handleIndex)));
+        }
 
-        // B. X / Y / Z Axis Orientation Lines (click to align tangent along world axis).
-        DrawOrientationAxisStub(
+        // B. Bidirectional Dashed X / Y / Z Axis Orientation Lines (click either side to align tangent along axis).
+        DrawBidirectionalDashedAxis(
             display, viewport, origin, Vector3d.XAxis, axisStubLen, "X", AxisXColor,
             IsHighlighted(new CurveStretchHitTarget(CurveStretchHitKind.TangentAxisX, handleIndex)));
-        DrawOrientationAxisStub(
+        DrawBidirectionalDashedAxis(
             display, viewport, origin, Vector3d.YAxis, axisStubLen, "Y", AxisYColor,
             IsHighlighted(new CurveStretchHitTarget(CurveStretchHitKind.TangentAxisY, handleIndex)));
-        DrawOrientationAxisStub(
+        DrawBidirectionalDashedAxis(
             display, viewport, origin, Vector3d.ZAxis, axisStubLen, "Z", AxisZColor,
             IsHighlighted(new CurveStretchHitTarget(CurveStretchHitKind.TangentAxisZ, handleIndex)));
 
@@ -503,19 +775,19 @@ public sealed class CurveStretchDisplayConduit : DisplayConduit
         bool arrowHi = IsHighlighted(new CurveStretchHitTarget(CurveStretchHitKind.TangentArrow, handleIndex));
         bool scaleHi = IsHighlighted(new CurveStretchHitTarget(CurveStretchHitKind.TangentScaleSquare, handleIndex));
 
-        Color shaftColor = arrowHi ? ConduitPrimitives.HighlightGoldColor : TangentArrowColor;
+        Color shaftColor = arrowHi ? Color.White : TangentArrowColor;
         display.DrawLine(origin, arrowTipPt, shaftColor, arrowHi ? 3 : 2);
         if (ConduitPrimitives.IsPointInFrontOfNearPlane(viewport, arrowTipPt))
         {
             display.DrawArrowHead(
                 arrowTipPt,
                 unitTan,
-                arrowHi ? ConduitPrimitives.HighlightGoldColor : TangentArrowColor,
+                arrowHi ? Color.White : TangentArrowColor,
                 arrowHi ? 16.5 : 13.5,
                 0.0);
         }
 
-        // D. Scale Square (drag to scale tangent magnitude).
+        // D. Scale Square (drag to scale tangent magnitude; rod visually scales with magnitude).
         if (ConduitPrimitives.IsPointInFrontOfNearPlane(viewport, scaleSquarePt))
         {
             Point2d sq2d = viewport.WorldToClient(scaleSquarePt);
@@ -524,8 +796,8 @@ public sealed class CurveStretchDisplayConduit : DisplayConduit
                 int sx = (int)System.Math.Round(sq2d.X);
                 int sy = (int)System.Math.Round(sq2d.Y);
                 int half = scaleHi ? 6 : 5;
-                Color sqBorder = scaleHi ? ConduitPrimitives.HighlightGoldColor : TangentScaleColor;
-                Color sqFill = scaleHi ? Color.FromArgb(235, 255, 225, 95) : Color.FromArgb(220, 42, 165, 108);
+                Color sqBorder = scaleHi ? Color.White : TangentScaleColor;
+                Color sqFill = scaleHi ? Color.FromArgb(235, 255, 240, 140) : Color.FromArgb(215, 30, 145, 175);
                 display.Draw2dRectangle(new Rectangle(sx - half, sy - half, half * 2, half * 2), sqBorder, 2, sqFill);
             }
         }
@@ -554,57 +826,70 @@ public sealed class CurveStretchDisplayConduit : DisplayConduit
         }
     }
 
-    private static void DrawDottedRotationArc(
+    private static void DrawDottedQuarterArc(
         DisplayPipeline display,
         Point3d origin,
-        Vector3d rotAxis,
-        Vector3d uAxis,
-        Vector3d vAxis,
+        Vector3d startU,
+        Vector3d endV,
         double radius,
         Color baseColor,
         bool highlighted)
     {
-        _ = rotAxis;
-        Color color = highlighted ? ConduitPrimitives.HighlightGoldColor : Color.FromArgb(195, baseColor);
+        Color color = highlighted ? Color.White : Color.FromArgb(205, baseColor);
         int thickness = highlighted ? 3 : 2;
-        const int dashCount = 24;
-        double step = (2.0 * System.Math.PI) / dashCount;
+        const int dashCount = 9;
+        double step = (0.5 * System.Math.PI) / dashCount;
 
         for (int i = 0; i < dashCount; i++)
         {
             double a0 = i * step;
             double a1 = a0 + step * 0.52;
-            Point3d p0 = origin + (uAxis * System.Math.Cos(a0) + vAxis * System.Math.Sin(a0)) * radius;
-            Point3d p1 = origin + (uAxis * System.Math.Cos(a1) + vAxis * System.Math.Sin(a1)) * radius;
+            Point3d p0 = origin + (startU * System.Math.Cos(a0) + endV * System.Math.Sin(a0)) * radius;
+            Point3d p1 = origin + (startU * System.Math.Cos(a1) + endV * System.Math.Sin(a1)) * radius;
             display.DrawLine(p0, p1, color, thickness);
         }
     }
 
-    private static void DrawOrientationAxisStub(
+    private static void DrawBidirectionalDashedAxis(
         DisplayPipeline display,
         RhinoViewport viewport,
         Point3d origin,
         Vector3d axis,
-        double length,
+        double halfLength,
         string label,
         Color baseColor,
         bool highlighted)
     {
-        Point3d tip = origin + axis * length;
-        Color color = highlighted ? ConduitPrimitives.HighlightGoldColor : baseColor;
-        display.DrawLine(origin, tip, color, highlighted ? 3 : 2);
-        if (ConduitPrimitives.IsPointInFrontOfNearPlane(viewport, tip))
+        Color color = highlighted ? Color.White : Color.FromArgb(215, baseColor);
+        int thickness = highlighted ? 3 : 1;
+        const int dashesPerSide = 4;
+        double startFrac = 0.24;
+        double span = 1.0 - startFrac;
+
+        for (int sign = -1; sign <= 1; sign += 2)
         {
-            display.DrawPoint(tip, PointStyle.RoundSimple, highlighted ? 5 : 3, color);
+            for (int d = 0; d < dashesPerSide; d++)
+            {
+                double f0 = startFrac + span * (d / (double)dashesPerSide);
+                double f1 = startFrac + span * ((d + 0.58) / (double)dashesPerSide);
+                Point3d p0 = origin + axis * (sign * halfLength * f0);
+                Point3d p1 = origin + axis * (sign * halfLength * f1);
+                display.DrawLine(p0, p1, color, thickness);
+            }
+        }
+
+        Point3d tip = origin + axis * halfLength;
+        if (highlighted && ConduitPrimitives.IsPointInFrontOfNearPlane(viewport, tip))
+        {
             Point2d tip2d = viewport.WorldToClient(tip);
             if (tip2d.IsValid)
             {
                 display.Draw2dText(
                     label,
-                    highlighted ? Color.White : color,
+                    Color.White,
                     new Point2d(tip2d.X + 7.0, tip2d.Y - 7.0),
                     middleJustified: true,
-                    height: highlighted ? 12 : 10);
+                    height: 12);
             }
         }
     }
@@ -649,8 +934,8 @@ public sealed class CurveStretchDisplayConduit : DisplayConduit
         var pA = new System.Drawing.Point((int)System.Math.Round(baseA.X), (int)System.Math.Round(baseA.Y));
         var pB = new System.Drawing.Point((int)System.Math.Round(baseB.X), (int)System.Math.Round(baseB.Y));
 
-        Color c = highlighted ? ConduitPrimitives.HighlightGoldColor : SlideTriangleColor;
-        float w = highlighted ? 2.5f : 1.8f;
+        Color c = highlighted ? Color.White : SlideTriangleColor;
+        float w = highlighted ? 2.4f : 1.8f;
 
         display.Draw2dLine(pTip, pA, Color.FromArgb(190, 20, 16, 28), w + 1.4f);
         display.Draw2dLine(pA, pB, Color.FromArgb(190, 20, 16, 28), w + 1.4f);

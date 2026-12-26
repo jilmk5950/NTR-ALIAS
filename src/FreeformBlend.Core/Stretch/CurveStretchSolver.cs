@@ -7,10 +7,11 @@ namespace FreeformBlend.Core.Stretch;
 
 /// <summary>
 /// Pure-C# Alias 2026-style Curve Edit > Stretch solver for open NURBS curves (single-span, multi-span, rational or non-rational).
-/// Preserves exact degree, knot vector, span count, and rational weights while computing minimum-energy variational
-/// control-point displacements satisfying all handle positions and active per-handle tangent constraints.
-/// Supports both Locked and Floating (interior handle re-parameterization) parameter modes and graceful
-/// weighted least-squares fallback when constraints exceed available CV degrees of freedom.
+/// Uses an incremental live-curve architecture matching Alias reference behavior:
+/// - Each drag solves relative to the drag-start curve snapshot (zero frame-to-frame drift on round-trip drag)
+/// - Committing a drag updates <see cref="CurveStretchState.CurrentCurve"/> and handle anchors
+/// - Sliding purple triangles, +/- Handles uniform redistribution, and Tangent Off preserve exact current curve shape
+/// - Supports Locked and Floating (interior handle re-parameterization with adaptive tangent magnitude) modes
 /// </summary>
 public static class CurveStretchSolver
 {
@@ -22,24 +23,43 @@ public static class CurveStretchSolver
     private const double FirstOrderEnergyWeight = 0.01;
     private const double GoldenRatioConj = 0.6180339887498949;
 
-    // 5-point Gauss-Legendre nodes and weights on [-1, 1] (exact for polynomials up to degree 9).
+    // 7-point Gauss-Legendre nodes and weights on [-1, 1] (exact for polynomials up to degree 13).
     private static readonly double[] GaussNodes =
     [
-        -0.9061798459386640,
-        -0.5384693101056831,
+        -0.9491079123427585,
+        -0.7415311855993945,
+        -0.4058451513773972,
          0.0,
-         0.5384693101056831,
-         0.9061798459386640
+         0.4058451513773972,
+         0.7415311855993945,
+         0.9491079123427585
     ];
 
     private static readonly double[] GaussWeights =
     [
-        0.2369268850561891,
-        0.4786286704993665,
-        0.5688888888888889,
-        0.4786286704993665,
-        0.2369268850561891
+        0.1294849661688697,
+        0.2797053914892766,
+        0.3818300505051189,
+        0.4179591836734694,
+        0.3818300505051189,
+        0.2797053914892766,
+        0.1294849661688697
     ];
+
+    /// <summary>
+    /// Creates a deep immutable clone of a <see cref="BSplineCurveData"/> instance.
+    /// </summary>
+    public static BSplineCurveData CloneCurve(BSplineCurveData src)
+    {
+        ArgumentNullException.ThrowIfNull(src);
+        return new BSplineCurveData
+        {
+            Degree = src.Degree,
+            Knots = (double[])src.Knots.Clone(),
+            ControlPoints = (Vec3[])src.ControlPoints.Clone(),
+            Weights = src.Weights is not null ? (double[])src.Weights.Clone() : null
+        };
+    }
 
     /// <summary>
     /// Precomputes curve domain metadata, arc length, and the exact variational fairing energy matrix E
@@ -65,7 +85,13 @@ public static class CurveStretchSolver
         double chord = Vec3.Distance(originalCurve.ControlPoints[0], originalCurve.ControlPoints[^1]);
         double charLen = System.Math.Max(System.Math.Max(arcLength, chord), 1e-3);
 
-        double[,] energy = AssembleEnergyMatrix(originalCurve, tMin, span, out double energyScale);
+        AssembleAllOrderEnergyMatrices(
+            originalCurve,
+            tMin,
+            span,
+            out double[,] floatingEnergy,
+            out double energyScale,
+            out double[][,] orderEnergies);
 
         return new CurveStretchPreparedCurve
         {
@@ -75,8 +101,9 @@ public static class CurveStretchSolver
             DomainSpan = span,
             ArcLength = arcLength,
             CharacteristicLength = charLen,
-            EnergyMatrix = energy,
-            EnergyScale = energyScale
+            EnergyMatrix = floatingEnergy,
+            EnergyScale = energyScale,
+            OrderEnergyMatrices = orderEnergies
         };
     }
 
@@ -89,155 +116,94 @@ public static class CurveStretchSolver
     {
         ArgumentNullException.ThrowIfNull(prepared);
 
-        prepared.EvaluateOriginal(0.0, out Vec3 p0, out Vec3 d0, out _);
-        prepared.EvaluateOriginal(1.0, out Vec3 p1, out Vec3 d1, out _);
-
-        double len0 = d0.Length > 1e-9 ? d0.Length : prepared.CharacteristicLength;
-        double len1 = d1.Length > 1e-9 ? d1.Length : prepared.CharacteristicLength;
-
-        var handles = new CurveStretchHandle[]
-        {
-            new()
-            {
-                Id = 1,
-                Parameter = 0.0,
-                Position = p0,
-                TangentEnabled = false,
-                TangentVector = d0.Length > 1e-9 ? d0 : Vec3.XAxis * len0,
-                BaseTangentLength = len0
-            },
-            new()
-            {
-                Id = 2,
-                Parameter = 1.0,
-                Position = p1,
-                TangentEnabled = false,
-                TangentVector = d1.Length > 1e-9 ? d1 : Vec3.XAxis * len1,
-                BaseTangentLength = len1
-            }
-        };
+        var liveCurve = CloneCurve(prepared.OriginalCurve);
+        var handles = RedistributeHandlesUniformly(prepared, liveCurve, MinHandles, 1, out int nextId);
 
         return new CurveStretchState
         {
             ParameterMode = parameterMode,
             ActiveHandleIndex = 0,
             Handles = handles,
-            NextHandleId = 3
+            NextHandleId = nextId,
+            CurrentCurve = liveCurve
         };
     }
 
     /// <summary>
-    /// Inserts a new handle at the midpoint of the largest parameter gap between adjacent handles,
-    /// anchored on <paramref name="currentCurve"/> so the curve shape does not jump.
+    /// Increases handle count by 1 (up to Degree + 1) and uniformly redistributes all handles along
+    /// <see cref="CurveStretchState.CurrentCurve"/> at u_k = k / (m - 1) with zero curve shape change,
+    /// clearing stale tangent locks.
     /// </summary>
     public static bool TryAddHandle(
         CurveStretchPreparedCurve prepared,
         CurveStretchState state,
-        BSplineCurveData currentCurve,
         out CurveStretchState nextState)
     {
         ArgumentNullException.ThrowIfNull(prepared);
         ArgumentNullException.ThrowIfNull(state);
-        ArgumentNullException.ThrowIfNull(currentCurve);
 
         nextState = state;
-        if (state.Handles.Count >= prepared.MaxHandles || state.Handles.Count < 2)
+        if (state.Handles.Count >= prepared.MaxHandles || state.Handles.Count < MinHandles)
             return false;
 
-        int bestInsertAfter = 0;
-        double bestGap = -1.0;
-        for (int i = 0; i < state.Handles.Count - 1; i++)
-        {
-            double gap = state.Handles[i + 1].Parameter - state.Handles[i].Parameter;
-            if (gap > bestGap)
-            {
-                bestGap = gap;
-                bestInsertAfter = i;
-            }
-        }
-
-        if (bestGap < MinHandleParamGap * 1.5)
-            return false;
-
-        double newU = 0.5 * (state.Handles[bestInsertAfter].Parameter + state.Handles[bestInsertAfter + 1].Parameter);
-        prepared.EvaluateCurveNormalized(currentCurve, newU, out Vec3 pos, out Vec3 tan);
-        double baseLen = tan.Length > 1e-9 ? tan.Length : prepared.CharacteristicLength;
-
-        var newHandle = new CurveStretchHandle
-        {
-            Id = state.NextHandleId,
-            Parameter = newU,
-            Position = pos,
-            TangentEnabled = false,
-            TangentVector = tan.Length > 1e-9 ? tan : Vec3.XAxis * baseLen,
-            BaseTangentLength = baseLen
-        };
-
-        var list = new List<CurveStretchHandle>(state.Handles.Count + 1);
-        for (int i = 0; i <= bestInsertAfter; i++)
-            list.Add(state.Handles[i]);
-        list.Add(newHandle);
-        for (int i = bestInsertAfter + 1; i < state.Handles.Count; i++)
-            list.Add(state.Handles[i]);
+        var baseCurve = CloneCurve(state.CurrentCurve ?? prepared.OriginalCurve);
+        int newCount = state.Handles.Count + 1;
+        var handles = RedistributeHandlesUniformly(prepared, baseCurve, newCount, state.NextHandleId, out int nextId);
 
         nextState = state with
         {
-            Handles = list,
-            ActiveHandleIndex = bestInsertAfter + 1,
-            NextHandleId = state.NextHandleId + 1
+            Handles = handles,
+            ActiveHandleIndex = newCount / 2,
+            NextHandleId = nextId,
+            CurrentCurve = baseCurve
         };
         return true;
     }
 
     /// <summary>
-    /// Removes an interior handle (preferring the active handle if interior, otherwise the last interior handle).
-    /// Always preserves at least 2 handles.
+    /// Decreases handle count by 1 (down to 2) and uniformly redistributes all remaining handles along
+    /// <see cref="CurveStretchState.CurrentCurve"/> at u_k = k / (m - 1) with zero curve shape change,
+    /// clearing stale tangent locks.
     /// </summary>
-    public static bool TryRemoveHandle(CurveStretchState state, out CurveStretchState nextState)
+    public static bool TryRemoveHandle(
+        CurveStretchPreparedCurve prepared,
+        CurveStretchState state,
+        out CurveStretchState nextState)
     {
+        ArgumentNullException.ThrowIfNull(prepared);
         ArgumentNullException.ThrowIfNull(state);
+
         nextState = state;
         if (state.Handles.Count <= MinHandles)
             return false;
 
-        int removeIdx = (state.ActiveHandleIndex > 0 && state.ActiveHandleIndex < state.Handles.Count - 1)
-            ? state.ActiveHandleIndex
-            : state.Handles.Count - 2;
-
-        var list = new List<CurveStretchHandle>(state.Handles.Count - 1);
-        for (int i = 0; i < state.Handles.Count; i++)
-        {
-            if (i != removeIdx)
-                list.Add(state.Handles[i]);
-        }
-
-        int nextActive = System.Math.Clamp(
-            state.ActiveHandleIndex >= removeIdx ? state.ActiveHandleIndex - 1 : state.ActiveHandleIndex,
-            0,
-            list.Count - 1);
+        var baseCurve = CloneCurve(state.CurrentCurve ?? prepared.OriginalCurve);
+        int newCount = state.Handles.Count - 1;
+        var handles = RedistributeHandlesUniformly(prepared, baseCurve, newCount, state.NextHandleId, out int nextId);
 
         nextState = state with
         {
-            Handles = list,
-            ActiveHandleIndex = nextActive
+            Handles = handles,
+            ActiveHandleIndex = System.Math.Clamp(state.ActiveHandleIndex, 0, newCount - 1),
+            NextHandleId = nextId,
+            CurrentCurve = baseCurve
         };
         return true;
     }
 
     /// <summary>
-    /// Toggles per-handle tangent locking on <paramref name="handleIndex"/>. When enabling, samples the
-    /// exact derivative from <paramref name="currentCurve"/> so toggling Tangent On causes zero curve jump.
+    /// Toggles per-handle tangent locking on <paramref name="handleIndex"/>.
+    /// Enabling samples the exact derivative from <see cref="CurveStretchState.CurrentCurve"/> (zero jump);
+    /// disabling releases the tangent lock while keeping <see cref="CurveStretchState.CurrentCurve"/> 100% unchanged.
     /// </summary>
     public static CurveStretchState SetHandleTangentEnabled(
         CurveStretchPreparedCurve prepared,
         CurveStretchState state,
-        BSplineCurveData currentCurve,
         int handleIndex,
         bool enabled)
     {
         ArgumentNullException.ThrowIfNull(prepared);
         ArgumentNullException.ThrowIfNull(state);
-        ArgumentNullException.ThrowIfNull(currentCurve);
 
         if (handleIndex < 0 || handleIndex >= state.Handles.Count)
             return state;
@@ -246,10 +212,11 @@ public static class CurveStretchSolver
         if (h.TangentEnabled == enabled)
             return state;
 
+        var baseCurve = state.CurrentCurve ?? prepared.OriginalCurve;
         CurveStretchHandle updated;
         if (enabled)
         {
-            prepared.EvaluateCurveNormalized(currentCurve, h.Parameter, out _, out Vec3 tan);
+            prepared.EvaluateCurveNormalized(baseCurve, h.Parameter, out _, out Vec3 tan);
             double baseLen = tan.Length > 1e-9 ? tan.Length : prepared.CharacteristicLength;
             updated = h with
             {
@@ -267,27 +234,27 @@ public static class CurveStretchSolver
     }
 
     /// <summary>
-    /// Slides a handle along <paramref name="referenceCurve"/> (purple triangle manipulator), strictly preserving
-    /// handle ordering and re-anchoring position (and tangent if locked) on the curve without jump.
+    /// Slides a handle along <see cref="CurveStretchState.CurrentCurve"/> (purple triangle manipulator),
+    /// strictly preserving handle ordering and re-anchoring position and tangent without modifying any CV.
     /// </summary>
     public static CurveStretchState SlideHandleParameter(
         CurveStretchPreparedCurve prepared,
         CurveStretchState state,
         int handleIndex,
         double targetNormalizedU,
-        BSplineCurveData referenceCurve)
+        BSplineCurveData? referenceCurve = null)
     {
         ArgumentNullException.ThrowIfNull(prepared);
         ArgumentNullException.ThrowIfNull(state);
-        ArgumentNullException.ThrowIfNull(referenceCurve);
 
         if (handleIndex < 0 || handleIndex >= state.Handles.Count)
             return state;
 
+        var baseCurve = referenceCurve ?? state.CurrentCurve ?? prepared.OriginalCurve;
         (double minU, double maxU) = GetValidParameterBounds(state.Handles, handleIndex);
         double clampedU = System.Math.Clamp(targetNormalizedU, minU, maxU);
 
-        prepared.EvaluateCurveNormalized(referenceCurve, clampedU, out Vec3 pos, out Vec3 tan);
+        prepared.EvaluateCurveNormalized(baseCurve, clampedU, out Vec3 pos, out Vec3 tan);
         double baseLen = tan.Length > 1e-9 ? tan.Length : prepared.CharacteristicLength;
 
         var existing = state.Handles[handleIndex];
@@ -300,6 +267,61 @@ public static class CurveStretchSolver
         };
 
         return ReplaceHandle(state, handleIndex, updated);
+    }
+
+    /// <summary>
+    /// Commits a solved curve onto <paramref name="state"/> after an interactive drag or discrete edit finishes,
+    /// updating <see cref="CurveStretchState.CurrentCurve"/>, floating interior parameters, and handle anchors.
+    /// </summary>
+    public static CurveStretchState CommitSolvedCurve(
+        CurveStretchPreparedCurve prepared,
+        CurveStretchState state,
+        CurveStretchSolveResult solved)
+    {
+        ArgumentNullException.ThrowIfNull(prepared);
+        ArgumentNullException.ThrowIfNull(state);
+        ArgumentNullException.ThrowIfNull(solved);
+
+        if (!solved.Success || solved.Curve is null)
+            return state;
+
+        var newCurve = CloneCurve(solved.Curve);
+        int m = state.Handles.Count;
+        var updatedHandles = new CurveStretchHandle[m];
+
+        for (int k = 0; k < m; k++)
+        {
+            var h = state.Handles[k];
+            double param = (k > 0 && k < m - 1 && k < solved.EffectiveParameters.Length)
+                ? solved.EffectiveParameters[k]
+                : h.Parameter;
+
+            Vec3 pos = k < solved.EvaluatedPositions.Length
+                ? solved.EvaluatedPositions[k]
+                : h.Position;
+
+            Vec3 tan = k < solved.EvaluatedTangents.Length && solved.EvaluatedTangents[k].Length > 1e-9
+                ? solved.EvaluatedTangents[k]
+                : h.TangentVector;
+
+            double baseLen = h.TangentEnabled
+                ? (h.BaseTangentLength > 1e-12 ? h.BaseTangentLength : tan.Length)
+                : (tan.Length > 1e-9 ? tan.Length : prepared.CharacteristicLength);
+
+            updatedHandles[k] = h with
+            {
+                Parameter = param,
+                Position = pos,
+                TangentVector = tan,
+                BaseTangentLength = baseLen
+            };
+        }
+
+        return state with
+        {
+            CurrentCurve = newCurve,
+            Handles = updatedHandles
+        };
     }
 
     /// <summary>
@@ -407,38 +429,8 @@ public static class CurveStretchSolver
     }
 
     /// <summary>
-    /// Commits floated interior handle parameters back onto <paramref name="state"/> after a Floating drag completes.
-    /// First and last handle parameters remain unchanged.
-    /// </summary>
-    public static CurveStretchState CommitEffectiveParameters(
-        CurveStretchState state,
-        IReadOnlyList<double> effectiveParameters)
-    {
-        if (effectiveParameters.Count != state.Handles.Count || state.Handles.Count <= 2)
-            return state;
-
-        bool changed = false;
-        var list = new CurveStretchHandle[state.Handles.Count];
-        for (int i = 0; i < state.Handles.Count; i++)
-        {
-            var h = state.Handles[i];
-            if (i > 0 && i < state.Handles.Count - 1 &&
-                System.Math.Abs(effectiveParameters[i] - h.Parameter) > 1e-9)
-            {
-                list[i] = h with { Parameter = effectiveParameters[i] };
-                changed = true;
-            }
-            else
-            {
-                list[i] = h;
-            }
-        }
-
-        return changed ? state with { Handles = list } : state;
-    }
-
-    /// <summary>
-    /// Solves the stretched curve for the given <paramref name="state"/>.
+    /// Convenience overload solving incrementally relative to <see cref="CurveStretchState.CurrentCurve"/>
+    /// (falling back to <see cref="CurveStretchPreparedCurve.OriginalCurve"/> when null).
     /// </summary>
     public static CurveStretchSolveResult Solve(
         CurveStretchPreparedCurve prepared,
@@ -448,6 +440,32 @@ public static class CurveStretchSolver
         int curvatureCombSamples = 0)
     {
         ArgumentNullException.ThrowIfNull(prepared);
+        ArgumentNullException.ThrowIfNull(state);
+
+        return Solve(
+            prepared,
+            state.CurrentCurve ?? prepared.OriginalCurve,
+            state,
+            priorityHandleIndex,
+            priorityIsTangent,
+            curvatureCombSamples);
+    }
+
+    /// <summary>
+    /// Solves the stretched curve incrementally relative to <paramref name="baseCurve"/> for the given <paramref name="state"/>.
+    /// Diagnostics (<see cref="CurveStretchSolveResult.MaxCurveDeviation"/>, <see cref="CurveStretchSolveResult.MaxCvDisplacement"/>,
+    /// <see cref="CurveStretchSolveResult.WasModified"/>) are always measured against <see cref="CurveStretchPreparedCurve.OriginalCurve"/>.
+    /// </summary>
+    public static CurveStretchSolveResult Solve(
+        CurveStretchPreparedCurve prepared,
+        BSplineCurveData baseCurve,
+        CurveStretchState state,
+        int priorityHandleIndex = -1,
+        bool priorityIsTangent = false,
+        int curvatureCombSamples = 0)
+    {
+        ArgumentNullException.ThrowIfNull(prepared);
+        ArgumentNullException.ThrowIfNull(baseCurve);
         ArgumentNullException.ThrowIfNull(state);
 
         if (state.Handles.Count < MinHandles)
@@ -476,19 +494,39 @@ public static class CurveStretchSolver
             ? priorityHandleIndex
             : System.Math.Clamp(state.ActiveHandleIndex, 0, m - 1);
 
-        // In Floating mode, optimize interior handle parameters (1 .. m-2) to minimize deformation energy.
+        // Fast zero-delta check: when all handles already match baseCurve (e.g. purple triangle slide,
+        // +/- Handles redistribution, Tangent On/Off, Undo/Redo), emit baseCurve with zero drift.
+        if (IsZeroDeltaRelativeToBase(prepared, baseCurve, state.Handles, effectiveParams, out int zeroConstraintCount))
+        {
+            var unchanged = CloneCurve(baseCurve);
+            return BuildResultFromCurve(
+                prepared,
+                state,
+                unchanged,
+                effectiveParams,
+                isOverConstrained: zeroConstraintCount > prepared.ControlPointCount,
+                constraintCount: zeroConstraintCount,
+                deformationEnergy: 0.0,
+                curvatureCombSamples: curvatureCombSamples);
+        }
+
+        bool adaptFloatingTan = state.ParameterMode == CurveStretchParameterMode.Floating && !priorityIsTangent;
+
+        // In Floating mode, optimize interior handle parameters (1 .. m-2) on baseCurve to minimize deformation energy.
         // First (0) and last (m-1) handles always remain locked per Autodesk Alias specification.
         if (state.ParameterMode == CurveStretchParameterMode.Floating && m > 2)
         {
-            OptimizeFloatingInteriorParameters(prepared, state, effectiveParams, activeIdx, priorityIsTangent);
+            OptimizeFloatingInteriorParameters(prepared, baseCurve, state, effectiveParams, activeIdx, priorityIsTangent, adaptFloatingTan);
         }
 
         if (!TrySolveForParameters(
                 prepared,
+                baseCurve,
                 state.Handles,
                 effectiveParams,
                 activeIdx,
                 priorityIsTangent,
+                adaptFloatingTan,
                 out Vec3[] deltaCps,
                 out double energy,
                 out bool isOverConstrained,
@@ -502,9 +540,8 @@ public static class CurveStretchSolver
         }
 
         int n = prepared.ControlPointCount;
-        var origCps = prepared.OriginalCurve.ControlPoints;
+        var baseCps = baseCurve.ControlPoints;
         var newCps = new Vec3[n];
-        double maxCvDisp = 0.0;
         for (int i = 0; i < n; i++)
         {
             Vec3 d = deltaCps[i];
@@ -517,69 +554,28 @@ public static class CurveStretchSolver
                 };
             }
 
-            newCps[i] = origCps[i] + d;
-            double len = d.Length;
-            if (len > maxCvDisp)
-                maxCvDisp = len;
+            newCps[i] = baseCps[i] + d;
         }
 
         var resultCurve = new BSplineCurveData
         {
-            Degree = prepared.OriginalCurve.Degree,
-            Knots = (double[])prepared.OriginalCurve.Knots.Clone(),
+            Degree = baseCurve.Degree,
+            Knots = (double[])baseCurve.Knots.Clone(),
             ControlPoints = newCps,
-            Weights = prepared.OriginalCurve.Weights is not null
-                ? (double[])prepared.OriginalCurve.Weights.Clone()
+            Weights = baseCurve.Weights is not null
+                ? (double[])baseCurve.Weights.Clone()
                 : null
         };
 
-        // Evaluate actual handle positions, tangents, and constraint residuals.
-        var evalPos = new Vec3[m];
-        var evalTan = new Vec3[m];
-        double maxPosErr = 0.0;
-        double maxTanAngleErr = 0.0;
-
-        for (int k = 0; k < m; k++)
-        {
-            prepared.EvaluateCurveNormalized(resultCurve, effectiveParams[k], out Vec3 p, out Vec3 d1);
-            evalPos[k] = p;
-            evalTan[k] = d1;
-
-            double posErr = Vec3.Distance(p, state.Handles[k].Position);
-            if (posErr > maxPosErr)
-                maxPosErr = posErr;
-
-            if (state.Handles[k].TangentEnabled)
-            {
-                double angErr = Vec3.AngleDegrees(d1, state.Handles[k].TangentVector);
-                if (angErr > maxTanAngleErr)
-                    maxTanAngleErr = angErr;
-            }
-        }
-
-        double maxCrvDev = ComputeMaxCurveDeviation(prepared, resultCurve);
-        IReadOnlyList<CurveStretchCombPoint> comb = curvatureCombSamples > 0
-            ? SampleCurvatureComb(resultCurve, curvatureCombSamples)
-            : Array.Empty<CurveStretchCombPoint>();
-
-        return new CurveStretchSolveResult
-        {
-            Success = true,
-            Curve = resultCurve,
-            EffectiveParameters = effectiveParams,
-            EvaluatedPositions = evalPos,
-            EvaluatedTangents = evalTan,
-            IsOverConstrained = isOverConstrained,
-            ConstraintCount = constraintCount,
-            ControlPointCount = n,
-            MaxPositionError = maxPosErr,
-            MaxTangentAngleErrorDeg = maxTanAngleErr,
-            MaxCurveDeviation = maxCrvDev,
-            MaxCvDisplacement = maxCvDisp,
-            WasModified = maxCvDisp > 1e-9,
-            DeformationEnergy = energy,
-            CurvatureComb = comb
-        };
+        return BuildResultFromCurve(
+            prepared,
+            state,
+            resultCurve,
+            effectiveParams,
+            isOverConstrained,
+            constraintCount,
+            energy,
+            curvatureCombSamples);
     }
 
     /// <summary>
@@ -632,16 +628,147 @@ public static class CurveStretchSolver
         return result;
     }
 
+    private static CurveStretchHandle[] RedistributeHandlesUniformly(
+        CurveStretchPreparedCurve prepared,
+        BSplineCurveData baseCurve,
+        int count,
+        int startHandleId,
+        out int nextHandleId)
+    {
+        var handles = new CurveStretchHandle[count];
+        int id = startHandleId;
+
+        for (int k = 0; k < count; k++)
+        {
+            double u = count > 1 ? (double)k / (count - 1) : 0.0;
+            prepared.EvaluateCurveNormalized(baseCurve, u, out Vec3 pos, out Vec3 tan);
+            double baseLen = tan.Length > 1e-9 ? tan.Length : prepared.CharacteristicLength;
+
+            handles[k] = new CurveStretchHandle
+            {
+                Id = id++,
+                Parameter = u,
+                Position = pos,
+                TangentEnabled = false,
+                TangentVector = tan.Length > 1e-9 ? tan : Vec3.XAxis * baseLen,
+                BaseTangentLength = baseLen
+            };
+        }
+
+        nextHandleId = id;
+        return handles;
+    }
+
+    private static bool IsZeroDeltaRelativeToBase(
+        CurveStretchPreparedCurve prepared,
+        BSplineCurveData baseCurve,
+        IReadOnlyList<CurveStretchHandle> handles,
+        double[] parameters,
+        out int constraintCount)
+    {
+        constraintCount = 0;
+        double maxDelta = 0.0;
+
+        for (int k = 0; k < handles.Count; k++)
+        {
+            prepared.EvaluateCurveNormalized(baseCurve, parameters[k], out Vec3 pBase, out Vec3 d1Base);
+            double dp = Vec3.Distance(handles[k].Position, pBase);
+            if (dp > maxDelta)
+                maxDelta = dp;
+            constraintCount++;
+
+            if (handles[k].TangentEnabled)
+            {
+                double dt = Vec3.Distance(handles[k].TangentVector, d1Base);
+                if (dt > maxDelta)
+                    maxDelta = dt;
+                constraintCount++;
+            }
+        }
+
+        return maxDelta <= 1e-12;
+    }
+
+    private static CurveStretchSolveResult BuildResultFromCurve(
+        CurveStretchPreparedCurve prepared,
+        CurveStretchState state,
+        BSplineCurveData resultCurve,
+        double[] effectiveParams,
+        bool isOverConstrained,
+        int constraintCount,
+        double deformationEnergy,
+        int curvatureCombSamples)
+    {
+        int m = state.Handles.Count;
+        var evalPos = new Vec3[m];
+        var evalTan = new Vec3[m];
+        double maxPosErr = 0.0;
+        double maxTanAngleErr = 0.0;
+
+        for (int k = 0; k < m; k++)
+        {
+            prepared.EvaluateCurveNormalized(resultCurve, effectiveParams[k], out Vec3 p, out Vec3 d1);
+            evalPos[k] = p;
+            evalTan[k] = d1;
+
+            double posErr = Vec3.Distance(p, state.Handles[k].Position);
+            if (posErr > maxPosErr)
+                maxPosErr = posErr;
+
+            if (state.Handles[k].TangentEnabled)
+            {
+                double angErr = Vec3.AngleDegrees(d1, state.Handles[k].TangentVector);
+                if (angErr > maxTanAngleErr)
+                    maxTanAngleErr = angErr;
+            }
+        }
+
+        int n = prepared.ControlPointCount;
+        double maxCvDispFromOriginal = 0.0;
+        for (int i = 0; i < n; i++)
+        {
+            double len = Vec3.Distance(resultCurve.ControlPoints[i], prepared.OriginalCurve.ControlPoints[i]);
+            if (len > maxCvDispFromOriginal)
+                maxCvDispFromOriginal = len;
+        }
+
+        double maxCrvDev = ComputeMaxCurveDeviation(prepared, resultCurve);
+        IReadOnlyList<CurveStretchCombPoint> comb = curvatureCombSamples > 0
+            ? SampleCurvatureComb(resultCurve, curvatureCombSamples)
+            : Array.Empty<CurveStretchCombPoint>();
+
+        return new CurveStretchSolveResult
+        {
+            Success = true,
+            Curve = resultCurve,
+            EffectiveParameters = effectiveParams,
+            EvaluatedPositions = evalPos,
+            EvaluatedTangents = evalTan,
+            IsOverConstrained = isOverConstrained,
+            ConstraintCount = constraintCount,
+            ControlPointCount = n,
+            MaxPositionError = maxPosErr,
+            MaxTangentAngleErrorDeg = maxTanAngleErr,
+            MaxCurveDeviation = maxCrvDev,
+            MaxCvDisplacement = maxCvDispFromOriginal,
+            WasModified = maxCvDispFromOriginal > 1e-9,
+            DeformationEnergy = deformationEnergy,
+            CurvatureComb = comb
+        };
+    }
+
     /// <summary>
     /// Optimizes interior handle parameters u_1 .. u_{m-2} in Floating mode via bounded coarse-bracket +
-    /// golden-section coordinate descent to minimize variational deformation energy.
+    /// golden-section coordinate descent on <paramref name="baseCurve"/> to minimize variational deformation energy.
     /// </summary>
     private static void OptimizeFloatingInteriorParameters(
         CurveStretchPreparedCurve prepared,
+        BSplineCurveData baseCurve,
         CurveStretchState state,
         double[] parameters,
         int priorityHandleIndex,
-        bool priorityIsTangent)
+        bool priorityIsTangent,
+        bool adaptFloatingTangentMag)
     {
         int m = parameters.Length;
         double gap = System.Math.Min(MinHandleParamGap, 0.25 / System.Math.Max(m, 2));
@@ -650,10 +777,12 @@ public static class CurveStretchSolver
         {
             if (!TrySolveForParameters(
                     prepared,
+                    baseCurve,
                     state.Handles,
                     candidateParams,
                     priorityHandleIndex,
                     priorityIsTangent,
+                    adaptFloatingTangentMag,
                     out _,
                     out double energy,
                     out _,
@@ -665,9 +794,8 @@ public static class CurveStretchSolver
             return energy;
         }
 
-        // Two coordinate sweeps converge tightly for typical 1..5 interior handles.
         const int maxSweeps = 2;
-        const int coarseSamples = 11;
+        const int coarseSamples = 15;
         const int goldenIters = 10;
 
         for (int sweep = 0; sweep < maxSweeps; sweep++)
@@ -686,8 +814,8 @@ public static class CurveStretchSolver
                 parameters[k] = currentU;
                 double bestObj = EvalObjective(parameters);
 
-                // Seed 1: closest point on original curve to handle target position (handles large tangential slides).
-                double closestU = FindClosestOriginalParamInInterval(prepared, state.Handles[k].Position, lo, hi);
+                // Seed 1: closest point on baseCurve to handle target position.
+                double closestU = FindClosestCurveParamInInterval(prepared, baseCurve, state.Handles[k].Position, lo, hi);
                 parameters[k] = closestU;
                 double closestObj = EvalObjective(parameters);
                 if (closestObj < bestObj)
@@ -747,9 +875,7 @@ public static class CurveStretchSolver
                 parameters[k] = refinedU;
                 double refinedObj = EvalObjective(parameters);
                 if (refinedObj < bestObj)
-                {
                     bestU = refinedU;
-                }
 
                 maxMove = System.Math.Max(maxMove, System.Math.Abs(bestU - currentU));
                 parameters[k] = bestU;
@@ -760,8 +886,9 @@ public static class CurveStretchSolver
         }
     }
 
-    private static double FindClosestOriginalParamInInterval(
+    private static double FindClosestCurveParamInInterval(
         CurveStretchPreparedCurve prepared,
+        BSplineCurveData curve,
         Vec3 targetPos,
         double lo,
         double hi)
@@ -773,7 +900,7 @@ public static class CurveStretchSolver
         for (int i = 0; i <= steps; i++)
         {
             double u = lo + (hi - lo) * i / steps;
-            prepared.EvaluateOriginal(u, out Vec3 p, out _, out _);
+            prepared.EvaluateCurveNormalized(curve, u, out Vec3 p, out _);
             double dSq = (p - targetPos).LengthSquared;
             if (dSq < bestDistSq)
             {
@@ -786,16 +913,18 @@ public static class CurveStretchSolver
     }
 
     /// <summary>
-    /// Core translation-invariant variational solver for a fixed parameter vector:
+    /// Core translation-invariant variational solver relative to <paramref name="baseCurve"/>:
     /// - Exact KKT saddle-point solve when r &lt;= n and constraints are linearly independent.
     /// - Automatic weighted damped least-squares fallback when over-constrained (r &gt; n) or near-singular.
     /// </summary>
     private static bool TrySolveForParameters(
         CurveStretchPreparedCurve prepared,
+        BSplineCurveData baseCurve,
         IReadOnlyList<CurveStretchHandle> handles,
         double[] parameters,
         int priorityHandleIndex,
         bool priorityIsTangent,
+        bool adaptFloatingTangentMag,
         out Vec3[] deltaCps,
         out double deformationEnergy,
         out bool isOverConstrained,
@@ -804,7 +933,6 @@ public static class CurveStretchSolver
         int n = prepared.ControlPointCount;
         int m = handles.Count;
 
-        // Count total vector constraints (1 per handle position + 1 per enabled tangent).
         int r = m;
         for (int k = 0; k < m; k++)
         {
@@ -832,9 +960,9 @@ public static class CurveStretchSolver
             bool needTan = handles[k].TangentEnabled;
 
             EvaluateRationalBasisNormalized(prepared, u, needTan ? 1 : 0, r0, r1, r2);
-            prepared.EvaluateOriginal(u, out Vec3 p0, out Vec3 d10, out _);
+            prepared.EvaluateCurveNormalized(baseCurve, u, out Vec3 pBase, out Vec3 d1Base);
 
-            Vec3 dp = handles[k].Position - p0;
+            Vec3 dp = handles[k].Position - pBase;
             meanPosDelta += dp;
 
             for (int i = 0; i < n; i++)
@@ -846,11 +974,18 @@ public static class CurveStretchSolver
 
             if (needTan)
             {
+                Vec3 targetTan = handles[k].TangentVector;
+                if (adaptFloatingTangentMag && k > 0 && k < m - 1 &&
+                    targetTan.TryUnitize(out Vec3 unitTargetTan) &&
+                    d1Base.Length > 1e-9)
+                {
+                    targetTan = unitTargetTan * (handles[k].TangentScale * d1Base.Length);
+                }
+
                 for (int i = 0; i < n; i++)
                     aMat[row, i] = r1[i];
-                dq[row] = handles[k].TangentVector - d10;
+                dq[row] = targetTan - d1Base;
                 isPositionRow[row] = false;
-                // Scale tangent constraint weight to match normalized derivative sensitivity.
                 weights[row] = (k == priorityHandleIndex && priorityIsTangent) ? 25.0 : 2.5;
                 row++;
             }
@@ -865,18 +1000,33 @@ public static class CurveStretchSolver
 
         Vec3[]? shiftedDelta = null;
 
+        // Order-adaptive degree-minimizing shape energy E_{>= min(r, p)}:
+        // Eliminates spurious higher-order curvature reversals and produces exact uniform CV acceleration
+        // (e.g., exact degree-1 for 2 handles, exact degree-2 parabola for 3 handles, exact degree-3 cubic for 4 constraints).
+        double[,] shapeEnergy = BuildShapeEnergyMatrix(prepared, r, includeLowerOrderTieBreaker: false, out double shapeScale);
+
         if (!isOverConstrained)
         {
-            shiftedDelta = TrySolveExactKkt(prepared.EnergyMatrix, aMat, shiftedDq, n, r);
+            shiftedDelta = TrySolveExactKkt(shapeEnergy, aMat, shiftedDq, n, r);
             if (shiftedDelta is null)
-                isOverConstrained = true;
+            {
+                // Multi-span curves with reduced interior knot continuity (C0/C1) may have dim(ker(E_{>=q})) > r;
+                // retry exact KKT with a tiny lower-order fairing tie-breaker before degrading to weighted best-fit.
+                double[,] regShapeEnergy = BuildShapeEnergyMatrix(prepared, r, includeLowerOrderTieBreaker: true, out shapeScale);
+                shiftedDelta = TrySolveExactKkt(regShapeEnergy, aMat, shiftedDq, n, r);
+                if (shiftedDelta is not null)
+                    shapeEnergy = regShapeEnergy;
+                else
+                    isOverConstrained = true;
+            }
         }
 
         if (shiftedDelta is null)
         {
+            double[,] regShapeEnergy = BuildShapeEnergyMatrix(prepared, r, includeLowerOrderTieBreaker: true, out shapeScale);
             shiftedDelta = TrySolveWeightedLeastSquares(
-                prepared.EnergyMatrix,
-                prepared.EnergyScale,
+                regShapeEnergy,
+                shapeScale,
                 aMat,
                 shiftedDq,
                 weights,
@@ -895,7 +1045,8 @@ public static class CurveStretchSolver
         for (int i = 0; i < n; i++)
             deltaCps[i] = shiftedDelta[i] + meanPosDelta;
 
-        // Compute quadratic fairing energy + residual penalty (for Floating objective consistency).
+        // Evaluate actual geometric bending + stretching energy (E_2 + 0.01 E_1) as the Floating parameter objective
+        // so Floating mode has a sharp, convex minimum that eliminates tangential CV bunching.
         double energy = ComputeQuadraticEnergy(prepared.EnergyMatrix, shiftedDelta, n);
         if (isOverConstrained)
         {
@@ -982,7 +1133,6 @@ public static class CurveStretchSolver
         var lhs = new double[n, n];
         var rhs = new double[n, 3];
 
-        // Small fairing regularization scaled relative to energyScale so constraints dominate smoothly.
         double lambda = 1e-4 / System.Math.Max(energyScale, 1e-6);
 
         for (int i = 0; i < n; i++)
@@ -1056,23 +1206,62 @@ public static class CurveStretchSolver
         return 0.5 * System.Math.Max(0.0, sum);
     }
 
-    /// <summary>
-    /// Assembles exact E = E_2 + alpha * E_1 (or E_1 for degree 1) by 5-point Gauss-Legendre quadrature
-    /// over every non-zero knot span in normalized parameter space u in [0, 1].
-    /// </summary>
-    private static double[,] AssembleEnergyMatrix(
+    private static double[,] BuildShapeEnergyMatrix(
+        CurveStretchPreparedCurve prepared,
+        int constraintCount,
+        bool includeLowerOrderTieBreaker,
+        out double scale)
+    {
+        int n = prepared.ControlPointCount;
+        int deg = prepared.Degree;
+        int q = System.Math.Clamp(constraintCount, 1, deg);
+
+        var mat = new double[n, n];
+        int termCount = 0;
+        for (int k = q; k <= deg; k++)
+        {
+            var ek = prepared.OrderEnergyMatrices[k];
+            for (int i = 0; i < n; i++)
+            {
+                for (int j = 0; j < n; j++)
+                    mat[i, j] += ek[i, j];
+            }
+            termCount++;
+        }
+
+        if (includeLowerOrderTieBreaker && q > 1)
+        {
+            // Tiny lower-order tie-breaker keeps C0/C1 multi-span curves SPD without distorting smooth polynomial spans.
+            double wLow = 1e-5;
+            var ePrev = prepared.OrderEnergyMatrices[q - 1];
+            var e1 = prepared.OrderEnergyMatrices[1];
+            for (int i = 0; i < n; i++)
+            {
+                for (int j = 0; j < n; j++)
+                    mat[i, j] += wLow * (ePrev[i, j] + 0.01 * e1[i, j]);
+            }
+        }
+
+        scale = System.Math.Max(termCount, 1.0);
+        return mat;
+    }
+
+    private static void AssembleAllOrderEnergyMatrices(
         BSplineCurveData curve,
         double tMin,
         double domainSpan,
-        out double energyScale)
+        out double[,] floatingEnergy,
+        out double floatingEnergyScale,
+        out double[][,] orderEnergies)
     {
         int deg = curve.Degree;
         int n = curve.Count;
         double[] knots = curve.Knots;
-        bool useSecondDeriv = deg >= 2;
-        int maxDeriv = useSecondDeriv ? 2 : 1;
 
-        var eMat = new double[n, n];
+        var rawOrders = new double[deg + 1][,];
+        for (int k = 1; k <= deg; k++)
+            rawOrders[k] = new double[n, n];
+
         var tmpPrepared = new CurveStretchPreparedCurve
         {
             OriginalCurve = curve,
@@ -1081,66 +1270,183 @@ public static class CurveStretchSolver
             DomainSpan = domainSpan,
             ArcLength = 1.0,
             CharacteristicLength = 1.0,
-            EnergyMatrix = eMat,
-            EnergyScale = 1.0
+            EnergyMatrix = rawOrders[1],
+            EnergyScale = 1.0,
+            OrderEnergyMatrices = rawOrders
         };
 
-        Span<double> r0 = n <= 64 ? stackalloc double[n] : new double[n];
-        Span<double> r1 = n <= 64 ? stackalloc double[n] : new double[n];
-        Span<double> r2 = n <= 64 ? stackalloc double[n] : new double[n];
+        // Precompute binomial coefficients up to deg for exact rational Leibniz derivatives.
+        var binom = BuildBinomialTable(deg);
+        var rDers = new double[deg + 1, n];
+        int subIntervals = deg > 6 ? 2 : 1;
 
         for (int spanIdx = deg; spanIdx < n; spanIdx++)
         {
-            double a = (knots[spanIdx] - tMin) / domainSpan;
-            double b = (knots[spanIdx + 1] - tMin) / domainSpan;
-            double h = b - a;
-            if (h <= 1e-13)
+            double aSpan = (knots[spanIdx] - tMin) / domainSpan;
+            double bSpan = (knots[spanIdx + 1] - tMin) / domainSpan;
+            double hSpan = bSpan - aSpan;
+            if (hSpan <= 1e-13)
                 continue;
 
-            double halfH = 0.5 * h;
-            double mid = 0.5 * (a + b);
+            int iStart = System.Math.Max(0, spanIdx - deg);
+            int iEnd = System.Math.Min(n - 1, spanIdx);
 
-            for (int g = 0; g < GaussNodes.Length; g++)
+            for (int sub = 0; sub < subIntervals; sub++)
             {
-                double u = mid + halfH * GaussNodes[g];
-                double w = halfH * GaussWeights[g];
+                double a = aSpan + hSpan * sub / subIntervals;
+                double b = aSpan + hSpan * (sub + 1) / subIntervals;
+                double halfH = 0.5 * (b - a);
+                double mid = 0.5 * (a + b);
 
-                EvaluateRationalBasisNormalized(tmpPrepared, u, maxDeriv, r0, r1, r2);
-
-                int iStart = System.Math.Max(0, spanIdx - deg);
-                int iEnd = System.Math.Min(n - 1, spanIdx);
-
-                for (int i = iStart; i <= iEnd; i++)
+                for (int g = 0; g < GaussNodes.Length; g++)
                 {
-                    double d1i = r1[i];
-                    double d2i = useSecondDeriv ? r2[i] : 0.0;
-                    for (int j = i; j <= iEnd; j++)
+                    double u = mid + halfH * GaussNodes[g];
+                    double w = halfH * GaussWeights[g];
+
+                    EvaluateRationalBasisAllOrders(tmpPrepared, u, deg, binom, rDers);
+
+                    for (int k = 1; k <= deg; k++)
                     {
-                        double contrib = useSecondDeriv
-                            ? (d2i * r2[j] + FirstOrderEnergyWeight * d1i * r1[j])
-                            : (d1i * r1[j]);
-                        eMat[i, j] += w * contrib;
+                        var ek = rawOrders[k];
+                        for (int i = iStart; i <= iEnd; i++)
+                        {
+                            double dki = rDers[k, i];
+                            for (int j = i; j <= iEnd; j++)
+                                ek[i, j] += w * (dki * rDers[k, j]);
+                        }
                     }
                 }
             }
         }
 
-        double trace = 0.0;
-        for (int i = 0; i < n; i++)
+        // Symmetrize raw matrices, build geometric floating energy (E_2 + 0.01 E_1 or E_1 for deg 1),
+        // and produce unit-trace-normalized order matrices so all orders k = q..p have O(1) conditioning.
+        floatingEnergy = new double[n, n];
+        orderEnergies = new double[deg + 1][,];
+        orderEnergies[0] = new double[0, 0];
+
+        for (int k = 1; k <= deg; k++)
         {
-            trace += eMat[i, i];
-            for (int j = i + 1; j < n; j++)
-                eMat[j, i] = eMat[i, j];
+            var raw = rawOrders[k];
+            double trace = 0.0;
+            for (int i = 0; i < n; i++)
+            {
+                trace += raw[i, i];
+                for (int j = i + 1; j < n; j++)
+                    raw[j, i] = raw[i, j];
+            }
+
+            double normFactor = trace > 1e-14 ? (n / trace) : 1.0;
+            var normalized = new double[n, n];
+            for (int i = 0; i < n; i++)
+            {
+                for (int j = 0; j < n; j++)
+                    normalized[i, j] = raw[i, j] * normFactor;
+            }
+            orderEnergies[k] = normalized;
         }
 
-        energyScale = System.Math.Max(trace / System.Math.Max(n, 1), 1e-6);
-        return eMat;
+        double floatTrace = 0.0;
+        bool useSecond = deg >= 2;
+        var raw1 = rawOrders[1];
+        var raw2 = useSecond ? rawOrders[2] : rawOrders[1];
+        for (int i = 0; i < n; i++)
+        {
+            for (int j = 0; j < n; j++)
+            {
+                floatingEnergy[i, j] = useSecond
+                    ? (raw2[i, j] + FirstOrderEnergyWeight * raw1[i, j])
+                    : raw1[i, j];
+            }
+            floatTrace += floatingEnergy[i, i];
+        }
+
+        floatingEnergyScale = System.Math.Max(floatTrace / System.Math.Max(n, 1), 1e-6);
+    }
+
+    private static double[,] BuildBinomialTable(int maxDeg)
+    {
+        var c = new double[maxDeg + 1, maxDeg + 1];
+        for (int i = 0; i <= maxDeg; i++)
+        {
+            c[i, 0] = 1.0;
+            c[i, i] = 1.0;
+            for (int j = 1; j < i; j++)
+                c[i, j] = c[i - 1, j - 1] + c[i - 1, j];
+        }
+        return c;
     }
 
     /// <summary>
-    /// Evaluates full rational (or polynomial) basis vector R(u) and normalized derivatives dR/du, d2R/du2
-    /// at normalized parameter u in [0, 1] using the exact rational quotient rule.
+    /// Evaluates exact rational (or polynomial) basis functions and all normalized derivatives k = 0 .. maxDeriv
+    /// using the exact Leibniz quotient recurrence: R_i^(k) = (w_i N_i^(k) - sum_{m=1..k} C(k,m) W^(m) R_i^(k-m)) / W.
     /// </summary>
+    private static void EvaluateRationalBasisAllOrders(
+        CurveStretchPreparedCurve prepared,
+        double normalizedU,
+        int maxDeriv,
+        double[,] binom,
+        double[,] rDers)
+    {
+        var curve = prepared.OriginalCurve;
+        int deg = curve.Degree;
+        int n = curve.Count;
+        double[] knots = curve.Knots;
+
+        Array.Clear(rDers, 0, rDers.Length);
+
+        double t = prepared.ToDomainParameter(normalizedU);
+        int span = BSplineBasis.FindSpan(n, deg, knots, t);
+        int stride = deg + 1;
+        int bufLen = (maxDeriv + 1) * stride;
+        Span<double> ders = bufLen <= 256 ? stackalloc double[bufLen] : new double[bufLen];
+        BSplineBasis.EvaluateBasisDerivativesInto(span, t, deg, knots, maxDeriv, ders);
+
+        int start = span - deg;
+        Span<double> scalePow = stackalloc double[maxDeriv + 1];
+        scalePow[0] = 1.0;
+        for (int k = 1; k <= maxDeriv; k++)
+            scalePow[k] = scalePow[k - 1] * prepared.DomainSpan;
+
+        if (!curve.IsRational || curve.Weights is null)
+        {
+            for (int k = 0; k <= maxDeriv; k++)
+            {
+                double sk = scalePow[k];
+                int rowOff = k * stride;
+                for (int j = 0; j <= deg; j++)
+                    rDers[k, start + j] = ders[rowOff + j] * sk;
+            }
+            return;
+        }
+
+        double[] weights = curve.Weights;
+        Span<double> wDers = stackalloc double[maxDeriv + 1];
+        for (int k = 0; k <= maxDeriv; k++)
+        {
+            double sk = scalePow[k];
+            int rowOff = k * stride;
+            double sum = 0.0;
+            for (int j = 0; j <= deg; j++)
+                sum += weights[start + j] * ders[rowOff + j] * sk;
+            wDers[k] = sum;
+        }
+
+        double invW = System.Math.Abs(wDers[0]) > 1e-14 ? 1.0 / wDers[0] : 1.0;
+        for (int j = 0; j <= deg; j++)
+        {
+            int idx = start + j;
+            double wj = weights[idx];
+            for (int k = 0; k <= maxDeriv; k++)
+            {
+                double val = wj * ders[k * stride + j] * scalePow[k];
+                for (int m = 1; m <= k; m++)
+                    val -= binom[k, m] * wDers[m] * rDers[k - m, idx];
+                rDers[k, idx] = val * invW;
+            }
+        }
+    }
+
     private static void EvaluateRationalBasisNormalized(
         CurveStretchPreparedCurve prepared,
         double normalizedU,
@@ -1256,12 +1562,4 @@ public static class CurveStretchSolver
             list[i] = i == index ? replacement : state.Handles[i];
         return state with { Handles = list };
     }
-
-    private static BSplineCurveData CloneCurve(BSplineCurveData src) => new()
-    {
-        Degree = src.Degree,
-        Knots = (double[])src.Knots.Clone(),
-        ControlPoints = (Vec3[])src.ControlPoints.Clone(),
-        Weights = src.Weights is not null ? (double[])src.Weights.Clone() : null
-    };
 }
