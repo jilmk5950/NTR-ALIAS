@@ -6,6 +6,7 @@ using FreeformBlend.Core.Models;
 using FreeformBlend.Core.Solver;
 using FreeformBlend.Rhino.Geometry;
 using FreeformBlend.Rhino.Persistence;
+using FreeformBlend.Rhino.Shared;
 using Rhino.Display;
 using Rhino.Geometry;
 
@@ -49,7 +50,11 @@ public enum BlendHandleId
     ShortPathS2Start = 30,
     ShortPathS2End = 31,
     ShortPathS1Mid = 32,
-    ShortPathS2Mid = 33
+    ShortPathS2Mid = 33,
+    Side1ContinuityPill = 34,
+    Side2ContinuityPill = 35,
+    StartFlowBadge = 36,
+    EndFlowBadge = 37
 }
 
 /// <summary>
@@ -60,6 +65,12 @@ public enum BlendHandleId
 public sealed class BlendDisplayConduit : DisplayConduit, IDisposable
 {
     public const double CustomScaleArrowDisplayRatio = 0.62;
+    public const double FlipArrowTargetPixels = 46.0;
+
+    public static readonly Color Side1PinkColor = Color.FromArgb(240, 82, 172);
+    public static readonly Color Side2YellowColor = Color.FromArgb(245, 205, 38);
+    public static readonly Color FlowBlueColor = Color.FromArgb(28, 128, 255);
+
     private static readonly BlendHandleId[] AllHandleIds = Enum.GetValues<BlendHandleId>();
 
     private readonly DisplayMaterial _previewMaterial;
@@ -289,6 +300,305 @@ public sealed class BlendDisplayConduit : DisplayConduit, IDisposable
         return Output.CrownSurfacePoint + dir * arrowLen;
     }
 
+    /// <summary>
+    /// Computes a consistent world-space arrow length targeting <paramref name="targetPixels"/> on screen,
+    /// matching FilletDisplayConduit so clicks match rendered handles across zoom levels.
+    /// </summary>
+    public static double ComputeHandleWorldLength(
+        RhinoViewport viewport,
+        Point3d origin,
+        double worldHint,
+        double targetPixels = FlipArrowTargetPixels)
+    {
+        double wpp = ConduitPrimitives.EstimateWorldUnitsPerPixel(
+            viewport,
+            origin,
+            fallbackReferenceLength: System.Math.Max(worldHint, 1.0));
+        double screenLen = wpp * targetPixels;
+        if (!double.IsFinite(screenLen) || screenLen <= 1e-6)
+            return System.Math.Max(worldHint, 0.5);
+        return screenLen;
+    }
+
+    /// <summary>
+    /// Computes the screen-space hit rectangle for Side 1 (Pink) or Side 2 (Yellow) continuity pill.
+    /// Shared by DrawOverlay and BlendHandleMouseCallback so clicks match rendered pills pixel-for-pixel.
+    /// </summary>
+    public bool TryGetContinuityPillRect(
+        RhinoViewport viewport,
+        bool isSide1,
+        out RectangleF rect,
+        out string labelText,
+        out bool passed)
+    {
+        return TryComputeContinuityPillLayout(
+            viewport,
+            isSide1,
+            out rect,
+            out _,
+            out _,
+            out _,
+            out labelText,
+            out passed);
+    }
+
+    /// <summary>
+    /// Computes the screen-space hit rectangle for clickable Start / End Flow Control pills
+    /// matching FilletDisplayConduit's HUD style. Hidden on closed loops or during ShortPath mid drags.
+    /// </summary>
+    public bool TryGetFlowBadgeRect(
+        RhinoViewport viewport,
+        BlendHandleId id,
+        out RectangleF rect,
+        out Point3d anchor,
+        out float offsetX,
+        out float offsetY,
+        out string labelText)
+    {
+        rect = RectangleF.Empty;
+        anchor = Point3d.Unset;
+        offsetX = 0f;
+        offsetY = 0f;
+        labelText = string.Empty;
+
+        if (Definition is not { } def || Output is not { } output)
+            return false;
+
+        if (ActiveHandle is BlendHandleId.ShortPathS1Mid or BlendHandleId.ShortPathS2Mid)
+            return false;
+
+        if (!TryEvaluateStartEndFlowAnchors(output, ModelAbsoluteTolerance,
+                out Point3d startPt, out Vector3d startOutward,
+                out Point3d endPt, out Vector3d endOutward))
+        {
+            return false;
+        }
+
+        var p = def.Parameters;
+        Vector3d outward;
+        float fallbackX;
+        const float fallbackY = -0.85f;
+
+        if (id == BlendHandleId.StartFlowBadge)
+        {
+            anchor = startPt;
+            outward = startOutward;
+            labelText = $"Start: {FormatFlowModeShort(p.StartAlign)}";
+            fallbackX = -0.65f;
+        }
+        else if (id == BlendHandleId.EndFlowBadge)
+        {
+            anchor = endPt;
+            outward = endOutward;
+            labelText = $"End: {FormatFlowModeShort(p.EndAlign)}";
+            fallbackX = 0.65f;
+        }
+        else
+        {
+            return false;
+        }
+
+        if (!anchor.IsValid)
+            return false;
+
+        double refLen = System.Math.Max(output.CrownMidChord, 1.0);
+        (float nx, float ny) = ProjectOutwardScreenDir(
+            viewport,
+            anchor,
+            outward,
+            fallbackX: fallbackX,
+            fallbackY: fallbackY,
+            refLen: refLen);
+
+        offsetX = nx * 44f;
+        offsetY = ny * 30f;
+
+        return ConduitPrimitives.TryComputeContinuityPillRect(
+            viewport,
+            anchor,
+            offsetX,
+            offsetY,
+            labelText,
+            out rect,
+            out _,
+            minWidth: 82f,
+            height: 20f);
+    }
+
+    private bool TryComputeContinuityPillLayout(
+        RhinoViewport viewport,
+        bool isSide1,
+        out RectangleF rect,
+        out Point3d anchor,
+        out float offsetX,
+        out float offsetY,
+        out string labelText,
+        out bool passed)
+    {
+        rect = RectangleF.Empty;
+        anchor = Point3d.Unset;
+        offsetX = 0f;
+        offsetY = 0f;
+        labelText = string.Empty;
+        passed = true;
+
+        if (Definition is not { ShowContinuityLabels: true } def ||
+            Output is not { } output)
+        {
+            return false;
+        }
+
+        if (ActiveHandle is BlendHandleId.ShortPathS1Mid or BlendHandleId.ShortPathS2Mid)
+            return false;
+
+        Point3d anchor1 = output.ContinuityLabel1Anchor.IsValid ? output.ContinuityLabel1Anchor : output.FormHandle1Origin;
+        Point3d anchor2 = output.ContinuityLabel2Anchor.IsValid ? output.ContinuityLabel2Anchor : output.FormHandle2Origin;
+        anchor = isSide1 ? anchor1 : anchor2;
+        Point3d otherAnchor = isSide1 ? anchor2 : anchor1;
+        if (!anchor.IsValid)
+            return false;
+
+        bool hasSurface = isSide1 ? HasAnySurface(output.Side1Input) : HasAnySurface(output.Side2Input);
+        ContinuityOrder rawCont = isSide1 ? def.Parameters.Side1Continuity : def.Parameters.Side2Continuity;
+        ContinuityOrder effectiveCont = hasSurface ? rawCont : ContinuityOrder.G0;
+        BoundaryContinuityMetrics metrics = isSide1 ? output.SolveResult.Side1Metrics : output.SolveResult.Side2Metrics;
+        passed = EvaluateContinuityPass(effectiveCont, metrics, def.G2Metric, ModelAbsoluteTolerance);
+
+        string sideTag = isSide1 ? "S1" : "S2";
+        string mark = passed ? "✓" : "✗";
+        labelText = $"{sideTag}: {effectiveCont} {mark}";
+
+        // Push pill outward away from the opposite rail (and away from the inward FormFactor arrow)
+        // so S1/S2 pills never collide with the green FormFactor arrows or each other.
+        Vector3d outward = otherAnchor.IsValid ? (anchor - otherAnchor) : Vector3d.Unset;
+        (float nx, float ny) = ProjectOutwardScreenDir(
+            viewport,
+            anchor,
+            outward,
+            fallbackX: isSide1 ? -0.7f : 0.7f,
+            fallbackY: -0.7f,
+            refLen: System.Math.Max(output.CrownMidChord, 1.0));
+
+        offsetX = nx * 46f;
+        offsetY = ny * 34f;
+
+        return ConduitPrimitives.TryComputeContinuityPillRect(
+            viewport,
+            anchor,
+            offsetX,
+            offsetY,
+            labelText,
+            out rect,
+            out _,
+            minWidth: 74f,
+            height: 22f);
+    }
+
+    private static bool TryEvaluateStartEndFlowAnchors(
+        RhinoBlendOutput output,
+        double modelTol,
+        out Point3d startPt,
+        out Vector3d startOutward,
+        out Point3d endPt,
+        out Vector3d endOutward)
+    {
+        startPt = Point3d.Unset;
+        startOutward = Vector3d.Unset;
+        endPt = Point3d.Unset;
+        endOutward = Vector3d.Unset;
+
+        BSplineSurfaceData startSurf;
+        BSplineSurfaceData endSurf;
+        if (output.SolveResult.PatchSurfaces is { Count: > 1 } patches)
+        {
+            startSurf = patches[0];
+            endSurf = patches[^1];
+        }
+        else
+        {
+            startSurf = output.SolveResult.Surface;
+            endSurf = output.SolveResult.Surface;
+        }
+
+        if (startSurf is null || endSurf is null)
+            return false;
+
+        double sUMin = startSurf.UKnots[startSurf.UDegree];
+        double sVMid = 0.5 * (startSurf.VKnots[startSurf.VDegree] + startSurf.VKnots[startSurf.VCount]);
+        BSplineBasis.EvaluateSurface(startSurf, sUMin, sVMid, out Vec3 pStartVec, out Vec3 dUStartVec, out _, out _, out _, out _);
+
+        double eUMax = endSurf.UKnots[endSurf.UCount];
+        double eVMid = 0.5 * (endSurf.VKnots[endSurf.VDegree] + endSurf.VKnots[endSurf.VCount]);
+        BSplineBasis.EvaluateSurface(endSurf, eUMax, eVMid, out Vec3 pEndVec, out Vec3 dUEndVec, out _, out _, out _, out _);
+
+        startPt = RhinoEdgeSampler.ToPoint3d(pStartVec);
+        endPt = RhinoEdgeSampler.ToPoint3d(pEndVec);
+        if (!startPt.IsValid || !endPt.IsValid)
+            return false;
+
+        // Hide Start/End Flow badges on closed periodic blends where Start and End coincide.
+        double closedTol = System.Math.Max(modelTol * 5.0, 1e-3);
+        if (startPt.DistanceTo(endPt) <= closedTol)
+            return false;
+
+        startOutward = -RhinoEdgeSampler.ToVector3d(dUStartVec);
+        endOutward = RhinoEdgeSampler.ToVector3d(dUEndVec);
+        return true;
+    }
+
+    private static string FormatFlowModeShort(EdgeAlignMode mode) => mode switch
+    {
+        EdgeAlignMode.Default => "Default",
+        EdgeAlignMode.Edge => "Edge Align",
+        EdgeAlignMode.ConnectEnds => "Connect",
+        EdgeAlignMode.Extend => "Extend",
+        EdgeAlignMode.Perpendicular => "Perpendicular",
+        _ => "Default"
+    };
+
+    public static bool EvaluateContinuityPass(
+        ContinuityOrder effectiveTarget,
+        BoundaryContinuityMetrics m,
+        G2MetricMode g2Metric,
+        double modelAbsoluteTolerance)
+    {
+        bool g0Ok = m.MaxPositionError <= System.Math.Max(modelAbsoluteTolerance, 1e-6);
+        bool g1Ok = effectiveTarget < ContinuityOrder.G1 || m.MaxTangentAngleDeg <= 0.1;
+        bool g2Ok = effectiveTarget < ContinuityOrder.G2
+            || m.MaxCurvatureAbsoluteError <= 1e-3
+            || (g2Metric == G2MetricMode.AliasNormalized
+                ? m.MaxCurvatureAliasError <= 0.05
+                : m.MaxCurvatureRelativeError <= 0.02);
+        bool g3Ok = effectiveTarget < ContinuityOrder.G3 || m.MaxCurvatureRateError <= 0.02;
+        return g0Ok && g1Ok && g2Ok && g3Ok;
+    }
+
+    private static (float Nx, float Ny) ProjectOutwardScreenDir(
+        RhinoViewport viewport,
+        Point3d anchorPt,
+        Vector3d outward3d,
+        float fallbackX,
+        float fallbackY,
+        double refLen)
+    {
+        if (outward3d.IsValid && outward3d.Unitize())
+        {
+            Point2d p0 = viewport.WorldToClient(anchorPt);
+            Point2d p1 = viewport.WorldToClient(anchorPt + outward3d * System.Math.Max(refLen * 0.2, 0.25));
+            if (p0.IsValid && p1.IsValid)
+            {
+                float dx = (float)(p1.X - p0.X);
+                float dy = (float)(p1.Y - p0.Y);
+                float len = (float)System.Math.Sqrt(dx * dx + dy * dy);
+                if (len > 2.0f)
+                    return (dx / len, dy / len);
+            }
+        }
+
+        float fbLen = (float)System.Math.Sqrt(fallbackX * fallbackX + fallbackY * fallbackY);
+        return fbLen > 1e-4f ? (fallbackX / fbLen, fallbackY / fbLen) : (0f, -1f);
+    }
+
     protected override void ObjectCulling(CullObjectEventArgs e)
     {
         base.ObjectCulling(e);
@@ -386,6 +696,9 @@ public sealed class BlendDisplayConduit : DisplayConduit, IDisposable
         if (ActiveOsnapHit is { Point.IsValid: true } osnapHit)
             bbox.Union(osnapHit.Point);
 
+        UnionCurveBoundingBox(ref bbox, Output.FullEdgeCurve1);
+        UnionCurveBoundingBox(ref bbox, Output.FullEdgeCurve2);
+
         if (bbox.IsValid)
             e.IncludeBoundingBox(bbox);
     }
@@ -432,11 +745,57 @@ public sealed class BlendDisplayConduit : DisplayConduit, IDisposable
             // During WireframeOnDrag, draw crisp live wireframe while skipping heavy Rhino analysis-mesh rebuilds.
             if (IsDraggingWireframe)
                 e.Display.DrawBrepWires(Output.Brep, Color.FromArgb(40, 175, 255), 1);
-            return;
+        }
+        else
+        {
+            e.Display.DrawBrepShaded(Output.Brep, _previewMaterial);
+            e.Display.DrawBrepWires(Output.Brep, Color.FromArgb(20, 120, 200), 1);
         }
 
-        e.Display.DrawBrepShaded(Output.Brep, _previewMaterial);
-        e.Display.DrawBrepWires(Output.Brep, Color.FromArgb(20, 120, 200), 1);
+        // Highlight Side 1 (Pink) and Side 2 (Yellow) parent edges & active contact rails matching FilletDisplayConduit.
+        if (!Output.Side1IsShortPathCos && Output.FullEdgeCurve1 is not null)
+            e.Display.DrawCurve(Output.FullEdgeCurve1, Side1PinkColor, 2);
+        if (!Output.Side2IsShortPathCos && Output.FullEdgeCurve2 is not null)
+            e.Display.DrawCurve(Output.FullEdgeCurve2, Side2YellowColor, 2);
+
+        DrawContactRailHighlights(e.Display, Output);
+    }
+
+    private static void DrawContactRailHighlights(DisplayPipeline display, RhinoBlendOutput output)
+    {
+        if (output.SolveResult.PatchSurfaces is { Count: > 1 } patches)
+        {
+            foreach (var patch in patches)
+                DrawSurfaceContactRails(display, patch);
+        }
+        else
+        {
+            DrawSurfaceContactRails(display, output.SolveResult.Surface);
+        }
+    }
+
+    private static void DrawSurfaceContactRails(DisplayPipeline display, BSplineSurfaceData surf)
+    {
+        const int steps = 32;
+        var s1Pts = new Point3d[steps + 1];
+        var s2Pts = new Point3d[steps + 1];
+
+        double uMin = surf.UKnots[surf.UDegree];
+        double uMax = surf.UKnots[surf.UCount];
+        double vMin = surf.VKnots[surf.VDegree];
+        double vMax = surf.VKnots[surf.VCount];
+
+        for (int k = 0; k <= steps; k++)
+        {
+            double u = uMin + (uMax - uMin) * k / steps;
+            BSplineBasis.EvaluateSurface(surf, u, vMin, out Vec3 p1, out _, out _, out _, out _, out _);
+            BSplineBasis.EvaluateSurface(surf, u, vMax, out Vec3 p2, out _, out _, out _, out _, out _);
+            s1Pts[k] = RhinoEdgeSampler.ToPoint3d(p1);
+            s2Pts[k] = RhinoEdgeSampler.ToPoint3d(p2);
+        }
+
+        display.DrawPolyline(s1Pts, Side1PinkColor, 3);
+        display.DrawPolyline(s2Pts, Side2YellowColor, 3);
     }
 
     protected override void DrawOverlay(DrawEventArgs e)
@@ -506,15 +865,12 @@ public sealed class BlendDisplayConduit : DisplayConduit, IDisposable
             }
         }
 
-        // 3. Modify Parameter yellow contact lines + Alias-style blue cross-iso double-arrow handles at both ends
+        // 3. Modify Parameter Alias-style blue cross-iso double-arrow handles at both ends
+        //    (contact rails are highlighted in Side 1 Pink and Side 2 Yellow in PostDrawObjects)
         if (p.ModifyParameter)
         {
             if (Output.ParamSlideCurve1 is not null)
             {
-                Curve? contact1 = Output.ShiftedContactCurve1 ?? Output.FullEdgeCurve1;
-                if (contact1 is not null)
-                    e.Display.DrawCurve(contact1, Color.FromArgb(245, 232, 35), 2);
-
                 if (ActiveHandle == BlendHandleId.Side1ParamStart || HoveredHandle == BlendHandleId.Side1ParamStart)
                 {
                     Curve? guide = Output.ParamSlideCurve1Start ?? Output.ParamSlideCurve1;
@@ -532,10 +888,6 @@ public sealed class BlendDisplayConduit : DisplayConduit, IDisposable
 
             if (Output.ParamSlideCurve2 is not null)
             {
-                Curve? contact2 = Output.ShiftedContactCurve2 ?? Output.FullEdgeCurve2;
-                if (contact2 is not null)
-                    e.Display.DrawCurve(contact2, Color.FromArgb(245, 232, 35), 2);
-
                 if (ActiveHandle == BlendHandleId.Side2ParamStart || HoveredHandle == BlendHandleId.Side2ParamStart)
                 {
                     Curve? guide = Output.ParamSlideCurve2Start ?? Output.ParamSlideCurve2;
@@ -587,30 +939,34 @@ public sealed class BlendDisplayConduit : DisplayConduit, IDisposable
             DrawCrownHandle(e.Display, p);
         }
 
-        // 5b. Clickable VSR-style red cross-tangent flip arrows next to Side 1 & Side 2
+        // 5b. Clickable Side 1 (Pink) & Side 2 (Yellow) cross-tangent flip arrows matching Fillet's edge arrows
         bool side1HasSurface = HasAnySurface(Output.Side1Input);
         bool side2HasSurface = HasAnySurface(Output.Side2Input);
         if (side1HasSurface && p.Side1Continuity >= ContinuityOrder.G1)
         {
             DrawFlipTangentArrow(e.Display, BlendHandleId.FlipSide1Tangent,
-                Output.FlipTan1Origin, Output.FlipTan1Direction, Output.FlipTan1Length, "Flip S1");
+                Output.FlipTan1Origin, Output.FlipTan1Direction, Output.FlipTan1Length,
+                Side1PinkColor, "Flip Side 1 Tangent");
         }
         if (side2HasSurface && p.Side2Continuity >= ContinuityOrder.G1)
         {
             DrawFlipTangentArrow(e.Display, BlendHandleId.FlipSide2Tangent,
-                Output.FlipTan2Origin, Output.FlipTan2Direction, Output.FlipTan2Length, "Flip S2");
+                Output.FlipTan2Origin, Output.FlipTan2Direction, Output.FlipTan2Length,
+                Side2YellowColor, "Flip Side 2 Tangent");
         }
 
-        // 6. Continuity deviation badges along Side 1 & Side 2 (temporarily hidden while dragging a ShortPath mid handle)
+        // 6. Clickable Fillet-style dark HUD Continuity Pills (S1 Pink / S2 Yellow) & Start/End Flow Pills (Blue)
         bool hideBadgesForMidDrag = ActiveHandle is BlendHandleId.ShortPathS1Mid or BlendHandleId.ShortPathS2Mid;
-        if (Definition.ShowContinuityLabels && !hideBadgesForMidDrag)
+        if (!hideBadgesForMidDrag)
         {
-            Point3d anchor1 = Output.ContinuityLabel1Anchor.IsValid ? Output.ContinuityLabel1Anchor : Output.FormHandle1Origin;
-            Point3d anchor2 = Output.ContinuityLabel2Anchor.IsValid ? Output.ContinuityLabel2Anchor : Output.FormHandle2Origin;
-            if (IsPointInFrontOfNearPlane(e.Display.Viewport, anchor1))
-                DrawContinuityBadge(e.Display, "S1", p.Side1Continuity, side1HasSurface, Output.SolveResult.Side1Metrics, anchor1, Definition.G2Metric, ModelAbsoluteTolerance);
-            if (IsPointInFrontOfNearPlane(e.Display.Viewport, anchor2))
-                DrawContinuityBadge(e.Display, "S2", p.Side2Continuity, side2HasSurface, Output.SolveResult.Side2Metrics, anchor2, Definition.G2Metric, ModelAbsoluteTolerance);
+            if (Definition.ShowContinuityLabels)
+            {
+                DrawSideContinuityPill(e.Display, isSide1: true);
+                DrawSideContinuityPill(e.Display, isSide1: false);
+            }
+
+            DrawFlowControlBadge(e.Display, BlendHandleId.StartFlowBadge);
+            DrawFlowControlBadge(e.Display, BlendHandleId.EndFlowBadge);
         }
 
         // 7. Live Rhino-style Osnap indicator while dragging Modify Range or ShortPath handles
@@ -1032,8 +1388,6 @@ public sealed class BlendDisplayConduit : DisplayConduit, IDisposable
 
         bool isHighlighted = ActiveHandle == id || HoveredHandle == id;
         Color arrowColor = isHighlighted ? Color.Yellow : Color.FromArgb(40, 220, 140);
-        Color dotBg = isHighlighted ? Color.Gold : Color.FromArgb(25, 125, 85);
-        Color dotText = isHighlighted ? Color.Black : Color.White;
 
         display.DrawLine(origin, tip, arrowColor, isHighlighted ? 4 : 3);
         if (IsPointInFrontOfNearPlane(display.Viewport, tip))
@@ -1042,10 +1396,14 @@ public sealed class BlendDisplayConduit : DisplayConduit, IDisposable
             display.DrawPoint(tip, PointStyle.RoundControlPoint, isHighlighted ? 8 : 6, arrowColor);
         }
 
-        Vector3d dir = tip - origin;
-        Point3d labelPt = dir.Unitize() ? tip + dir * (origin.DistanceTo(tip) * 0.18) : tip;
-        if (IsPointInFrontOfNearPlane(display.Viewport, labelPt))
-            display.DrawDot(labelPt, label, dotBg, dotText);
+        // Keep viewport uncluttered at rest (matching Fillet's Size handle); show numeric badge on hover/drag.
+        if (isHighlighted)
+        {
+            Vector3d dir = tip - origin;
+            Point3d labelPt = dir.Unitize() ? tip + dir * (origin.DistanceTo(tip) * 0.18) : tip;
+            if (IsPointInFrontOfNearPlane(display.Viewport, labelPt))
+                display.DrawDot(labelPt, label, ConduitPrimitives.HighlightGoldColor, Color.Black);
+        }
     }
 
     /// <summary>
@@ -1263,30 +1621,94 @@ public sealed class BlendDisplayConduit : DisplayConduit, IDisposable
         BlendHandleId id,
         Point3d origin,
         Vector3d dir,
-        double length,
-        string tag)
+        double worldHint,
+        Color baseColor,
+        string hoverTag)
     {
-        if (!origin.IsValid || !dir.IsValid || length <= 1e-6)
+        if (!origin.IsValid || !dir.Unitize())
             return;
 
-        Point3d tip = origin + dir * length;
+        double len = ComputeHandleWorldLength(display.Viewport, origin, worldHint, FlipArrowTargetPixels);
+        Point3d tip = origin + dir * len;
         bool isHighlighted = HoveredHandle == id || ActiveHandle == id;
-        Color arrowColor = isHighlighted ? Color.FromArgb(255, 195, 30) : Color.FromArgb(228, 42, 42);
-        int thickness = isHighlighted ? 3 : 2;
-        double headPx = isHighlighted ? 16.0 : 14.0;
+        Color arrowColor = isHighlighted ? ConduitPrimitives.HighlightGoldColor : baseColor;
+        int thickness = isHighlighted ? 4 : 3;
+        double headPx = isHighlighted ? 17.0 : 14.0;
 
         display.DrawLine(origin, tip, arrowColor, thickness);
         if (IsPointInFrontOfNearPlane(display.Viewport, tip))
             display.DrawArrowHead(tip, dir, arrowColor, headPx, 0.0);
         if (IsPointInFrontOfNearPlane(display.Viewport, origin))
-            display.DrawPoint(origin, PointStyle.RoundControlPoint, isHighlighted ? 6 : 4, arrowColor);
+            display.DrawPoint(origin, PointStyle.RoundControlPoint, isHighlighted ? 7 : 5, arrowColor);
 
         if (isHighlighted)
         {
-            Point3d labelPt = tip + dir * System.Math.Max(length * 0.25, 0.12);
+            Point3d labelPt = tip + dir * (len * 0.22);
             if (IsPointInFrontOfNearPlane(display.Viewport, labelPt))
-                display.DrawDot(labelPt, tag, Color.Gold, Color.Black);
+                display.DrawDot(labelPt, hoverTag, ConduitPrimitives.HighlightGoldColor, Color.Black);
         }
+    }
+
+    private void DrawSideContinuityPill(DisplayPipeline display, bool isSide1)
+    {
+        if (!TryComputeContinuityPillLayout(
+                display.Viewport,
+                isSide1,
+                out _,
+                out Point3d anchor,
+                out float offsetX,
+                out float offsetY,
+                out string labelText,
+                out bool passed))
+        {
+            return;
+        }
+
+        BlendHandleId id = isSide1 ? BlendHandleId.Side1ContinuityPill : BlendHandleId.Side2ContinuityPill;
+        bool highlighted = ActiveHandle == id || HoveredHandle == id;
+
+        ConduitPrimitives.DrawContinuityPillTag(
+            display,
+            anchor,
+            offsetX,
+            offsetY,
+            labelText,
+            accentColor: isSide1 ? Side1PinkColor : Side2YellowColor,
+            passed: passed,
+            highlighted: highlighted,
+            out _,
+            minWidth: 74f,
+            height: 22f);
+    }
+
+    private void DrawFlowControlBadge(DisplayPipeline display, BlendHandleId id)
+    {
+        if (!TryGetFlowBadgeRect(
+                display.Viewport,
+                id,
+                out _,
+                out Point3d anchor,
+                out float offsetX,
+                out float offsetY,
+                out string labelText))
+        {
+            return;
+        }
+
+        bool highlighted = ActiveHandle == id || HoveredHandle == id;
+
+        ConduitPrimitives.DrawContinuityPillTag(
+            display,
+            anchor,
+            offsetX,
+            offsetY,
+            labelText,
+            accentColor: FlowBlueColor,
+            passed: true,
+            highlighted: highlighted,
+            out _,
+            minWidth: 82f,
+            height: 20f);
     }
 
     private static bool TryGetNearPlaneClip(RhinoViewport viewport, out Point3d eyeOrigin, out Vector3d camDir)
@@ -1328,44 +1750,5 @@ public sealed class BlendDisplayConduit : DisplayConduit, IDisposable
                 return true;
         }
         return false;
-    }
-
-    private static void DrawContinuityBadge(
-        DisplayPipeline display,
-        string prefix,
-        ContinuityOrder target,
-        bool hasSurface,
-        BoundaryContinuityMetrics m,
-        Point3d anchor,
-        G2MetricMode g2Metric,
-        double modelAbsoluteTolerance)
-    {
-        // Free-curve boundaries have no parent surface, so render and evaluate G0 only.
-        ContinuityOrder effectiveTarget = hasSurface ? target : ContinuityOrder.G0;
-
-        bool g0Ok = m.MaxPositionError <= System.Math.Max(modelAbsoluteTolerance, 1e-6);
-        bool g1Ok = effectiveTarget < ContinuityOrder.G1 || m.MaxTangentAngleDeg <= 0.1;
-        bool g2Ok = effectiveTarget < ContinuityOrder.G2
-            || m.MaxCurvatureAbsoluteError <= 1e-3
-            || (g2Metric == G2MetricMode.AliasNormalized
-                ? m.MaxCurvatureAliasError <= 0.05
-                : m.MaxCurvatureRelativeError <= 0.02);
-        bool g3Ok = effectiveTarget < ContinuityOrder.G3 || m.MaxCurvatureRateError <= 0.02;
-        bool allOk = g0Ok && g1Ok && g2Ok && g3Ok;
-
-        string g2Text = g2Metric == G2MetricMode.AliasNormalized
-            ? $"{m.MaxCurvatureAliasError:F3}"
-            : $"{m.MaxCurvatureRelativeError * 100.0:F1}%";
-
-        string text = effectiveTarget switch
-        {
-            ContinuityOrder.G0 => $"{prefix} G0:{m.MaxPositionError:F3}",
-            ContinuityOrder.G1 => $"{prefix} G0:{m.MaxPositionError:F3} G1:{m.MaxTangentAngleDeg:F2}°",
-            ContinuityOrder.G2 => $"{prefix} G0:{m.MaxPositionError:F3} G1:{m.MaxTangentAngleDeg:F2}° G2:{g2Text}",
-            _ => $"{prefix} G0:{m.MaxPositionError:F3} G1:{m.MaxTangentAngleDeg:F2}° G2:{g2Text} G3:{m.MaxCurvatureRateError:F3}"
-        };
-
-        Color bg = allOk ? Color.FromArgb(30, 140, 75) : Color.FromArgb(195, 55, 45);
-        display.DrawDot(anchor, text, bg, Color.White);
     }
 }

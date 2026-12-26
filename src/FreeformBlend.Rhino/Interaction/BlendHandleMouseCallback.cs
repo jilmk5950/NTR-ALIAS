@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
 using FreeformBlend.Core.Math;
 using FreeformBlend.Core.Models;
 using FreeformBlend.Core.Solver;
@@ -224,8 +225,8 @@ public sealed class BlendHandleMouseCallback : MouseCallback, IDisposable
             return;
         }
 
-        // Clicking a red flip arrow immediately toggles the corresponding side's 180-degree cross-tangent
-        // departure direction and records a clean undo snapshot.
+        // Clicking a Side 1 (Pink) / Side 2 (Yellow) flip arrow immediately toggles the corresponding side's
+        // 180-degree cross-tangent departure direction and records a clean undo snapshot.
         if (hit is BlendHandleId.FlipSide1Tangent or BlendHandleId.FlipSide2Tangent)
         {
             var flipDef = _getDefinition();
@@ -234,6 +235,68 @@ public sealed class BlendHandleMouseCallback : MouseCallback, IDisposable
                 : flipDef.Parameters with { FlipSide2Tangent = !flipDef.Parameters.FlipSide2Tangent };
             _conduit.HoveredHandle = hit;
             _onDefinitionEdited(flipDef);
+            _onDragCompleted();
+            e.Cancel = true;
+            _onRedrawRequested();
+            return;
+        }
+
+        // Clicking a Side 1 / Side 2 continuity pill cycles G0 -> G1 -> G2 -> G3 -> G0 on that side.
+        if (hit is BlendHandleId.Side1ContinuityPill or BlendHandleId.Side2ContinuityPill)
+        {
+            var contDef = _getDefinition();
+            if (hit == BlendHandleId.Side1ContinuityPill)
+            {
+                var next = (ContinuityOrder)(((int)contDef.Parameters.Side1Continuity + 1) % 4);
+                contDef.Parameters = contDef.Parameters with { Side1Continuity = next };
+            }
+            else
+            {
+                var next = (ContinuityOrder)(((int)contDef.Parameters.Side2Continuity + 1) % 4);
+                contDef.Parameters = contDef.Parameters with { Side2Continuity = next };
+            }
+
+            _conduit.HoveredHandle = hit;
+            _onDefinitionEdited(contDef);
+            _onDragCompleted();
+            e.Cancel = true;
+            _onRedrawRequested();
+            return;
+        }
+
+        // Clicking a Start / End Flow Control pill cycles EdgeAlignMode (matching FilletMouseCallback)
+        // and releases any manual range override on that end so the new flow mode responds immediately.
+        if (hit is BlendHandleId.StartFlowBadge or BlendHandleId.EndFlowBadge)
+        {
+            var flowDef = _getDefinition();
+            var fp = flowDef.Parameters;
+            if (hit == BlendHandleId.StartFlowBadge)
+            {
+                flowDef.Parameters = fp with
+                {
+                    StartAlign = CycleFlowMode(fp.StartAlign),
+                    Side1RangeStart = fp.FlipSide1Direction ? fp.Side1RangeStart : 0.0,
+                    Side1RangeEnd = fp.FlipSide1Direction ? 1.0 : fp.Side1RangeEnd,
+                    Side2RangeStart = fp.FlipSide2Direction ? fp.Side2RangeStart : 0.0,
+                    Side2RangeEnd = fp.FlipSide2Direction ? 1.0 : fp.Side2RangeEnd,
+                    RangeStartManual = false
+                };
+            }
+            else
+            {
+                flowDef.Parameters = fp with
+                {
+                    EndAlign = CycleFlowMode(fp.EndAlign),
+                    Side1RangeStart = fp.FlipSide1Direction ? 0.0 : fp.Side1RangeStart,
+                    Side1RangeEnd = fp.FlipSide1Direction ? fp.Side1RangeEnd : 1.0,
+                    Side2RangeStart = fp.FlipSide2Direction ? 0.0 : fp.Side2RangeStart,
+                    Side2RangeEnd = fp.FlipSide2Direction ? fp.Side2RangeEnd : 1.0,
+                    RangeEndManual = false
+                };
+            }
+
+            _conduit.HoveredHandle = hit;
+            _onDefinitionEdited(flowDef);
             _onDragCompleted();
             e.Cancel = true;
             _onRedrawRequested();
@@ -627,6 +690,47 @@ public sealed class BlendHandleMouseCallback : MouseCallback, IDisposable
             return BlendHandleId.None;
 
         var p = _conduit.Definition.Parameters;
+        bool s1HasSrf = false;
+        foreach (var s in _conduit.Output.Side1Input.Samples)
+        {
+            if (s.HasSurface) { s1HasSrf = true; break; }
+        }
+        bool s2HasSrf = false;
+        foreach (var s in _conduit.Output.Side2Input.Samples)
+        {
+            if (s.HasSurface) { s2HasSrf = true; break; }
+        }
+
+        // Priority 0 (highest): Clickable 2D HUD Continuity Pills & Start/End Flow Control Pills (matching FilletMouseCallback).
+        if (_conduit.Definition.ShowContinuityLabels)
+        {
+            if (s1HasSrf &&
+                _conduit.TryGetContinuityPillRect(viewport, isSide1: true, out RectangleF r1, out _, out _) &&
+                r1.Contains((float)screenX, (float)screenY))
+            {
+                return BlendHandleId.Side1ContinuityPill;
+            }
+
+            if (s2HasSrf &&
+                _conduit.TryGetContinuityPillRect(viewport, isSide1: false, out RectangleF r2, out _, out _) &&
+                r2.Contains((float)screenX, (float)screenY))
+            {
+                return BlendHandleId.Side2ContinuityPill;
+            }
+        }
+
+        if (_conduit.TryGetFlowBadgeRect(viewport, BlendHandleId.StartFlowBadge, out RectangleF rsFlow, out _, out _, out _, out _) &&
+            rsFlow.Contains((float)screenX, (float)screenY))
+        {
+            return BlendHandleId.StartFlowBadge;
+        }
+
+        if (_conduit.TryGetFlowBadgeRect(viewport, BlendHandleId.EndFlowBadge, out RectangleF reFlow, out _, out _, out _, out _) &&
+            reFlow.Contains((float)screenX, (float)screenY))
+        {
+            return BlendHandleId.EndFlowBadge;
+        }
+
         bool isCustom = p.BlendControl == BlendControlMode.Custom;
         BlendHandleId best = BlendHandleId.None;
         double bestDist = HitRadiusPixels;
@@ -792,27 +896,39 @@ public sealed class BlendHandleMouseCallback : MouseCallback, IDisposable
             Test(BlendHandleId.ShortPathS2Mid, true);
         }
 
-        bool s1HasSrf = false;
-        foreach (var s in _conduit.Output.Side1Input.Samples)
+        if (s1HasSrf && p.Side1Continuity >= ContinuityOrder.G1 &&
+            _conduit.Output.FlipTan1Origin.IsValid && _conduit.Output.FlipTan1Direction.IsValid)
         {
-            if (s.HasSurface) { s1HasSrf = true; break; }
-        }
-        bool s2HasSrf = false;
-        foreach (var s in _conduit.Output.Side2Input.Samples)
-        {
-            if (s.HasSurface) { s2HasSrf = true; break; }
+            Vector3d d1 = _conduit.Output.FlipTan1Direction;
+            if (d1.Unitize())
+            {
+                double len1 = BlendDisplayConduit.ComputeHandleWorldLength(
+                    viewport, _conduit.Output.FlipTan1Origin, _conduit.Output.FlipTan1Length, BlendDisplayConduit.FlipArrowTargetPixels);
+                TestSegmentHandle(
+                    BlendHandleId.FlipSide1Tangent,
+                    true,
+                    _conduit.Output.FlipTan1Origin,
+                    _conduit.Output.FlipTan1Origin + d1 * len1,
+                    maxHitPx: 16.0);
+            }
         }
 
-        TestSegmentHandle(
-            BlendHandleId.FlipSide1Tangent,
-            s1HasSrf && p.Side1Continuity >= ContinuityOrder.G1,
-            _conduit.Output.FlipTan1Origin,
-            _conduit.Output.FlipTan1Origin + _conduit.Output.FlipTan1Direction * _conduit.Output.FlipTan1Length);
-        TestSegmentHandle(
-            BlendHandleId.FlipSide2Tangent,
-            s2HasSrf && p.Side2Continuity >= ContinuityOrder.G1,
-            _conduit.Output.FlipTan2Origin,
-            _conduit.Output.FlipTan2Origin + _conduit.Output.FlipTan2Direction * _conduit.Output.FlipTan2Length);
+        if (s2HasSrf && p.Side2Continuity >= ContinuityOrder.G1 &&
+            _conduit.Output.FlipTan2Origin.IsValid && _conduit.Output.FlipTan2Direction.IsValid)
+        {
+            Vector3d d2 = _conduit.Output.FlipTan2Direction;
+            if (d2.Unitize())
+            {
+                double len2 = BlendDisplayConduit.ComputeHandleWorldLength(
+                    viewport, _conduit.Output.FlipTan2Origin, _conduit.Output.FlipTan2Length, BlendDisplayConduit.FlipArrowTargetPixels);
+                TestSegmentHandle(
+                    BlendHandleId.FlipSide2Tangent,
+                    true,
+                    _conduit.Output.FlipTan2Origin,
+                    _conduit.Output.FlipTan2Origin + d2 * len2,
+                    maxHitPx: 16.0);
+            }
+        }
 
         // Also allow grabbing the blue Crown anchor disk directly on the surface.
         if (p.CrownMode != CrownMode.Off && IsPointInFrontOfCamera(_conduit.Output.CrownSurfacePoint))
@@ -1460,6 +1576,15 @@ public sealed class BlendHandleMouseCallback : MouseCallback, IDisposable
             }
         }
     }
+
+    private static EdgeAlignMode CycleFlowMode(EdgeAlignMode current) => current switch
+    {
+        EdgeAlignMode.Default => EdgeAlignMode.Edge,
+        EdgeAlignMode.Edge => EdgeAlignMode.ConnectEnds,
+        EdgeAlignMode.ConnectEnds => EdgeAlignMode.Extend,
+        EdgeAlignMode.Extend => EdgeAlignMode.Perpendicular,
+        _ => EdgeAlignMode.Default
+    };
 
     private static bool IsCustomCvAxisHandle(BlendHandleId id) =>
         id is BlendHandleId.CustomCvAxisV or BlendHandleId.CustomCvAxisU or BlendHandleId.CustomCvAxisN;
