@@ -115,6 +115,21 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
     private readonly CheckBox _intersectFlangesCheck = ControlWindowPrimitives.CreateCheckBox(
         "Intersect Flanges", "Trim adjacent G0 corner flanges against their mutual intersection");
 
+    // Crown controls (Phase 2 S1)
+    private readonly DropDown _crownMode = ControlWindowPrimitives.CreateCompactDropDown("Off", "Proportional", "Absolute");
+    private readonly Panel _crownDetailsPanel = new();
+    private readonly Slider _crownSlider = ControlWindowPrimitives.CreateSmoothSlider(0, 500, 50);
+    private readonly NumericStepper _crownNum = ControlWindowPrimitives.CreateStepper(
+        0.0, 0.50, 0.005, 3, 62, "Crown arch height (Proportional ratio or Absolute units)");
+    private readonly CheckBox _flipCrownCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Flip Crown", "Invert crown bulge direction");
+    private readonly Slider _crownShapeSlider = ControlWindowPrimitives.CreateSmoothSlider(20, 200, 20);
+    private readonly NumericStepper _crownShapeNum = ControlWindowPrimitives.CreateStepper(
+        0.20, 2.00, 0.05, 2, 62, "Crown shape fullness (1.0 = quadratic; <1 sharper, >1 fuller cubic)");
+    private readonly Slider _crownPosSlider = ControlWindowPrimitives.CreateSmoothSlider(-100, 100, 25);
+    private readonly NumericStepper _crownPosNum = ControlWindowPrimitives.CreateStepper(
+        -1.00, 1.00, 0.05, 2, 62, "Crown peak offset along V [-1..+1]");
+
     // --- Tab 2: Options ---
     private readonly DropDown _outputType = ControlWindowPrimitives.CreateCompactDropDown(
         "Single Surface", "Multiple Surfaces");
@@ -180,16 +195,16 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         _stepperCommitTimer = new UITimer { Interval = 0.50 };
         _stepperCommitTimer.Elapsed += (_, _) => FlushPendingStepperCommit();
 
-        var dropDowns = new List<DropDown> { _draftType, _angleMode, _outputType, _dragUpdate };
+        var dropDowns = new List<DropDown> { _draftType, _angleMode, _crownMode, _outputType, _dragUpdate };
         dropDowns.AddRange(_vectorPanel.TrackedDropDowns);
         _allDropDowns = dropDowns.ToArray();
 
-        _allSteppers = [_lengthNum, _angleNum, _uDegNum, _maxSpansNum, _dragSensNum];
+        _allSteppers = [_lengthNum, _angleNum, _crownNum, _crownShapeNum, _crownPosNum, _uDegNum, _maxSpansNum, _dragSensNum];
 
         var spaceControls = new List<Control>
         {
             _flipDirectionCheck, _flipAngleCheck, _doubleSidedCheck, _doubleSidedSingleCheck,
-            _intersectFlangesCheck, _bezierCheck, _explicitControlCheck,
+            _intersectFlangesCheck, _flipCrownCheck, _bezierCheck, _explicitControlCheck,
             _showCvHullCheck, _showPullVectorCheck, _createHistoryCheck
         };
         spaceControls.AddRange(_vectorPanel.TrackedSpaceConsumingControls);
@@ -306,6 +321,24 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         stack.Items.Add(_doubleSidedSinglePanel);
         stack.Items.Add(_intersectFlangesCheck);
 
+        stack.Items.Add(ControlWindowPrimitives.MakeSectionHeader("Crown"));
+        stack.Items.Add(ControlWindowPrimitives.MakeLabeledRow("Crown Mode", _crownMode, 72));
+        _crownDetailsPanel.Content = new StackLayout
+        {
+            Orientation = Orientation.Vertical,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Spacing = 3,
+            Padding = new Padding(8, 1, 0, 0),
+            Items =
+            {
+                ControlWindowPrimitives.MakeSliderRow("Crown", _crownSlider, _crownNum, 56),
+                _flipCrownCheck,
+                ControlWindowPrimitives.MakeSliderRow("Shape", _crownShapeSlider, _crownShapeNum, 56),
+                ControlWindowPrimitives.MakeSliderRow("Position", _crownPosSlider, _crownPosNum, 56)
+            }
+        };
+        stack.Items.Add(_crownDetailsPanel);
+
         return new TabPage
         {
             Text = "Draft",
@@ -317,7 +350,7 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
     {
         var tipLabel = new Label
         {
-            Text = "Viewport: Drag Length tip arrow or Angle mid-shaft dot (Ctrl = 0.15x).\n" +
+            Text = "Viewport: Drag Length tip arrow, Angle rotation arc arrow, or Crown arrow (Ctrl = 0.15x).\n" +
                    "Click ○──▶ Flip arrow to reverse direction. Quick right-click commits.",
             Font = ControlWindowPrimitives.DiagFont,
             TextColor = ControlWindowPrimitives.MutedTextColor,
@@ -462,6 +495,71 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         _doubleSidedSingleCheck.CheckedChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
         _intersectFlangesCheck.CheckedChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
 
+        // Crown controls
+        _crownMode.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            UpdateCrownLimits();
+            UpdateConditionalVisibility();
+            _suppressEvents = false;
+            EmitChanged();
+        };
+        _crownSlider.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            double scale = _crownMode.SelectedIndex == (int)CrownMode.Absolute ? 10.0 : 1000.0;
+            _crownNum.Value = System.Math.Clamp(_crownSlider.Value / scale, _crownNum.MinValue, _crownNum.MaxValue);
+            _suppressEvents = false;
+            EmitSliderDragging();
+        };
+        _crownSlider.MouseUp += (_, _) => _sliderSettleGuard.CompleteNow();
+        _crownNum.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            double scale = _crownMode.SelectedIndex == (int)CrownMode.Absolute ? 10.0 : 1000.0;
+            _crownSlider.Value = System.Math.Clamp((int)System.Math.Round(_crownNum.Value * scale), _crownSlider.MinValue, _crownSlider.MaxValue);
+            _suppressEvents = false;
+            EmitStepperChanged();
+        };
+        _flipCrownCheck.CheckedChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
+        _crownShapeSlider.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            _crownShapeNum.Value = System.Math.Clamp(_crownShapeSlider.Value / 100.0, _crownShapeNum.MinValue, _crownShapeNum.MaxValue);
+            _suppressEvents = false;
+            EmitSliderDragging();
+        };
+        _crownShapeSlider.MouseUp += (_, _) => _sliderSettleGuard.CompleteNow();
+        _crownShapeNum.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            _crownShapeSlider.Value = System.Math.Clamp((int)System.Math.Round(_crownShapeNum.Value * 100.0), _crownShapeSlider.MinValue, _crownShapeSlider.MaxValue);
+            _suppressEvents = false;
+            EmitStepperChanged();
+        };
+        _crownPosSlider.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            _crownPosNum.Value = System.Math.Clamp(_crownPosSlider.Value / 100.0, _crownPosNum.MinValue, _crownPosNum.MaxValue);
+            _suppressEvents = false;
+            EmitSliderDragging();
+        };
+        _crownPosSlider.MouseUp += (_, _) => _sliderSettleGuard.CompleteNow();
+        _crownPosNum.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            _crownPosSlider.Value = System.Math.Clamp((int)System.Math.Round(_crownPosNum.Value * 100.0), _crownPosSlider.MinValue, _crownPosSlider.MaxValue);
+            _suppressEvents = false;
+            EmitStepperChanged();
+        };
+
         _outputType.SelectedIndexChanged += (_, _) =>
         {
             if (_suppressEvents) return;
@@ -551,6 +649,18 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
             _doubleSidedSingleCheck.Checked = p.DoubleSidedSingleSurface;
             _intersectFlangesCheck.Checked = p.IntersectFlanges;
 
+            _crownMode.SelectedIndex = (int)p.CrownMode;
+            UpdateCrownLimits();
+            double crownVal = p.CrownMode == CrownMode.Off ? System.Math.Clamp(p.Crown, 0.0, 0.50) : System.Math.Clamp(p.Crown, _crownNum.MinValue, _crownNum.MaxValue);
+            double crownScale = p.CrownMode == CrownMode.Absolute ? 10.0 : 1000.0;
+            _crownNum.Value = crownVal;
+            _crownSlider.Value = System.Math.Clamp((int)System.Math.Round(crownVal * crownScale), _crownSlider.MinValue, _crownSlider.MaxValue);
+            _flipCrownCheck.Checked = p.FlipCrown;
+            _crownShapeNum.Value = p.EffectiveCrownShape;
+            _crownShapeSlider.Value = System.Math.Clamp((int)System.Math.Round(p.EffectiveCrownShape * 100.0), _crownShapeSlider.MinValue, _crownShapeSlider.MaxValue);
+            _crownPosNum.Value = p.EffectiveCrownPosition;
+            _crownPosSlider.Value = System.Math.Clamp((int)System.Math.Round(p.EffectiveCrownPosition * 100.0), _crownPosSlider.MinValue, _crownPosSlider.MaxValue);
+
             _outputType.SelectedIndex = (int)p.OutputType;
             _bezierCheck.Checked = p.BezierSurfaces;
             _explicitControlCheck.Checked = p.ExplicitControl;
@@ -588,6 +698,14 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
             double deg = def.Parameters.EffectiveAngleDegrees;
             _angleNum.Value = System.Math.Clamp(deg, _angleNum.MinValue, _angleNum.MaxValue);
             _angleSlider.Value = System.Math.Clamp((int)System.Math.Round(_angleNum.Value * 10.0), _angleSlider.MinValue, _angleSlider.MaxValue);
+
+            if (def.Parameters.CrownMode != CrownMode.Off)
+            {
+                double crownScale = def.Parameters.CrownMode == CrownMode.Absolute ? 10.0 : 1000.0;
+                double crownVal = System.Math.Clamp(def.Parameters.Crown, _crownNum.MinValue, _crownNum.MaxValue);
+                _crownNum.Value = crownVal;
+                _crownSlider.Value = System.Math.Clamp((int)System.Math.Round(crownVal * crownScale), _crownSlider.MinValue, _crownSlider.MaxValue);
+            }
         }
         finally
         {
@@ -684,11 +802,26 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         _doubleSidedSinglePanel.Visible = dblSided;
         _doubleSidedSingleCheck.Enabled = dblSided;
 
+        _crownDetailsPanel.Visible = _crownMode.SelectedIndex != (int)CrownMode.Off;
+
         bool multiSurf = _outputType.SelectedIndex == (int)BlendOutputType.MultipleSurfaces;
         _bezierPanel.Visible = multiSurf;
         _bezierCheck.Enabled = multiSurf;
 
         _explicitPanel.Visible = _explicitControlCheck.Checked == true;
+    }
+
+    private void UpdateCrownLimits()
+    {
+        bool isAbs = _crownMode.SelectedIndex == (int)CrownMode.Absolute;
+        double max = isAbs ? 50.0 : 0.50;
+        double scale = isAbs ? 10.0 : 1000.0;
+        _crownNum.MinValue = 0.0;
+        _crownNum.MaxValue = max;
+        _crownNum.Increment = isAbs ? 0.1 : 0.005;
+        _crownNum.DecimalPlaces = isAbs ? 2 : 3;
+        _crownNum.Value = System.Math.Clamp(_crownNum.Value, 0.0, max);
+        _crownSlider.Value = System.Math.Clamp((int)System.Math.Round(_crownNum.Value * scale), _crownSlider.MinValue, _crownSlider.MaxValue);
     }
 
     private DraftDefinition ReadDefinitionFromUi()
@@ -714,7 +847,12 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
             BezierSurfaces = _bezierCheck.Checked == true,
             ExplicitControl = _explicitControlCheck.Checked == true,
             UDegree = System.Math.Clamp((int)System.Math.Round(_uDegNum.Value), 1, 9),
-            MaxSpans = System.Math.Clamp((int)System.Math.Round(_maxSpansNum.Value), 1, SingleSpanBlendSolver.MaxExplicitSpans)
+            MaxSpans = System.Math.Clamp((int)System.Math.Round(_maxSpansNum.Value), 1, SingleSpanBlendSolver.MaxExplicitSpans),
+            CrownMode = (CrownMode)System.Math.Clamp(_crownMode.SelectedIndex, 0, 2),
+            Crown = System.Math.Max(0.0, _crownNum.Value),
+            FlipCrown = _flipCrownCheck.Checked == true,
+            CrownShape = System.Math.Clamp(_crownShapeNum.Value, 0.20, 2.00),
+            CrownPosition = System.Math.Clamp(_crownPosNum.Value, -1.0, 1.0)
         };
 
         updated.ShowControlPolygon = _showCvHullCheck.Checked == true;

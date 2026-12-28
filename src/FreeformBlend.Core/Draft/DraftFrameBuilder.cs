@@ -218,6 +218,48 @@ public static class DraftFrameBuilder
         }
     }
 
+    /// <summary>
+    /// Computes unit Crown arch normals perpendicular to both edge tangent and ruling direction (t_i x d_i),
+    /// maintaining continuous orientation along smooth curves and closed loops.
+    /// </summary>
+    public static Vec3[] ComputeCrownNormals(
+        IReadOnlyList<EdgeSample> samples,
+        IReadOnlyList<Vec3> directions,
+        bool flipCrown)
+    {
+        int count = System.Math.Min(samples.Count, directions.Count);
+        var normals = new Vec3[count];
+        double sign = flipCrown ? -1.0 : 1.0;
+        Vec3 prevNormal = Vec3.ZAxis;
+        bool hasPrev = false;
+
+        for (int i = 0; i < count; i++)
+        {
+            Vec3 t = samples[i].EdgeTangent.UnitizeOrDefault(Vec3.XAxis);
+            Vec3 d = directions[i].UnitizeOrDefault(Vec3.ZAxis);
+            Vec3 raw = Vec3.Cross(t, d);
+            Vec3 n;
+            if (raw.TryUnitize(out var unitRaw, 1e-8))
+            {
+                n = unitRaw * sign;
+            }
+            else if (hasPrev)
+            {
+                n = prevNormal;
+            }
+            else
+            {
+                n = ArbitraryPerpendicular(d) * sign;
+            }
+
+            prevNormal = n;
+            hasPrev = true;
+            normals[i] = n;
+        }
+
+        return normals;
+    }
+
     private static Vec3 ArbitraryPerpendicular(Vec3 unitAxis)
     {
         Vec3 refAxis = System.Math.Abs(unitAxis.X) < 0.9 ? Vec3.XAxis : Vec3.YAxis;

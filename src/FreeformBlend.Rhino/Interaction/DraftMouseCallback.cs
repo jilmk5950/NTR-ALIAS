@@ -110,6 +110,20 @@ public sealed class DraftMouseCallback : MouseCallback
                     _onRedrawRequested();
                     return;
 
+                case DraftHandleKind.CrownArrow:
+                    if (!_conduit.TryGetCrownHandleGeometry(vp, out Point3d cBase, out _, out Vector3d cDir))
+                        return;
+                    _draggingHandle = DraftHandleKind.CrownArrow;
+                    _conduit.ActiveHandle = DraftHandleKind.CrownArrow;
+                    _dragOrigin = cBase;
+                    _dragAxis = cDir;
+                    _dragAxis.Unitize();
+                    _dragInitialValue = def.Parameters.Crown;
+                    SeedAxisScalarDrag(vp, e.ViewportPoint.X, e.ViewportPoint.Y, _dragInitialValue);
+                    e.Cancel = true;
+                    _onRedrawRequested();
+                    return;
+
                 case DraftHandleKind.AngleDot:
                 {
                     _draggingHandle = DraftHandleKind.AngleDot;
@@ -231,6 +245,22 @@ public sealed class DraftMouseCallback : MouseCallback
                 _onDefinitionEdited(def, true);
             }
         }
+        else if (_draggingHandle == DraftHandleKind.CrownArrow)
+        {
+            double maxCrown = def.Parameters.MaxCrownValue;
+            double chordSpan = (def.Parameters.DoubleSided && def.Parameters.DoubleSidedSingleSurface)
+                ? (2.0 * def.Parameters.EffectiveLength)
+                : def.Parameters.EffectiveLength;
+            double scale = def.Parameters.CrownMode == FreeformBlend.Core.Models.CrownMode.Proportional
+                ? (1.0 / System.Math.Max(chordSpan, 1e-3))
+                : 1.0;
+            double newCrown = _scalarTracker.Advance(dist * scale, _dragInitialValue, sens, 0.0, maxCrown);
+            if (System.Math.Abs(newCrown - def.Parameters.Crown) > 1e-4)
+            {
+                def.Parameters = def.Parameters with { Crown = newCrown };
+                _onDefinitionEdited(def, true);
+            }
+        }
         else if (_draggingHandle == DraftHandleKind.AngleDot)
         {
             double limit = def.Parameters.MaxAngleDegrees;
@@ -256,9 +286,14 @@ public sealed class DraftMouseCallback : MouseCallback
         if (vp.GetFrustumLine(screenX, screenY, out Line mouseRay) &&
             MouseDragPrimitives.TryComputeAxisDragDistance(vp, screenX, screenY, mouseRay, _dragOrigin, _dragAxis, out double dist))
         {
-            double seedDist = _draggingHandle == DraftHandleKind.AngleDot
-                ? dist * (45.0 / System.Math.Max(_getDefinition().Parameters.EffectiveLength, 1.0))
-                : dist;
+            var p = _getDefinition().Parameters;
+            double seedDist = _draggingHandle switch
+            {
+                DraftHandleKind.AngleDot => dist * (45.0 / System.Math.Max(p.EffectiveLength, 1.0)),
+                DraftHandleKind.CrownArrow when p.CrownMode == FreeformBlend.Core.Models.CrownMode.Proportional =>
+                    dist / System.Math.Max((p.DoubleSided && p.DoubleSidedSingleSurface) ? (2.0 * p.EffectiveLength) : p.EffectiveLength, 1e-3),
+                _ => dist
+            };
             _scalarTracker.Seed(seedDist, initialValue);
         }
     }
@@ -299,6 +334,14 @@ public sealed class DraftMouseCallback : MouseCallback
         else if (MouseDragPrimitives.TryHitTestPoint(vp, screenX, screenY, angleDot, 16.0, out _))
         {
             return DraftHandleKind.AngleDot;
+        }
+
+        // Priority 4: Crown arch-height arrow
+        if (_conduit.TryGetCrownHandleGeometry(vp, out Point3d crownBase, out Point3d crownTip, out _) &&
+            (MouseDragPrimitives.TryHitTestPoint(vp, screenX, screenY, crownTip, 18.0, out _) ||
+             MouseDragPrimitives.TryHitTestSegment(vp, screenX, screenY, crownBase, crownTip, 14.0, out _)))
+        {
+            return DraftHandleKind.CrownArrow;
         }
 
         // Fallback: clicking along the upper half of the length shaft also grabs LengthTip

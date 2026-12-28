@@ -998,6 +998,9 @@ public sealed class FreeformBlendPlugin : PlugIn
         if (pullMode == AlignVectorMode.Picked)
             pullMode = AlignVectorMode.Z;
 
+        var savedCrownMode = (CrownMode)System.Math.Clamp(Settings.GetInteger("DraftPref.CrownMode", (int)p.CrownMode), 0, 2);
+        double maxCrown = savedCrownMode == CrownMode.Absolute ? 50.0 : 0.50;
+
         def.Parameters = p with
         {
             Type = effectiveType,
@@ -1016,7 +1019,12 @@ public sealed class FreeformBlendPlugin : PlugIn
             BezierSurfaces = Settings.GetBool("DraftPref.BezierSurfaces", p.BezierSurfaces),
             ExplicitControl = Settings.GetBool("DraftPref.ExplicitControl", p.ExplicitControl),
             UDegree = System.Math.Clamp(Settings.GetInteger("DraftPref.UDegree", p.UDegree), 1, 9),
-            MaxSpans = System.Math.Clamp(Settings.GetInteger("DraftPref.MaxSpans", p.MaxSpans), 1, SingleSpanBlendSolver.MaxExplicitSpans)
+            MaxSpans = System.Math.Clamp(Settings.GetInteger("DraftPref.MaxSpans", p.MaxSpans), 1, SingleSpanBlendSolver.MaxExplicitSpans),
+            CrownMode = savedCrownMode,
+            Crown = System.Math.Clamp(Settings.GetDouble("DraftPref.Crown", p.Crown), 0.0, maxCrown),
+            FlipCrown = Settings.GetBool("DraftPref.FlipCrown", p.FlipCrown),
+            CrownShape = System.Math.Clamp(Settings.GetDouble("DraftPref.CrownShape", p.CrownShape), 0.20, 2.00),
+            CrownPosition = System.Math.Clamp(Settings.GetDouble("DraftPref.CrownPosition", p.CrownPosition), -1.0, 1.0)
         };
     }
 
@@ -1069,6 +1077,11 @@ public sealed class FreeformBlendPlugin : PlugIn
         Settings.SetBool("DraftPref.ExplicitControl", p.ExplicitControl);
         Settings.SetInteger("DraftPref.UDegree", p.EffectiveUDegree);
         Settings.SetInteger("DraftPref.MaxSpans", p.EffectiveMaxSpans);
+        Settings.SetInteger("DraftPref.CrownMode", (int)p.CrownMode);
+        Settings.SetDouble("DraftPref.Crown", p.EffectiveCrown);
+        Settings.SetBool("DraftPref.FlipCrown", p.FlipCrown);
+        Settings.SetDouble("DraftPref.CrownShape", p.EffectiveCrownShape);
+        Settings.SetDouble("DraftPref.CrownPosition", p.EffectiveCrownPosition);
     }
 
     /// <summary>

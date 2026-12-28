@@ -57,6 +57,33 @@ public sealed record DraftParameters
     public int UDegree { get; init; } = 3;
     public int MaxSpans { get; init; } = 8;
 
+    // Crown controls (Phase 2 S1, matching Alias 2026 Multi-Surface Draft)
+    public CrownMode CrownMode { get; init; } = CrownMode.Off;
+    public double Crown { get; init; } = 0.05;
+    public bool FlipCrown { get; init; } = false;
+    public double CrownShape { get; init; } = 1.0;
+    public double CrownPosition { get; init; } = 0.0;
+
+    /// <summary>Returns the maximum allowed Crown value for the current CrownMode.</summary>
+    public double MaxCrownValue => CrownMode == CrownMode.Absolute ? 50.0 : 0.50;
+
+    /// <summary>Returns the sanitized Crown height/ratio clamped to [0, MaxCrownValue] (0 when Off).</summary>
+    public double EffectiveCrown =>
+        (CrownMode == CrownMode.Off || !double.IsFinite(Crown))
+            ? 0.0
+            : System.Math.Clamp(Crown, 0.0, MaxCrownValue);
+
+    /// <summary>True when Crown is enabled with a non-zero arch height.</summary>
+    public bool HasActiveCrown => CrownMode != CrownMode.Off && EffectiveCrown > 1e-7;
+
+    /// <summary>Returns the sanitized Crown shape fullness clamped to [0.20, 2.00].</summary>
+    public double EffectiveCrownShape =>
+        double.IsFinite(CrownShape) ? System.Math.Clamp(CrownShape, 0.20, 2.00) : 1.0;
+
+    /// <summary>Returns the sanitized Crown peak position clamped to [-1.0, 1.0].</summary>
+    public double EffectiveCrownPosition =>
+        double.IsFinite(CrownPosition) ? System.Math.Clamp(CrownPosition, -1.0, 1.0) : 0.0;
+
     /// <summary>Returns the sanitized flange length clamped to >= 1e-4.</summary>
     public double EffectiveLength =>
         double.IsFinite(Length) ? System.Math.Max(1e-4, Length) : 10.0;

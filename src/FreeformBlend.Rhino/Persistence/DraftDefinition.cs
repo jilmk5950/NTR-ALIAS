@@ -161,6 +161,12 @@ public sealed class DraftDefinition
         d.Set("UDegree", p.UDegree);
         d.Set("MaxSpans", p.MaxSpans);
 
+        d.Set("CrownMode", (int)p.CrownMode);
+        d.Set("Crown", p.Crown);
+        d.Set("FlipCrown", p.FlipCrown);
+        d.Set("CrownShape", p.CrownShape);
+        d.Set("CrownPosition", p.CrownPosition);
+
         d.Set("ShowControlPolygon", ShowControlPolygon);
         d.Set("ShowPullVector", ShowPullVector);
         d.Set("DragUpdate", (int)DragUpdate);
@@ -208,6 +214,9 @@ public sealed class DraftDefinition
                 d.GetDouble("PullSavedViewZ", 0.0))
         };
 
+        var crownMode = (CrownMode)System.Math.Clamp(d.GetInteger("CrownMode", (int)CrownMode.Off), 0, 2);
+        double maxCrown = crownMode == CrownMode.Absolute ? 50.0 : 0.50;
+
         var parameters = new DraftParameters
         {
             Type = (DraftType)System.Math.Clamp(d.GetInteger("DraftType", (int)DraftType.Draft), 0, 1),
@@ -224,7 +233,12 @@ public sealed class DraftDefinition
             BezierSurfaces = d.GetBool("BezierSurfaces", false),
             ExplicitControl = d.GetBool("ExplicitControl", false),
             UDegree = d.GetInteger("UDegree", 3),
-            MaxSpans = d.GetInteger("MaxSpans", 8)
+            MaxSpans = d.GetInteger("MaxSpans", 8),
+            CrownMode = crownMode,
+            Crown = System.Math.Clamp(d.GetDouble("Crown", 0.05), 0.0, maxCrown),
+            FlipCrown = d.GetBool("FlipCrown", false),
+            CrownShape = System.Math.Clamp(d.GetDouble("CrownShape", 1.0), 0.20, 2.00),
+            CrownPosition = System.Math.Clamp(d.GetDouble("CrownPosition", 0.0), -1.0, 1.0)
         };
 
         def = new DraftDefinition

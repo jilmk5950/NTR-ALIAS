@@ -19,7 +19,8 @@ public enum DraftHandleKind
     None = 0,
     FlipArrow = 1,
     LengthTip = 2,
-    AngleDot = 3
+    AngleDot = 3,
+    CrownArrow = 4
 }
 
 /// <summary>
@@ -40,6 +41,7 @@ public sealed class DraftDisplayConduit : DisplayConduit, IDisposable
     private static readonly Color AngleDotColor = Color.FromArgb(255, 175, 40);
     private static readonly Color FlipArrowColor = Color.FromArgb(45, 210, 125);
     private static readonly Color PullVectorColor = Color.FromArgb(190, 95, 255);
+    private static readonly Color CrownArrowColor = Color.FromArgb(220, 75, 200);
 
     private readonly DisplayMaterial _previewMaterial;
     private bool _disposed;
@@ -193,6 +195,52 @@ public sealed class DraftDisplayConduit : DisplayConduit, IDisposable
         arcCenter = origin;
         arcFlangeDir = flangeDir;
         arcMid = arcPoints[sampleCount / 2];
+        return true;
+    }
+
+    /// <summary>
+    /// Computes the viewport geometry of the Crown arch-height arrow anchored at the midpoint of the first patch.
+    /// </summary>
+    public bool TryGetCrownHandleGeometry(
+        RhinoViewport viewport,
+        out Point3d crownBase,
+        out Point3d crownTip,
+        out Vector3d crownDir)
+    {
+        crownBase = Point3d.Unset;
+        crownTip = Point3d.Unset;
+        crownDir = Vector3d.Unset;
+
+        if (Definition is not { } def ||
+            def.Parameters.CrownMode == FreeformBlend.Core.Models.CrownMode.Off ||
+            Output is not { } output ||
+            output.CoreResult.Patches.Count == 0)
+        {
+            return false;
+        }
+
+        var surf = output.CoreResult.Patches[0].Surface;
+        FreeformBlend.Core.Math.BSplineBasis.EvaluateSurface(
+            surf, 0.5, 0.5,
+            out var pMid, out var su, out var sv, out _, out _, out _);
+
+        crownBase = new Point3d(pMid.X, pMid.Y, pMid.Z);
+
+        // Align arrow direction with the expected crown bulge normal so dragging outward increases Crown.
+        Vector3d t = new Vector3d(su.X, su.Y, su.Z);
+        Vector3d d = new Vector3d(sv.X, sv.Y, sv.Z);
+        if (!t.Unitize() || !d.Unitize())
+            return false;
+
+        crownDir = Vector3d.CrossProduct(t, d);
+        if (!crownDir.Unitize())
+            return false;
+
+        if (def.Parameters.FlipCrown)
+            crownDir.Reverse();
+
+        double worldLen = ComputeWorldLengthForPixels(viewport, crownBase, System.Math.Max(def.Parameters.EffectiveLength * 0.35, 1.0), 42.0);
+        crownTip = crownBase + crownDir * worldLen;
         return true;
     }
 
@@ -424,6 +472,25 @@ public sealed class DraftDisplayConduit : DisplayConduit, IDisposable
                 e.Display.DrawArrowHead(flipTip, flipDir, flipColor, flipHi ? 15.0 : 12.0, 0.0);
             if (flipHi && ConduitPrimitives.IsPointInFrontOfNearPlane(vp, flipTip))
                 e.Display.DrawDot(flipTip, "Flip Direction", ConduitPrimitives.HighlightGoldColor, Color.Black);
+
+            // 5. Crown arch-height arrow (only when CrownMode != Off)
+            if (TryGetCrownHandleGeometry(vp, out Point3d crownBase, out Point3d crownTip, out Vector3d crownDir))
+            {
+                bool crHi = HoveredHandle == DraftHandleKind.CrownArrow || ActiveHandle == DraftHandleKind.CrownArrow;
+                Color crColor = crHi ? ConduitPrimitives.HighlightGoldColor : CrownArrowColor;
+                e.Display.DrawLine(crownBase, crownTip, crColor, crHi ? 3 : 2);
+                if (ConduitPrimitives.IsPointInFrontOfNearPlane(vp, crownBase))
+                    e.Display.DrawPoint(crownBase, PointStyle.RoundSimple, crHi ? 6 : 4, crColor);
+                if (ConduitPrimitives.IsPointInFrontOfNearPlane(vp, crownTip))
+                    e.Display.DrawArrowHead(crownTip, crownDir, crColor, crHi ? 15.0 : 12.0, 0.0);
+                if (crHi && ConduitPrimitives.IsPointInFrontOfNearPlane(vp, crownTip))
+                {
+                    string lbl = p.CrownMode == FreeformBlend.Core.Models.CrownMode.Absolute
+                        ? $"Crown={p.EffectiveCrown:F2}"
+                        : $"Crown={p.EffectiveCrown:F3}";
+                    e.Display.DrawDot(crownTip, lbl, ConduitPrimitives.HighlightGoldColor, Color.Black);
+                }
+            }
         }
         catch
         {

@@ -723,4 +723,150 @@ public class DraftSolverTests
             Assert.InRange(Vec3.Distance(suu0, suu1), 0.0, 1e-7);
         }
     }
+
+    [Fact]
+    public void Crown_Proportional_ExactApexHeightAndQuadraticVDegree()
+    {
+        var samples = CreateLineSamples(Vec3.Zero, new Vec3(20.0, 0.0, 0.0), Vec3.ZAxis, count: 17);
+        var input = new DraftSubChainInput { Samples = samples, SubChainIndex = 0 };
+
+        double len = 10.0;
+        double crownRatio = 0.2;
+        var res = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            Type = DraftType.Draft,
+            PullVector = new AlignVectorSpec(AlignVectorMode.Z),
+            Length = len,
+            AngleDegrees = 0.0,
+            CrownMode = CrownMode.Proportional,
+            Crown = crownRatio,
+            CrownShape = 1.0,
+            CrownPosition = 0.0
+        });
+
+        AssertAllNonRational(res);
+        var surf = res.Patches[0].Surface;
+        Assert.Equal(2, surf.VDegree);
+        Assert.Equal(1, surf.VSpans);
+        Assert.Equal(3, surf.VCount);
+        Assert.InRange(res.MaxBaseG0Error, 0.0, 1e-9);
+
+        BSplineBasis.EvaluateSurface(surf, 0.5, 0.0, out Vec3 p0, out _, out _, out _, out _, out _);
+        BSplineBasis.EvaluateSurface(surf, 0.5, 0.5, out Vec3 pMid, out _, out _, out _, out _, out _);
+        BSplineBasis.EvaluateSurface(surf, 0.5, 1.0, out Vec3 p1, out _, out _, out _, out _, out _);
+        double archHeight = Vec3.Distance(pMid, (p0 + p1) * 0.5);
+        Assert.InRange(System.Math.Abs(archHeight - len * crownRatio), 0.0, 1e-9);
+    }
+
+    [Fact]
+    public void Crown_Absolute_WithFlipCrown_InvertsDirectionAndMatchesExactHeight()
+    {
+        var samples = CreateLineSamples(Vec3.Zero, new Vec3(20.0, 0.0, 0.0), Vec3.ZAxis, count: 17);
+        var input = new DraftSubChainInput { Samples = samples, SubChainIndex = 0 };
+
+        var resPos = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            Length = 10.0,
+            CrownMode = CrownMode.Absolute,
+            Crown = 2.5,
+            FlipCrown = false
+        });
+        var resFlip = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            Length = 10.0,
+            CrownMode = CrownMode.Absolute,
+            Crown = 2.5,
+            FlipCrown = true
+        });
+
+        AssertAllNonRational(resPos);
+        AssertAllNonRational(resFlip);
+
+        BSplineBasis.EvaluateSurface(resPos.Patches[0].Surface, 0.5, 0.5, out Vec3 pmPos, out _, out _, out _, out _, out _);
+        BSplineBasis.EvaluateSurface(resFlip.Patches[0].Surface, 0.5, 0.5, out Vec3 pmFlip, out _, out _, out _, out _, out _);
+        Vec3 chordMid = new Vec3(10.0, 0.0, 5.0);
+        Vec3 dPos = pmPos - chordMid;
+        Vec3 dFlip = pmFlip - chordMid;
+
+        Assert.InRange(System.Math.Abs(dPos.Length - 2.5), 0.0, 1e-9);
+        Assert.InRange(System.Math.Abs(dFlip.Length - 2.5), 0.0, 1e-9);
+        Assert.InRange(Vec3.Dot(dPos.UnitizeOrDefault(Vec3.Zero), dFlip.UnitizeOrDefault(Vec3.Zero)), -1.000001, -0.999999);
+    }
+
+    [Fact]
+    public void Crown_ShapeAndPosition_ElevatesToCubicAndPreservesExactPeakHeight()
+    {
+        var samples = CreateLineSamples(Vec3.Zero, new Vec3(20.0, 0.0, 0.0), Vec3.ZAxis, count: 17);
+        var input = new DraftSubChainInput { Samples = samples, SubChainIndex = 0 };
+
+        double targetHeight = 3.0;
+        var res = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            Length = 12.0,
+            CrownMode = CrownMode.Absolute,
+            Crown = targetHeight,
+            CrownShape = 1.4,
+            CrownPosition = 0.5
+        });
+
+        AssertAllNonRational(res);
+        var surf = res.Patches[0].Surface;
+        Assert.Equal(3, surf.VDegree);
+        Assert.Equal(1, surf.VSpans);
+        Assert.Equal(4, surf.VCount);
+
+        double maxArch = 0.0;
+        for (int i = 0; i <= 200; i++)
+        {
+            double v = i / 200.0;
+            BSplineBasis.EvaluateSurface(surf, 0.5, v, out Vec3 pv, out _, out _, out _, out _, out _);
+            double arch = System.Math.Abs(pv.Y);
+            if (arch > maxArch)
+                maxArch = arch;
+        }
+        Assert.InRange(System.Math.Abs(maxArch - targetHeight), 0.0, 1e-3);
+    }
+
+    [Fact]
+    public void Crown_DoubleSidedSingleSurface_PassesThroughBaseCurveAtMidV()
+    {
+        var samples = CreateLineSamples(Vec3.Zero, new Vec3(20.0, 0.0, 0.0), Vec3.ZAxis, count: 17);
+        var input = new DraftSubChainInput { Samples = samples, SubChainIndex = 0 };
+
+        var res = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            Length = 10.0,
+            AngleDegrees = 8.0,
+            DoubleSided = true,
+            DoubleSidedSingleSurface = true,
+            CrownMode = CrownMode.Absolute,
+            Crown = 2.0,
+            CrownShape = 1.3,
+            CrownPosition = -0.3
+        });
+
+        AssertAllNonRational(res);
+        Assert.Single(res.Patches);
+        Assert.Equal(3, res.Patches[0].Surface.VDegree);
+        Assert.InRange(res.MaxBaseG0Error, 0.0, 1e-9);
+    }
+
+    [Fact]
+    public void Crown_Off_MatchesPhase1RuledStructure()
+    {
+        var samples = CreateLineSamples(Vec3.Zero, new Vec3(20.0, 0.0, 0.0), Vec3.ZAxis, count: 17);
+        var input = new DraftSubChainInput { Samples = samples, SubChainIndex = 0 };
+
+        var res = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            Length = 10.0,
+            CrownMode = CrownMode.Off,
+            Crown = 5.0
+        });
+
+        AssertAllNonRational(res);
+        Assert.Equal(1, res.Patches[0].Surface.VDegree);
+        Assert.Equal(1, res.Patches[0].Surface.VSpans);
+        Assert.Equal(2, res.Patches[0].Surface.VCount);
+    }
 }

@@ -1,8 +1,8 @@
 # FreeformDraft（多面拔模曲面）需求与演进路线图
 
-> **文档状态**：Phase 1 收口完成（Core MVP + G0 尖角链与 `Intersect Flanges` + 两轮手工测试问题修复已落地，待启动 Phase 2）  
+> **文档状态**：Phase 2 进行中（`P2-S1 Crown` 拱度控制已落地；待推进 `P2-S2 Trim Convert` 与 `P2-S3` 可变多站）  
 > **参考规范**：Autodesk Alias 2026 — Surfaces > Draft Surfaces > Multi-Surface Draft（`GUID-EAA705FC-F5B8-444C-A54D-EEDB027D64E5`）  
-> **Phase 1 基线 Commits**：`26db8d2`（Phase 1 全链路 + 第一轮 10 项修复）、`2d1eb54`（先弹控制面板再拾取物体）、及本轮 P1 收口修复（T16/T18 + 多段/组合线默认 `Multiple Surfaces`）
+> **Phase 1 基线 Commits**：`26db8d2`（Phase 1 全链路 + 第一轮 10 项修复）、`2d1eb54`（先弹控制面板再拾取物体）、`ae83cdf`（P1 收口：T16/T18 + 多段/组合线默认 `Multiple Surfaces`）
 
 ---
 
@@ -51,7 +51,7 @@
 ### 2.2 Phase 2 [中阶增强 — Crown + Trim Convert + 多站可变拔模]
 - **核心目标**：补齐 Alias Multi-Surface Draft 的造型微调与变角度拔模能力。
 - **核心能力**：
-  1. **Crown（拱度控制）**：支持沿拔模 V 向添加可控拱高（Crown Height / Flip），在保持边界拔模角或位置约束的前提下赋予法兰面微凸/微凹造型，仍保持纯非有理表达。
+  1. **[已完成] P2-S1 — Crown（拱度控制）**：支持 `Off / Proportional / Absolute` 拱高、`Flip Crown`、`Shape`（饱满度，自动升为 3 阶单跨 V-Bezier）与 `Position`（峰值偏心 `[-1..+1]`），全程纯非有理表达，兼容 `Double Sided + Single Surface`（中线精确通过基底）并提供视口 Crown 拖拽箭头操纵器与完整持久化。
   2. **Trim Convert（裁剪转换）**：在相邻法兰求交或边界裁剪后，支持将修剪面转换为干净的四边自然曲面（Trim Convert），便于后续 A 级曲面直接编辑与匹配。
   3. **Shift+Click 可变多站手柄（Variable Multi-Station Manipulators）**：
      - 支持在视口中按住 `Shift+Click` 沿输入边链动态增删拔模控制站。

@@ -181,22 +181,50 @@ public static class DraftSurfaceSolver
                 rowTopNeg[i] = rowBase[i] * 2.0 - rowTopPos[i];
         }
 
+        // Optional pure non-rational V-Bezier Crown arch offset vector row.
+        Vec3[]? rowCrown = null;
+        if (parameters.HasActiveCrown)
+        {
+            Vec3[] crownNormals = DraftFrameBuilder.ComputeCrownNormals(samples, dirsPos, parameters.FlipCrown);
+            double chordSpan = (parameters.DoubleSided && parameters.DoubleSidedSingleSurface) ? (2.0 * length) : length;
+            double crownHeight = parameters.CrownMode == CrownMode.Proportional
+                ? parameters.EffectiveCrown * chordSpan
+                : parameters.EffectiveCrown;
+
+            var crownOffsets = new Vec3[nSamples];
+            for (int i = 0; i < nSamples; i++)
+                crownOffsets[i] = crownNormals[i] * crownHeight;
+
+            bool useClosedC2 = subChain.IsClosedLoop && subChain.IsC2ContinuousAtSeam;
+            rowCrown = (uDegree == 1 && rowBase.Length == 2)
+                ? new[] { crownOffsets[0], crownOffsets[^1] }
+                : FitRow(uParams, crownOffsets, uDegree, uKnots, useClosedC2);
+        }
+
+        double crownShape = parameters.EffectiveCrownShape;
+        double crownPos = parameters.EffectiveCrownPosition;
+
+        BSplineSurfaceData BuildSurface(Vec3[] r0, Vec3[] r1, bool pinMidVToBase) =>
+            rowCrown is not null
+                ? BuildCrownedSurface(uDegree, uKnots, r0, r1, rowCrown, crownShape, crownPos, pinMidVToBase)
+                : BuildRuledTwoRowSurface(uDegree, uKnots, r0, r1);
+
         var rawSurfaces = new List<(BSplineSurfaceData Surface, bool IsSecondSide, double BaseV)>();
 
         if (!parameters.DoubleSided)
         {
-            rawSurfaces.Add((BuildRuledTwoRowSurface(uDegree, uKnots, rowBase, rowTopPos), false, 0.0));
+            rawSurfaces.Add((BuildSurface(rowBase, rowTopPos, pinMidVToBase: false), false, 0.0));
         }
         else if (!parameters.DoubleSidedSingleSurface)
         {
-            rawSurfaces.Add((BuildRuledTwoRowSurface(uDegree, uKnots, rowBase, rowTopPos), false, 0.0));
-            rawSurfaces.Add((BuildRuledTwoRowSurface(uDegree, uKnots, rowBase, rowTopNeg!), true, 0.0));
+            rawSurfaces.Add((BuildSurface(rowBase, rowTopPos, pinMidVToBase: false), false, 0.0));
+            rawSurfaces.Add((BuildSurface(rowBase, rowTopNeg!, pinMidVToBase: false), true, 0.0));
         }
         else
         {
-            // Double-sided single surface at ANY angle: strictly collinear V=1 single-span surface
+            // Double-sided single surface at ANY angle: strictly collinear V-single-span surface
             // from C - L*d to C + L*d, passing through the base curve exactly at v = 0.5.
-            rawSurfaces.Add((BuildRuledTwoRowSurface(uDegree, uKnots, rowTopNeg!, rowTopPos), false, 0.5));
+            rawSurfaces.Add((BuildSurface(rowTopNeg!, rowTopPos, pinMidVToBase: true), false, 0.5));
         }
 
         var results = new List<DraftPatchResult>();
@@ -439,6 +467,161 @@ public static class DraftSurfaceSolver
             ControlPoints = cps,
             Weights = null
         };
+    }
+
+    private static BSplineSurfaceData BuildCrownedSurface(
+        int uDegree,
+        double[] uKnots,
+        Vec3[] row0,
+        Vec3[] row1,
+        Vec3[] rowCrown,
+        double crownShape,
+        double crownPosition,
+        bool pinMidVToBase)
+    {
+        int uCount = row0.Length;
+        bool useQuadratic = System.Math.Abs(crownShape - 1.0) < 1e-4 && System.Math.Abs(crownPosition) < 1e-4;
+
+        if (useQuadratic)
+        {
+            // Quadratic single-span V-Bezier: peak lift at v = 0.5 equals exactly 1.0 * rowCrown.
+            var cps = new Vec3[uCount, 3];
+            for (int i = 0; i < uCount; i++)
+            {
+                Vec3 p0 = row0[i];
+                Vec3 p2 = row1[i];
+                Vec3 p1 = (p0 + p2) * 0.5 + rowCrown[i] * 2.0;
+
+                if (pinMidVToBase)
+                {
+                    Vec3 shift = rowCrown[i];
+                    p0 -= shift;
+                    p1 -= shift;
+                    p2 -= shift;
+                }
+
+                cps[i, 0] = p0;
+                cps[i, 1] = p1;
+                cps[i, 2] = p2;
+            }
+
+            return new BSplineSurfaceData
+            {
+                UDegree = uDegree,
+                VDegree = 2,
+                UKnots = (double[])uKnots.Clone(),
+                VKnots = new[] { 0.0, 0.0, 0.0, 1.0, 1.0, 1.0 },
+                ControlPoints = cps,
+                Weights = null
+            };
+        }
+
+        // Cubic single-span V-Bezier with Shape fullness and asymmetric peak Position [-1..+1].
+        double halfSep = crownShape >= 1.0
+            ? (1.0 / 6.0) + (0.40 - 1.0 / 6.0) * (crownShape - 1.0)
+            : 0.04 + ((1.0 / 6.0) - 0.04) * ((crownShape - 0.20) / 0.80);
+        halfSep = System.Math.Clamp(halfSep, 0.04, 0.40);
+
+        double maxShift = System.Math.Max(0.5 - 0.06 - halfSep, 0.0);
+        double center = 0.5 + crownPosition * maxShift;
+        double s1 = center - halfSep;
+        double s2 = center + halfSep;
+
+        double w1 = 1.0 - 0.45 * crownPosition;
+        double w2 = 1.0 + 0.45 * crownPosition;
+
+        double maxGain = ComputeCubicCrownPeakGain(w1, w2);
+        double scale1 = w1 / maxGain;
+        double scale2 = w2 / maxGain;
+        double midLiftFactor = 0.375 * (scale1 + scale2);
+
+        var cubicCps = new Vec3[uCount, 4];
+        for (int i = 0; i < uCount; i++)
+        {
+            Vec3 p0 = row0[i];
+            Vec3 p3 = row1[i];
+            Vec3 cr = rowCrown[i];
+            Vec3 p1 = p0 * (1.0 - s1) + p3 * s1 + cr * scale1;
+            Vec3 p2 = p0 * (1.0 - s2) + p3 * s2 + cr * scale2;
+
+            if (pinMidVToBase)
+            {
+                // Subtract the exact v=0.5 deviation (both chord offset from asymmetric s1/s2 and crown lift)
+                // so S(u, 0.5) passes strictly through the input base curve 0.5*(p0 + p3).
+                double chordMidFactor = 0.375 * (s1 + s2) + 0.125 - 0.5;
+                Vec3 shift = (p3 - p0) * chordMidFactor + cr * midLiftFactor;
+                p0 -= shift;
+                p1 -= shift;
+                p2 -= shift;
+                p3 -= shift;
+            }
+
+            cubicCps[i, 0] = p0;
+            cubicCps[i, 1] = p1;
+            cubicCps[i, 2] = p2;
+            cubicCps[i, 3] = p3;
+        }
+
+        return new BSplineSurfaceData
+        {
+            UDegree = uDegree,
+            VDegree = 3,
+            UKnots = (double[])uKnots.Clone(),
+            VKnots = new[] { 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0 },
+            ControlPoints = cubicCps,
+            Weights = null
+        };
+    }
+
+    private static double ComputeCubicCrownPeakGain(double w1, double w2)
+    {
+        double Eval(double v)
+        {
+            double omv = 1.0 - v;
+            return 3.0 * v * omv * (omv * w1 + v * w2);
+        }
+
+        double maxGain = 1e-6;
+        for (int i = 0; i <= 100; i++)
+        {
+            double val = Eval(i * 0.01);
+            if (val > maxGain)
+                maxGain = val;
+        }
+
+        // Refine using the exact roots of d/dv [w1*v*(1-v)^2 + w2*v^2*(1-v)] = 0.
+        double a = 3.0 * (w1 - w2);
+        double b = 2.0 * (w2 - 2.0 * w1);
+        double c = w1;
+        if (System.Math.Abs(a) > 1e-12)
+        {
+            double disc = b * b - 4.0 * a * c;
+            if (disc >= 0.0)
+            {
+                double sqrtD = System.Math.Sqrt(disc);
+                foreach (double r in new[] { (-b - sqrtD) / (2.0 * a), (-b + sqrtD) / (2.0 * a) })
+                {
+                    if (r > 0.0 && r < 1.0)
+                    {
+                        double val = Eval(r);
+                        if (val > maxGain)
+                            maxGain = val;
+                    }
+                }
+            }
+        }
+        else if (System.Math.Abs(b) > 1e-12)
+        {
+            double r = -c / b;
+            if (r > 0.0 && r < 1.0)
+            {
+                double val = Eval(r);
+                if (val > maxGain)
+                    maxGain = val;
+            }
+        }
+
+        return maxGain;
     }
 
     private static double MeasureBaseG0Error(
