@@ -113,6 +113,11 @@ public sealed class DraftSubChainInput
     public IReadOnlyList<DraftSubChainInput>? AtomicSegments { get; init; }
     public double[]? SegmentBreakFractions { get; init; }
     public bool IsClosedLoop { get; init; }
+    /// <summary>
+    /// True when a closed loop is curvature-continuous (C2/G2) across its seam (e.g. circles or periodic splines).
+    /// Set false for G0/G1-only closed curves so the solver preserves original seam continuity instead of distorting it.
+    /// </summary>
+    public bool IsC2ContinuousAtSeam { get; init; } = true;
     public bool HasSupportSurface { get; init; }
     public int SubChainIndex { get; init; }
 }

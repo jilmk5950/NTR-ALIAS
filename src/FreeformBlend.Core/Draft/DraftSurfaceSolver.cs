@@ -276,6 +276,8 @@ public static class DraftSurfaceSolver
             return;
         }
 
+        bool useClosedC2 = subChain.IsClosedLoop && subChain.IsC2ContinuousAtSeam;
+
         // Case B: Legacy ExactBoundaryCurve (uniform knots).
         if (!parameters.ExplicitControl &&
             subChain.ExactCurve is { } exact &&
@@ -289,45 +291,85 @@ public static class DraftSurfaceSolver
             rowBase = (Vec3[])exact.ControlPoints.Clone();
             rowTopPos = (uDegree == 1 && rowBase.Length == 2)
                 ? new[] { topPos[0], topPos[^1] }
-                : FitRow(uParams, topPos, uDegree, uKnots, subChain.IsClosedLoop);
+                : FitRow(uParams, topPos, uDegree, uKnots, useClosedC2);
             return;
         }
 
         int nSamples = uParams.Length;
+        double targetTol = System.Math.Max(positionTolerance, 1e-4);
 
         if (parameters.ExplicitControl)
         {
-            uDegree = parameters.EffectiveUDegree;
-            int uSpans = parameters.EffectiveMaxSpans;
-            if (subChain.IsClosedLoop && uDegree >= 2 && uDegree + uSpans < 6)
-                uSpans = System.Math.Max(uSpans, 6 - uDegree);
-            uKnots = BSplineBasis.CreateClampedUniformKnots(uDegree, uSpans);
-            rowBase = FitRow(uParams, basePts, uDegree, uKnots, subChain.IsClosedLoop);
-            rowTopPos = FitRow(uParams, topPos, uDegree, uKnots, subChain.IsClosedLoop);
+            uDegree = System.Math.Min(parameters.EffectiveUDegree, System.Math.Max(1, nSamples - 1));
+            // Guarantee an overdetermined linear system (nCtrl < nSamples) so low-sample inputs can never explode.
+            int maxSafeSpans = System.Math.Max(1, nSamples - uDegree - 2);
+            int maxSpans = System.Math.Min(parameters.EffectiveMaxSpans, maxSafeSpans);
+            int startSpans = (useClosedC2 && uDegree >= 2)
+                ? System.Math.Min(maxSpans, System.Math.Max(1, 6 - uDegree))
+                : 1;
+
+            // Treat MaxSpans as a true upper bound (Alias "Max. Spans" semantics): stop at the fewest spans meeting tolerance.
+            uKnots = BSplineBasis.CreateClampedUniformKnots(uDegree, startSpans);
+            rowBase = FitRow(uParams, basePts, uDegree, uKnots, useClosedC2);
+            double bestExplicitErr = MeasureCurveError(uDegree, uKnots, rowBase, uParams, basePts);
+
+            for (int spans = startSpans + 1; spans <= maxSpans && bestExplicitErr > targetTol; spans++)
+            {
+                double[] trialKnots = BSplineBasis.CreateClampedUniformKnots(uDegree, spans);
+                Vec3[] trialBase = FitRow(uParams, basePts, uDegree, trialKnots, useClosedC2);
+                double trialErr = MeasureCurveError(uDegree, trialKnots, trialBase, uParams, basePts);
+                if (trialErr < bestExplicitErr)
+                {
+                    uKnots = trialKnots;
+                    rowBase = trialBase;
+                    bestExplicitErr = trialErr;
+                }
+            }
+
+            rowTopPos = FitRow(uParams, topPos, uDegree, uKnots, useClosedC2);
             return;
         }
 
         // Case C: Adaptive tolerance-driven non-rational fitting (rational circles/arcs, closed loops,
         // or multi-segment G1 chains merged into Single Surface).
+        // For open rational arcs, prefer single-span cubic or quintic Bezier before introducing interior knots.
+        if (!subChain.IsClosedLoop && nSamples >= 12)
+        {
+            foreach (int singleDeg in new[] { 3, 5 })
+            {
+                if (singleDeg >= nSamples - 1)
+                    continue;
+                double[] singleKnots = BSplineBasis.CreateClampedUniformKnots(singleDeg, 1);
+                Vec3[] singleBase = FitRow(uParams, basePts, singleDeg, singleKnots, isClosedLoop: false);
+                if (MeasureCurveError(singleDeg, singleKnots, singleBase, uParams, basePts) <= targetTol)
+                {
+                    uDegree = singleDeg;
+                    uKnots = singleKnots;
+                    rowBase = singleBase;
+                    rowTopPos = FitRow(uParams, topPos, uDegree, uKnots, isClosedLoop: false);
+                    return;
+                }
+            }
+        }
+
         uDegree = System.Math.Min(3, System.Math.Max(1, nSamples - 1));
-        double targetTol = System.Math.Max(positionTolerance, 1e-4);
         int maxWellConditionedSpans = System.Math.Clamp((nSamples - uDegree - 1) / 2, 1, 48);
         int[] candidates = subChain.IsClosedLoop
             ? new[] { 8, 12, 16, 24, 32 }
             : new[] { 4, 8, 12, 16, 24, 32 };
 
         uKnots = BSplineBasis.CreateClampedUniformKnots(uDegree, System.Math.Min(candidates[0], maxWellConditionedSpans));
-        rowBase = FitRow(uParams, basePts, uDegree, uKnots, subChain.IsClosedLoop);
+        rowBase = FitRow(uParams, basePts, uDegree, uKnots, useClosedC2);
         double bestErr = MeasureCurveError(uDegree, uKnots, rowBase, uParams, basePts);
 
         for (int c = 1; c < candidates.Length && bestErr > targetTol; c++)
         {
             int spans = System.Math.Min(candidates[c], maxWellConditionedSpans);
-            if (subChain.IsClosedLoop && uDegree >= 2 && uDegree + spans < 6)
+            if (useClosedC2 && uDegree >= 2 && uDegree + spans < 6)
                 spans = System.Math.Max(spans, 6 - uDegree);
 
             double[] trialKnots = BSplineBasis.CreateClampedUniformKnots(uDegree, spans);
-            Vec3[] trialBase = FitRow(uParams, basePts, uDegree, trialKnots, subChain.IsClosedLoop);
+            Vec3[] trialBase = FitRow(uParams, basePts, uDegree, trialKnots, useClosedC2);
             double trialErr = MeasureCurveError(uDegree, trialKnots, trialBase, uParams, basePts);
             if (trialErr < bestErr)
             {
@@ -339,7 +381,7 @@ public static class DraftSurfaceSolver
                 break;
         }
 
-        rowTopPos = FitRow(uParams, topPos, uDegree, uKnots, subChain.IsClosedLoop);
+        rowTopPos = FitRow(uParams, topPos, uDegree, uKnots, useClosedC2);
     }
 
     private static double MeasureCurveError(

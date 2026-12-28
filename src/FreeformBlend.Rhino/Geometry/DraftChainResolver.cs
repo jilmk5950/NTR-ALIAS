@@ -37,6 +37,13 @@ public sealed class ResolvedDraftChain
     public bool IsClosedLoop { get; init; }
     public bool AllHaveSupportSurface { get; init; }
     public DraftManipulatorAnchor Anchor { get; init; }
+
+    /// <summary>
+    /// True when the resolved input contains multiple G1 sub-chains or multiple atomic curve/edge segments
+    /// (e.g. a PolyCurve, PolylineCurve, or multi-edge chain).
+    /// </summary>
+    public bool IsMultiSegmentInput =>
+        SubChains.Count > 1 || (SubChains.Count == 1 && SubChains[0].AtomicSegments is { Count: > 1 });
 }
 
 /// <summary>
@@ -304,6 +311,8 @@ public static class DraftChainResolver
             combinedSamples[i] = EvaluateAtomicSample(atom, t, uNorm, ref prevNormal);
         }
 
+        bool isC2AtSeam = isClosedLoop && DetectClosedChainC2Seam(group);
+
         return new DraftSubChainInput
         {
             Samples = combinedSamples,
@@ -312,6 +321,7 @@ public static class DraftChainResolver
             AtomicSegments = atomicInputs,
             SegmentBreakFractions = breakFracs,
             IsClosedLoop = isClosedLoop,
+            IsC2ContinuousAtSeam = isC2AtSeam,
             HasSupportSurface = hasSupportSurface,
             SubChainIndex = subChainIndex
         };
@@ -323,21 +333,13 @@ public static class DraftChainResolver
         bool isClosedLoop,
         int baseSampleCount)
     {
-        DraftExactCurve? exactDraft = TryExtractExactDraftCurve(atom.Curve, isClosedLoop);
+        DraftExactCurve? exactDraft = TryExtractExactDraftCurve(atom.Curve);
         bool useNativeParam = exactDraft is not null && !exactDraft.IsPeriodicClosed;
 
-        int effectiveCount;
-        if (useNativeParam)
-        {
-            effectiveCount = exactDraft!.Degree == 1 && exactDraft.ControlPoints.Length == 2
-                ? 9
-                : System.Math.Max(baseSampleCount, exactDraft.ControlPoints.Length * 4 + 1);
-        }
-        else
-        {
-            // Rational curves (circles/arcs) or closed periodic curves need denser samples for accurate adaptive fitting.
-            effectiveCount = System.Math.Max(baseSampleCount, isClosedLoop ? 65 : 49);
-        }
+        // Always sample densely (>= 65 pts) so Explicit Control fits up to UDegree=9 / MaxSpans=20 remain well-conditioned.
+        int effectiveCount = useNativeParam
+            ? System.Math.Max(System.Math.Max(baseSampleCount, 65), exactDraft!.ControlPoints.Length * 4 + 1)
+            : System.Math.Max(baseSampleCount, 65);
 
         var samples = new EdgeSample[effectiveCount];
         Interval dom = atom.Curve.Domain;
@@ -359,6 +361,8 @@ public static class DraftChainResolver
             samples[i] = EvaluateAtomicSample(atom, t, uNorm, ref prevNormal);
         }
 
+        bool isC2AtSeam = isClosedLoop && DetectClosedCurveC2Seam(atom.Curve);
+
         return new DraftSubChainInput
         {
             Samples = samples,
@@ -367,12 +371,13 @@ public static class DraftChainResolver
             AtomicSegments = null,
             SegmentBreakFractions = null,
             IsClosedLoop = isClosedLoop,
+            IsC2ContinuousAtSeam = isC2AtSeam,
             HasSupportSurface = atom.HasSupport,
             SubChainIndex = subChainIndex
         };
     }
 
-    private static DraftExactCurve? TryExtractExactDraftCurve(Curve curve, bool isClosedLoop)
+    private static DraftExactCurve? TryExtractExactDraftCurve(Curve curve)
     {
         using NurbsCurve? nc = curve.ToNurbsCurve();
         if (nc is null || nc.IsRational || nc.Degree < 1 || nc.Points.Count <= nc.Degree)
@@ -380,7 +385,7 @@ public static class DraftChainResolver
 
         int degree = nc.Degree;
         int nCtrl = nc.Points.Count;
-        bool isPeriodic = nc.IsPeriodic || isClosedLoop;
+        bool isPeriodic = nc.IsPeriodic;
 
         // Build full NURBS Book clamped knot vector (length nCtrl + degree + 1) from openNURBS knots (nCtrl + degree - 1).
         if (nc.Knots.Count != nCtrl + degree - 1)
@@ -413,6 +418,42 @@ public static class DraftChainResolver
             ControlPoints = ctrlPts,
             IsPeriodicClosed = isPeriodic
         };
+    }
+
+    private static bool DetectClosedCurveC2Seam(Curve curve)
+    {
+        if (curve.IsPeriodic || curve.IsCircle())
+            return true;
+
+        Vector3d t0 = curve.TangentAtStart;
+        Vector3d t1 = curve.TangentAtEnd;
+        if (!t0.Unitize() || !t1.Unitize() || Vector3d.VectorAngle(t0, t1) > 1.0 * System.Math.PI / 180.0)
+            return false;
+
+        Vector3d k0 = curve.CurvatureAt(curve.Domain.T0);
+        Vector3d k1 = curve.CurvatureAt(curve.Domain.T1);
+        double maxK = System.Math.Max(k0.Length, k1.Length);
+        double diff = (k0 - k1).Length;
+        return diff <= System.Math.Max(1e-3, maxK * 0.05);
+    }
+
+    private static bool DetectClosedChainC2Seam(List<AtomicCurveItem> group)
+    {
+        if (group.Count == 0)
+            return false;
+        Curve first = group[0].Curve;
+        Curve last = group[^1].Curve;
+
+        Vector3d tStart = first.TangentAtStart;
+        Vector3d tEnd = last.TangentAtEnd;
+        if (!tStart.Unitize() || !tEnd.Unitize() || Vector3d.VectorAngle(tStart, tEnd) > 1.0 * System.Math.PI / 180.0)
+            return false;
+
+        Vector3d kStart = first.CurvatureAt(first.Domain.T0);
+        Vector3d kEnd = last.CurvatureAt(last.Domain.T1);
+        double maxK = System.Math.Max(kStart.Length, kEnd.Length);
+        double diff = (kStart - kEnd).Length;
+        return diff <= System.Math.Max(1e-3, maxK * 0.05);
     }
 
     private static EdgeSample EvaluateAtomicSample(

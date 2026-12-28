@@ -61,6 +61,7 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
     private DraftDefinition _definition;
     private RhinoDraftOutput? _currentOutput;
     private bool _allHaveSupportSurface;
+    private bool _isMultiSegmentInput;
     private bool _isCommitting;
     private bool _pendingReleaseRecompute;
     private bool _documentClosing;
@@ -71,7 +72,8 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
         DraftDefinition initialDefinition,
         IReadOnlyList<Guid>? existingMemberIds,
         bool allHaveSupportSurface,
-        FreeformDraftDialog? existingDialog = null)
+        FreeformDraftDialog? existingDialog = null,
+        bool isMultiSegmentInput = false)
     {
         _doc = doc;
         _existingMemberIds = existingMemberIds is { Count: > 0 }
@@ -79,6 +81,7 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
             : new List<Guid>();
         _isEditMode = _existingMemberIds.Count > 0;
         _allHaveSupportSurface = allHaveSupportSurface;
+        _isMultiSegmentInput = isMultiSegmentInput;
         _initialDefinition = initialDefinition.Clone();
         _definition = initialDefinition.Clone();
 
@@ -160,14 +163,15 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
         DraftDefinition initialDefinition,
         IReadOnlyList<Guid>? existingMemberIds = null,
         bool allHaveSupportSurface = true,
-        FreeformDraftDialog? existingDialog = null)
+        FreeformDraftDialog? existingDialog = null,
+        bool isMultiSegmentInput = false)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(initialDefinition);
 
         ActiveSessionManager.CancelActiveSession();
 
-        var session = new DraftEditSession(doc, initialDefinition, existingMemberIds, allHaveSupportSurface, existingDialog);
+        var session = new DraftEditSession(doc, initialDefinition, existingMemberIds, allHaveSupportSurface, existingDialog, isMultiSegmentInput);
         ActiveSessionManager.RegisterActive(session);
         DraftHistoryHandler.ActiveEditedGroupFeatureId = existingMemberIds is { Count: > 0 }
             ? initialDefinition.GroupFeatureId
@@ -686,7 +690,8 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
                 FreeformBlendPlugin.Instance?.SaveDraftUserPreferences(
                     _definition,
                     markToolOptionsSaved: true,
-                    allHaveSupportSurface: _allHaveSupportSurface);
+                    allHaveSupportSurface: _allHaveSupportSurface,
+                    isMultiSegmentInput: _isMultiSegmentInput);
             }
             finally
             {

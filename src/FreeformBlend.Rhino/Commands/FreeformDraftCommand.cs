@@ -71,7 +71,14 @@ public sealed class FreeformDraftCommand : Command
 
         using var host = new PreSelectionHost(doc, dialog);
 
-        void OnParamsChanged(DraftDefinition updated) => draftDef = updated;
+        bool userChangedOutputType = false;
+
+        void OnParamsChanged(DraftDefinition updated)
+        {
+            if (updated.Parameters.OutputType != draftDef.Parameters.OutputType)
+                userChangedOutputType = true;
+            draftDef = updated;
+        }
         void OnSliderDragging(DraftDefinition updated) => draftDef = updated;
         void OnRefreshView()
         {
@@ -156,6 +163,19 @@ public sealed class FreeformDraftCommand : Command
             if (!resolved.AllHaveSupportSurface && definition.Parameters.Type == DraftType.Normal)
                 definition.Parameters = definition.Parameters with { Type = DraftType.Draft };
 
+            // Default multi-segment chains and compound PolyCurves/PolylineCurves to Multiple Surfaces
+            // unless the user explicitly changed Surface Type during pre-selection, avoiding single-surface distortion.
+            bool isMultiSegment = resolved.IsMultiSegmentInput;
+            if (!userChangedOutputType && isMultiSegment)
+            {
+                definition.Parameters = definition.Parameters with
+                {
+                    OutputType = FreeformBlend.Core.Models.BlendOutputType.MultipleSurfaces
+                };
+            }
+
+            dialog.SyncFromDefinition(definition, allHaveSupportSurface: resolved.AllHaveSupportSurface);
+
             DetachHandlers();
             host.MarkHandedOff();
             DraftEditSession.Start(
@@ -163,7 +183,8 @@ public sealed class FreeformDraftCommand : Command
                 definition,
                 existingMemberIds: null,
                 allHaveSupportSurface: resolved.AllHaveSupportSurface,
-                existingDialog: dialog);
+                existingDialog: dialog,
+                isMultiSegmentInput: isMultiSegment);
             return Result.Success;
         }
         finally

@@ -1041,7 +1041,8 @@ public sealed class FreeformBlendPlugin : PlugIn
     public void SaveDraftUserPreferences(
         DraftDefinition def,
         bool markToolOptionsSaved = true,
-        bool allHaveSupportSurface = true)
+        bool allHaveSupportSurface = true,
+        bool isMultiSegmentInput = false)
     {
         if (def is null)
             return;
@@ -1061,7 +1062,9 @@ public sealed class FreeformBlendPlugin : PlugIn
         Settings.SetBool("DraftPref.DoubleSided", p.DoubleSided);
         Settings.SetBool("DraftPref.DoubleSidedSingleSurface", p.DoubleSidedSingleSurface);
         Settings.SetBool("DraftPref.IntersectFlanges", p.IntersectFlanges);
-        Settings.SetInteger("DraftPref.OutputType", (int)p.OutputType);
+        // Do not overwrite the single-curve OutputType default when committing an auto-switched multi-segment draft.
+        if (!isMultiSegmentInput || !markToolOptionsSaved)
+            Settings.SetInteger("DraftPref.OutputType", (int)p.OutputType);
         Settings.SetBool("DraftPref.BezierSurfaces", p.BezierSurfaces);
         Settings.SetBool("DraftPref.ExplicitControl", p.ExplicitControl);
         Settings.SetInteger("DraftPref.UDegree", p.EffectiveUDegree);

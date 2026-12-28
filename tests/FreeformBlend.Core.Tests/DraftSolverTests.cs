@@ -310,7 +310,7 @@ public class DraftSolverTests
         Assert.True(sep.Patches[1].IsSecondSide);
         BSplineBasis.EvaluateSurface(sep.Patches[0].Surface, 0.5, 0.5, out _, out _, out Vec3 svPos, out _, out _, out _);
         BSplineBasis.EvaluateSurface(sep.Patches[1].Surface, 0.5, 0.5, out _, out _, out Vec3 svNeg, out _, out _, out _);
-        Assert.InRange(Vec3.Dot(svPos.UnitizeOrDefault(Vec3.ZAxis), svNeg.UnitizeOrDefault(Vec3.ZAxis)), -1.0, -0.999999);
+        Assert.InRange(Vec3.Dot(svPos.UnitizeOrDefault(Vec3.ZAxis), svNeg.UnitizeOrDefault(Vec3.ZAxis)), -1.000001, -0.999999);
 
         // 2. Single surface at 0 degrees: VDegree=1, VSpans=1, VCount=2
         var single0 = DraftSurfaceSolver.Solve(input, new DraftParameters
@@ -511,7 +511,19 @@ public class DraftSolverTests
     [Fact]
     public void ExplicitControl_RespectsUDegreeAndMaxSpans()
     {
-        var samples = CreateLineSamples(Vec3.Zero, new Vec3(20.0, 0.0, 0.0), Vec3.ZAxis, count: 41);
+        // Multi-inflection wave genuinely requiring multiple spans at UDegree=5 to meet tight tolerance.
+        int count = 65;
+        var samples = new EdgeSample[count];
+        for (int i = 0; i < count; i++)
+        {
+            double u = (double)i / (count - 1);
+            double x = 30.0 * u;
+            double y = 4.0 * System.Math.Sin(4.0 * System.Math.PI * u);
+            double dx = 30.0;
+            double dy = 4.0 * 4.0 * System.Math.PI * System.Math.Cos(4.0 * System.Math.PI * u);
+            var t = new Vec3(dx, dy, 0.0).UnitizeOrDefault(Vec3.XAxis);
+            samples[i] = new EdgeSample(u, new Vec3(x, y, 0.0), t, Vec3.Cross(t, Vec3.ZAxis), Vec3.ZAxis, 0, 0, 0, false);
+        }
         var input = new DraftSubChainInput { Samples = samples, SubChainIndex = 0 };
 
         var res = DraftSurfaceSolver.Solve(input, new DraftParameters
@@ -533,7 +545,19 @@ public class DraftSolverTests
     [Fact]
     public void MultipleSurfaces_WithSegmentBreaksAndBezierSplit_ProducesLosslessSingleSpanPatches()
     {
-        var samples = CreateLineSamples(Vec3.Zero, new Vec3(30.0, 0.0, 0.0), Vec3.ZAxis, count: 49);
+        // Multi-inflection wave genuinely requiring all 4 spans at UDegree=3.
+        int count = 65;
+        var samples = new EdgeSample[count];
+        for (int i = 0; i < count; i++)
+        {
+            double u = (double)i / (count - 1);
+            double x = 30.0 * u;
+            double y = 5.0 * System.Math.Sin(4.0 * System.Math.PI * u);
+            double dx = 30.0;
+            double dy = 5.0 * 4.0 * System.Math.PI * System.Math.Cos(4.0 * System.Math.PI * u);
+            var t = new Vec3(dx, dy, 0.0).UnitizeOrDefault(Vec3.XAxis);
+            samples[i] = new EdgeSample(u, new Vec3(x, y, 0.0), t, Vec3.Cross(t, Vec3.ZAxis), Vec3.ZAxis, 0, 0, 0, false);
+        }
         var input = new DraftSubChainInput
         {
             Samples = samples,
@@ -570,10 +594,97 @@ public class DraftSolverTests
             Assert.True(patch.Surface.IsSingleSpan);
         }
 
-        // Verify geometric equivalence at the midpoint of the first span (u = 0.125 on original == u = 0.5 on patch 0).
-        BSplineBasis.EvaluateSurface(singleRes.Patches[0].Surface, 0.125, 0.7, out Vec3 pOrig, out _, out _, out _, out _, out _);
+        // Verify geometric equivalence at the exact midpoint of the first span of the original surface.
+        var origSurf = singleRes.Patches[0].Surface;
+        double firstSpanEnd = origSurf.UKnots[origSurf.UDegree + 1];
+        double origMidU = 0.5 * firstSpanEnd;
+        BSplineBasis.EvaluateSurface(origSurf, origMidU, 0.7, out Vec3 pOrig, out _, out _, out _, out _, out _);
         BSplineBasis.EvaluateSurface(multiBezierRes.Patches[0].Surface, 0.5, 0.7, out Vec3 pBez, out _, out _, out _, out _, out _);
         Assert.InRange(Vec3.Distance(pOrig, pBez), 0.0, 1e-8);
+    }
+
+    [Fact]
+    public void ExplicitControl_StraightLineWithHighDegreeAndMaxSpans_NeverExplodesAndStaysSingleSpan()
+    {
+        // Reproduces T16 screenshot bug: straight line with only 9 samples under Explicit UDeg=5, MaxSpans=6, Bezier=true.
+        var samples = CreateLineSamples(Vec3.Zero, new Vec3(40.0, 0.0, 0.0), Vec3.ZAxis, count: 9);
+        var input = new DraftSubChainInput { Samples = samples, SubChainIndex = 0 };
+
+        var res = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            ExplicitControl = true,
+            UDegree = 5,
+            MaxSpans = 6,
+            OutputType = BlendOutputType.MultipleSurfaces,
+            BezierSurfaces = true,
+            Length = 10.0,
+            AngleDegrees = 5.0
+        });
+
+        AssertAllNonRational(res);
+        Assert.Single(res.Patches);
+        Assert.Equal(5, res.Patches[0].Surface.UDegree);
+        Assert.Equal(1, res.Patches[0].Surface.USpans);
+        Assert.InRange(res.MaxBaseG0Error, 0.0, 1e-9);
+    }
+
+    [Fact]
+    public void QuarterCircleArc_AutoFit_ProducesSingleSpanDegree5WithTightG0()
+    {
+        int n = 49;
+        double r = 15.0;
+        var samples = new EdgeSample[n];
+        for (int i = 0; i < n; i++)
+        {
+            double u = (double)i / (n - 1);
+            double ang = 0.5 * System.Math.PI * u;
+            var pos = new Vec3(r * System.Math.Cos(ang), r * System.Math.Sin(ang), 0.0);
+            var tan = new Vec3(-System.Math.Sin(ang), System.Math.Cos(ang), 0.0);
+            samples[i] = new EdgeSample(u, pos, tan, Vec3.Cross(tan, Vec3.ZAxis), Vec3.ZAxis, 0, 0, 0, false);
+        }
+
+        var res = DraftSurfaceSolver.Solve(
+            new DraftSubChainInput { Samples = samples, IsClosedLoop = false, SubChainIndex = 0 },
+            new DraftParameters
+            {
+                ExplicitControl = false,
+                OutputType = BlendOutputType.MultipleSurfaces,
+                BezierSurfaces = true,
+                Length = 10.0,
+                AngleDegrees = 5.0
+            },
+            positionTolerance: 1e-3);
+
+        AssertAllNonRational(res);
+        Assert.Single(res.Patches);
+        Assert.Equal(1, res.Patches[0].Surface.USpans);
+        Assert.InRange(res.MaxBaseG0Error, 0.0, 1e-3);
+    }
+
+    [Fact]
+    public void ClosedLoop_G1OnlySeam_RespectsOriginalContinuityWithoutC2Distortion()
+    {
+        var samples = CreateClosedCircleSamples(radius: 12.0, count: 65);
+        var input = new DraftSubChainInput
+        {
+            Samples = samples,
+            IsClosedLoop = true,
+            IsC2ContinuousAtSeam = false,
+            SubChainIndex = 0
+        };
+
+        var res = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            Type = DraftType.Draft,
+            PullVector = new AlignVectorSpec(AlignVectorMode.Z),
+            Length = 8.0,
+            AngleDegrees = 5.0,
+            ExplicitControl = false
+        }, positionTolerance: 1e-3);
+
+        AssertAllNonRational(res);
+        Assert.Single(res.Patches);
+        Assert.InRange(res.MaxBaseG0Error, 0.0, 1e-3);
     }
 
     [Fact]

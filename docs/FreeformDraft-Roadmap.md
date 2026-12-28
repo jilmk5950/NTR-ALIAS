@@ -1,7 +1,8 @@
 # FreeformDraft（多面拔模曲面）需求与演进路线图
 
-> **文档状态**：Phase 1 开发中（Core MVP + G0 尖角链与基础 `Intersect Flanges` 落地）  
-> **参考规范**：Autodesk Alias 2026 — Surfaces > Draft Surfaces > Multi-Surface Draft（`GUID-EAA705FC-F5B8-444C-A54D-EEDB027D64E5`）
+> **文档状态**：Phase 1 收口完成（Core MVP + G0 尖角链与 `Intersect Flanges` + 两轮手工测试问题修复已落地，待启动 Phase 2）  
+> **参考规范**：Autodesk Alias 2026 — Surfaces > Draft Surfaces > Multi-Surface Draft（`GUID-EAA705FC-F5B8-444C-A54D-EEDB027D64E5`）  
+> **Phase 1 基线 Commits**：`26db8d2`（Phase 1 全链路 + 第一轮 10 项修复）、`2d1eb54`（先弹控制面板再拾取物体）、及本轮 P1 收口修复（T16/T18 + 多段/组合线默认 `Multiple Surfaces`）
 
 ---
 
@@ -80,6 +81,6 @@
 3. **代码与测试规范**：Core 求解逻辑保持零 RhinoCommon 依赖并配套完善单元测试；源码注释与 Git 提交信息统一使用清晰英文，用户文档与对话沟通使用简体中文。
 
 ### 4.2 Phase 1 验收检查清单
-- [ ] Core 拔模求解器单元测试全量通过。
-- [ ] `FreeformBlend.sln` Release 构建达到 0 Warnings / 0 Errors。
-- [ ] Rhino 9 实测：`True Mold Draft` / `Vector Tilt` 切换、G0 尖角 `Intersect Flanges`、多面 Group 输出、Zebra/EMap 预览继承、`FreeformDraftEdit` 与 History 重放全部通过。
+- [x] Core 拔模求解器单元测试全量通过（含 3D 弯曲斜坡全高度脱模角、`Double Sided` 共线单面、`Multiple Surfaces` 原子段保型、T16/T18 回归）。
+- [x] `FreeformBlend.sln` Release 构建达到 0 Warnings / 0 Errors。
+- [x] Rhino 9 两轮实测反馈（T03/T05/T07/T11/T12/T14/T16/T18/T19/T20 及多段/组合线默认 `Multiple Surfaces`）已全部修复并补充回归单测。
