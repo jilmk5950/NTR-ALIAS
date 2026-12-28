@@ -51,6 +51,7 @@ public sealed record DraftParameters
     public bool DoubleSided { get; init; } = false;
     public bool DoubleSidedSingleSurface { get; init; } = false;
     public bool IntersectFlanges { get; init; } = true;
+    public bool TrimConvert { get; init; } = false;
     public BlendOutputType OutputType { get; init; } = BlendOutputType.SingleSurface;
     public bool BezierSurfaces { get; init; } = false;
     public bool ExplicitControl { get; init; } = false;

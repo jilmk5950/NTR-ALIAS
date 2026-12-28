@@ -214,12 +214,12 @@ public sealed class DraftDisplayConduit : DisplayConduit, IDisposable
         if (Definition is not { } def ||
             def.Parameters.CrownMode == FreeformBlend.Core.Models.CrownMode.Off ||
             Output is not { } output ||
-            output.CoreResult.Patches.Count == 0)
+            output.DisplaySurfaces.Count == 0)
         {
             return false;
         }
 
-        var surf = output.CoreResult.Patches[0].Surface;
+        var surf = output.DisplaySurfaces[0];
         FreeformBlend.Core.Math.BSplineBasis.EvaluateSurface(
             surf, 0.5, 0.5,
             out var pMid, out var su, out var sv, out _, out _, out _);
@@ -247,9 +247,9 @@ public sealed class DraftDisplayConduit : DisplayConduit, IDisposable
     private static Vector3d ComputeAnchorFlangeDirection(RhinoDraftOutput output, DraftParameters p)
     {
         // Prefer exact direction from the first solved patch V-isoparm at mid-U so the handle lies on the surface.
-        if (output.CoreResult.Patches.Count > 0)
+        if (output.DisplaySurfaces.Count > 0)
         {
-            var srf = output.CoreResult.Patches[0].Surface;
+            var srf = output.DisplaySurfaces[0];
             int uMid = srf.UCount / 2;
             var p0 = srf.ControlPoints[uMid, 0];
             var p1 = srf.ControlPoints[uMid, srf.VCount - 1];
@@ -320,8 +320,8 @@ public sealed class DraftDisplayConduit : DisplayConduit, IDisposable
                         bbox.Union(brep.GetBoundingBox(false));
                 }
 
-                foreach (var patch in output.CoreResult.Patches)
-                    ConduitPrimitives.UnionControlPoints(ref bbox, patch.Surface);
+                foreach (var surf in output.DisplaySurfaces)
+                    ConduitPrimitives.UnionControlPoints(ref bbox, surf);
 
                 if (output.Anchor.Origin.IsValid)
                     bbox.Union(output.Anchor.Origin);
@@ -380,8 +380,8 @@ public sealed class DraftDisplayConduit : DisplayConduit, IDisposable
             // 3. Orange control polygon + warm yellow square CVs
             if (def.ShowControlPolygon)
             {
-                foreach (var patch in output.CoreResult.Patches)
-                    ConduitPrimitives.DrawControlHull(e.Display, patch.Surface, HullOrangeColor, CvYellowColor);
+                foreach (var surf in output.DisplaySurfaces)
+                    ConduitPrimitives.DrawControlHull(e.Display, surf, HullOrangeColor, CvYellowColor);
             }
         }
         catch

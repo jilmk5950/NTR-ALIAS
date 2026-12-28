@@ -114,6 +114,9 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
 
     private readonly CheckBox _intersectFlangesCheck = ControlWindowPrimitives.CreateCheckBox(
         "Intersect Flanges", "Trim adjacent G0 corner flanges against their mutual intersection");
+    private readonly CheckBox _trimConvertCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Trim Convert", "Convert corner-trimmed flanges into clean untrimmed 4-sided surfaces (compatible with Crown)");
+    private readonly Panel _trimConvertPanel = new();
 
     // Crown controls (Phase 2 S1)
     private readonly DropDown _crownMode = ControlWindowPrimitives.CreateCompactDropDown("Off", "Proportional", "Absolute");
@@ -204,7 +207,7 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         var spaceControls = new List<Control>
         {
             _flipDirectionCheck, _flipAngleCheck, _doubleSidedCheck, _doubleSidedSingleCheck,
-            _intersectFlangesCheck, _flipCrownCheck, _bezierCheck, _explicitControlCheck,
+            _intersectFlangesCheck, _trimConvertCheck, _flipCrownCheck, _bezierCheck, _explicitControlCheck,
             _showCvHullCheck, _showPullVectorCheck, _createHistoryCheck
         };
         spaceControls.AddRange(_vectorPanel.TrackedSpaceConsumingControls);
@@ -320,6 +323,12 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         };
         stack.Items.Add(_doubleSidedSinglePanel);
         stack.Items.Add(_intersectFlangesCheck);
+        _trimConvertPanel.Content = new StackLayout
+        {
+            Padding = new Padding(14, 0, 0, 0),
+            Items = { _trimConvertCheck }
+        };
+        stack.Items.Add(_trimConvertPanel);
 
         stack.Items.Add(ControlWindowPrimitives.MakeSectionHeader("Crown"));
         stack.Items.Add(ControlWindowPrimitives.MakeLabeledRow("Crown Mode", _crownMode, 72));
@@ -493,7 +502,13 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
             EmitChanged();
         };
         _doubleSidedSingleCheck.CheckedChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
-        _intersectFlangesCheck.CheckedChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
+        _intersectFlangesCheck.CheckedChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            UpdateConditionalVisibility();
+            EmitChanged();
+        };
+        _trimConvertCheck.CheckedChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
 
         // Crown controls
         _crownMode.SelectedIndexChanged += (_, _) =>
@@ -648,6 +663,7 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
             _doubleSidedCheck.Checked = p.DoubleSided;
             _doubleSidedSingleCheck.Checked = p.DoubleSidedSingleSurface;
             _intersectFlangesCheck.Checked = p.IntersectFlanges;
+            _trimConvertCheck.Checked = p.TrimConvert;
 
             _crownMode.SelectedIndex = (int)p.CrownMode;
             UpdateCrownLimits();
@@ -756,12 +772,29 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         string g0Str = core.MaxBaseG0Error <= System.Math.Max(modelTol, 1e-6)
             ? $"G0 {core.MaxBaseG0Error:F4} ✓"
             : $"G0 {core.MaxBaseG0Error:F4}";
+        int maxUDeg = core.MaxUDegree;
+        int maxUSpans = core.MaxUSpans;
+        int maxVDeg = core.MaxVDegree;
+        int maxVSpans = core.MaxVSpans;
+        if (output.DisplaySurfaces.Count > 0)
+        {
+            maxUDeg = 0; maxUSpans = 0; maxVDeg = 0; maxVSpans = 0;
+            foreach (var ds in output.DisplaySurfaces)
+            {
+                if (ds.UDegree > maxUDeg) maxUDeg = ds.UDegree;
+                if (ds.USpans > maxUSpans) maxUSpans = ds.USpans;
+                if (ds.VDegree > maxVDeg) maxVDeg = ds.VDegree;
+                if (ds.VSpans > maxVSpans) maxVSpans = ds.VSpans;
+            }
+        }
+
         string cornerStr = (output.CornerTrimSuccessCount > 0 || output.CornerTrimFallbackCount > 0)
             ? $" · Corners: {output.CornerTrimSuccessCount} trimmed" +
-              (output.CornerTrimFallbackCount > 0 ? $" / {output.CornerTrimFallbackCount} fallback" : "")
+              (output.CornerTrimFallbackCount > 0 ? $" / {output.CornerTrimFallbackCount} fallback" : "") +
+              (output.TrimConvertSuccessCount > 0 ? $" ({output.TrimConvertSuccessCount} converted)" : "")
             : string.Empty;
 
-        string diag = $"{output.Breps.Count} surf · U deg {core.MaxUDegree} ({core.MaxUSpans} sp) · V deg {core.MaxVDegree} ({core.MaxVSpans} sp) · {g0Str}{cornerStr}";
+        string diag = $"{output.Breps.Count} surf · U deg {maxUDeg} ({maxUSpans} sp) · V deg {maxVDeg} ({maxVSpans} sp) · {g0Str}{cornerStr}";
         if (hasWarning)
             diag += $"\n⚠ {output.WarningMessage}";
 
@@ -801,6 +834,10 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         bool dblSided = _doubleSidedCheck.Checked == true;
         _doubleSidedSinglePanel.Visible = dblSided;
         _doubleSidedSingleCheck.Enabled = dblSided;
+
+        bool intersectOn = _intersectFlangesCheck.Checked == true;
+        _trimConvertPanel.Visible = intersectOn;
+        _trimConvertCheck.Enabled = intersectOn;
 
         _crownDetailsPanel.Visible = _crownMode.SelectedIndex != (int)CrownMode.Off;
 
@@ -843,6 +880,7 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
             DoubleSided = _doubleSidedCheck.Checked == true,
             DoubleSidedSingleSurface = _doubleSidedSingleCheck.Checked == true,
             IntersectFlanges = _intersectFlangesCheck.Checked == true,
+            TrimConvert = _trimConvertCheck.Checked == true,
             OutputType = (BlendOutputType)System.Math.Clamp(_outputType.SelectedIndex, 0, 1),
             BezierSurfaces = _bezierCheck.Checked == true,
             ExplicitControl = _explicitControlCheck.Checked == true,

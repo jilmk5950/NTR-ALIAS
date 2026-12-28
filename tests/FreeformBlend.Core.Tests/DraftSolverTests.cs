@@ -869,4 +869,139 @@ public class DraftSolverTests
         Assert.Equal(1, res.Patches[0].Surface.VSpans);
         Assert.Equal(2, res.Patches[0].Surface.VCount);
     }
+
+    [Fact]
+    public void TrimConvert_FlatMiteredFlange_ProducesExactBilinearUntrimmedSurface()
+    {
+        // Flat angled trapezoidal miter patch (e.g. straight drafted flange trimmed at 45° corners on both ends).
+        int nu = 25, nv = 25;
+        var grid = new Vec3[nu, nv];
+        for (int i = 0; i < nu; i++)
+        {
+            double s = (double)i / (nu - 1);
+            for (int j = 0; j < nv; j++)
+            {
+                double w = (double)j / (nv - 1);
+                double z = 10.0 * w;
+                double y = 1.5 * w;
+                double xLeft = -w * 1.5;
+                double xRight = 20.0 + w * 1.5;
+                grid[i, j] = new Vec3((1.0 - s) * xLeft + s * xRight, y, z);
+            }
+        }
+
+        TrimConvertResult res = DraftTrimConvertSolver.FitUntrimmedPatch(grid, preferredUDegree: 1, preferredUSpans: 1, preferredVDegree: 1, positionTolerance: 1e-3);
+        Assert.False(res.Surface.IsRational);
+        Assert.Null(res.Surface.Weights);
+        Assert.Equal(1, res.Surface.UDegree);
+        Assert.Equal(1, res.Surface.VDegree);
+        Assert.Equal(1, res.Surface.USpans);
+        Assert.Equal(1, res.Surface.VSpans);
+        Assert.InRange(res.MaxDeviation, 0.0, 1e-9);
+    }
+
+    [Fact]
+    public void TrimConvert_CrownedMiteredFlanges_PreserveCrownAndWatertightCornerSeam()
+    {
+        // Simulate two adjacent crowned straight flanges sharing a 45° miter corner curve (exact curved West/East boundaries).
+        int nu = 25, nv = 25;
+        var gridA = new Vec3[nu, nv];
+        var gridB = new Vec3[nu, nv];
+
+        for (int i = 0; i < nu; i++)
+        {
+            double s = (double)i / (nu - 1);
+            for (int j = 0; j < nv; j++)
+            {
+                double w = (double)j / (nv - 1);
+                double arch = 4.0 * w * (1.0 - w) * 2.0; // Quadratic crown peak = 2.0
+                double z = 10.0 * w;
+                // Shared corner curve: (x, y) = (arch, arch)
+                double xA = (1.0 - s) * (-15.0) + s * arch;
+                double yA = arch;
+                gridA[i, j] = new Vec3(xA, yA, z);
+
+                double xB = arch;
+                double yB = (1.0 - s) * arch + s * (-15.0);
+                gridB[i, j] = new Vec3(xB, yB, z);
+            }
+        }
+
+        TrimConvertResult resA = DraftTrimConvertSolver.FitUntrimmedPatch(gridA, 1, 1, 2, 1e-3);
+        TrimConvertResult resB = DraftTrimConvertSolver.FitUntrimmedPatch(gridB, 1, 1, 2, 1e-3);
+
+        Assert.False(resA.Surface.IsRational);
+        Assert.False(resB.Surface.IsRational);
+        Assert.InRange(resA.MaxDeviation, 0.0, 1e-3);
+        Assert.InRange(resB.MaxDeviation, 0.0, 1e-3);
+
+        // Verify watertight corner seam between East boundary of A (u=1) and West boundary of B (u=0).
+        for (int k = 0; k <= 10; k++)
+        {
+            double v = k / 10.0;
+            BSplineBasis.EvaluateSurface(resA.Surface, 1.0, v, out Vec3 pA, out _, out _, out _, out _, out _);
+            BSplineBasis.EvaluateSurface(resB.Surface, 0.0, v, out Vec3 pB, out _, out _, out _, out _, out _);
+            Assert.InRange(Vec3.Distance(pA, pB), 0.0, 1e-9);
+        }
+    }
+
+    [Fact]
+    public void TrimConvert_CurvedUFlangeWithMiter_MeetsToleranceAndStaysNonRational()
+    {
+        int nu = 29, nv = 25;
+        var grid = new Vec3[nu, nv];
+        for (int i = 0; i < nu; i++)
+        {
+            double s = (double)i / (nu - 1);
+            for (int j = 0; j < nv; j++)
+            {
+                double w = (double)j / (nv - 1);
+                double u = s * (0.95 - 0.1 * w);
+                double x = 20.0 * u;
+                double y = 3.0 * System.Math.Sin(System.Math.PI * u) + 1.5 * 4.0 * w * (1.0 - w);
+                double z = 10.0 * w;
+                grid[i, j] = new Vec3(x, y, z);
+            }
+        }
+
+        TrimConvertResult res = DraftTrimConvertSolver.FitUntrimmedPatch(grid, preferredUDegree: 3, preferredUSpans: 2, preferredVDegree: 2, positionTolerance: 1e-3);
+        Assert.False(res.Surface.IsRational);
+        Assert.Null(res.Surface.Weights);
+        Assert.InRange(res.MaxDeviation, 0.0, 1e-3);
+    }
+
+    [Fact]
+    public void TrimConvert_WithBezierAndExplicitMaxSpans1_ProducesSingleSpanBezier()
+    {
+        int nu = 25, nv = 25;
+        var grid = new Vec3[nu, nv];
+        for (int i = 0; i < nu; i++)
+        {
+            double s = (double)i / (nu - 1);
+            for (int j = 0; j < nv; j++)
+            {
+                double w = (double)j / (nv - 1);
+                double ang = (0.5 * System.Math.PI) * s * (0.96 - 0.08 * w);
+                double r = 20.0 + 4.0 * w;
+                grid[i, j] = new Vec3(r * System.Math.Cos(ang), r * System.Math.Sin(ang), 10.0 * w);
+            }
+        }
+
+        TrimConvertResult res = DraftTrimConvertSolver.FitUntrimmedPatch(
+            grid,
+            preferredUDegree: 4,
+            preferredUSpans: 1,
+            preferredVDegree: 1,
+            positionTolerance: 1e-3,
+            maxUSpansLimit: 1,
+            lockUDegree: true,
+            singleSpanVOnly: true);
+
+        Assert.False(res.Surface.IsRational);
+        Assert.Equal(4, res.Surface.UDegree);
+        Assert.Equal(1, res.Surface.USpans);
+        Assert.Equal(1, res.Surface.VSpans);
+        Assert.True(res.Surface.IsSingleSpan);
+        Assert.InRange(res.MaxDeviation, 0.0, 1e-2);
+    }
 }

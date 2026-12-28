@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using FreeformBlend.Core.Draft;
 using FreeformBlend.Core.Math;
+using FreeformBlend.Core.Models;
 using FreeformBlend.Rhino.Persistence;
 using FreeformBlend.Rhino.Shared;
 using Rhino;
@@ -17,11 +18,14 @@ public sealed class RhinoDraftOutput : IDisposable
 {
     public required List<Brep> Breps { get; init; }
     public required DraftSolveResult CoreResult { get; init; }
+    public required IReadOnlyList<BSplineSurfaceData> DisplaySurfaces { get; init; }
     public Vector3d ResolvedPullVector { get; init; }
     public bool IsClosedLoop { get; init; }
     public bool AllHaveSupportSurface { get; init; }
     public int CornerTrimSuccessCount { get; init; }
     public int CornerTrimFallbackCount { get; init; }
+    public int TrimConvertSuccessCount { get; init; }
+    public int TrimConvertFallbackCount { get; init; }
     public string? WarningMessage { get; init; }
     public DraftManipulatorAnchor Anchor { get; init; }
 
@@ -102,7 +106,15 @@ public static class DraftSolveService
 
             int trimSuccess = 0;
             int trimFallback = 0;
+            int convertSuccess = 0;
+            int convertFallback = 0;
 
+            var sourceSurfaces = new BSplineSurfaceData[coreResult.Patches.Count];
+            for (int i = 0; i < coreResult.Patches.Count; i++)
+                sourceSurfaces[i] = coreResult.Patches[i].Surface;
+            var convertedSurfaces = new BSplineSurfaceData?[coreResult.Patches.Count];
+
+            bool bezierMode = effectiveParams.OutputType == BlendOutputType.MultipleSurfaces && effectiveParams.BezierSurfaces;
             if (effectiveParams.IntersectFlanges && chain.CornerJunctions.Count > 0 && breps.Count >= 2)
             {
                 var cornerPairs = BuildCornerPatchPairs(coreResult.Patches, chain.CornerJunctions, effectiveParams);
@@ -114,27 +126,62 @@ public static class DraftSolveService
                         effectiveParams.EffectiveLength,
                         doc.ModelAbsoluteTolerance,
                         out trimSuccess,
-                        out trimFallback);
+                        out trimFallback,
+                        effectiveParams.TrimConvert,
+                        sourceSurfaces,
+                        convertedSurfaces,
+                        out convertSuccess,
+                        out convertFallback,
+                        explicitControl: effectiveParams.ExplicitControl,
+                        explicitMaxUSpans: effectiveParams.EffectiveMaxSpans,
+                        bezierSurfaces: bezierMode);
                 }
             }
 
-            string? warning = null;
-            if (coreResult.HasSteepSlopeWarning && trimFallback > 0)
-                warning = $"Steep curve slope clamped; {trimFallback} corner(s) fell back to untrimmed flanges.";
-            else if (coreResult.HasSteepSlopeWarning)
-                warning = "Steep curve slope relative to pull vector was clamped for True Mold Draft.";
-            else if (trimFallback > 0)
-                warning = $"{trimFallback} corner intersection(s) fell back to untrimmed flanges.";
+            var displaySurfaces = new List<BSplineSurfaceData>(sourceSurfaces.Length);
+            var finalBreps = new List<Brep>(breps.Count);
+            for (int i = 0; i < sourceSurfaces.Length; i++)
+            {
+                if (bezierMode && convertedSurfaces[i] is { } convSurf && convSurf.USpans > 1)
+                {
+                    // Losslessly split any multi-span converted surface into single-span Bezier patches.
+                    List<BSplineSurfaceData> bezPatches = BSplineBasis.DecomposeSurfaceUToBezier(convSurf);
+                    breps[i].Dispose();
+                    foreach (BSplineSurfaceData bez in bezPatches)
+                    {
+                        finalBreps.Add(RhinoSurfaceBuilder.ToBrep(bez));
+                        displaySurfaces.Add(bez);
+                    }
+                }
+                else
+                {
+                    finalBreps.Add(breps[i]);
+                    displaySurfaces.Add(convertedSurfaces[i] ?? sourceSurfaces[i]);
+                }
+            }
+            breps = finalBreps;
+
+            var warnings = new List<string>(3);
+            if (coreResult.HasSteepSlopeWarning)
+                warnings.Add("Steep curve slope relative to pull vector was clamped for True Mold Draft.");
+            if (trimFallback > 0)
+                warnings.Add($"{trimFallback} corner intersection(s) fell back to untrimmed flanges.");
+            if (convertFallback > 0)
+                warnings.Add($"{convertFallback} Trim Convert surface(s) kept as trimmed Breps.");
+            string? warning = warnings.Count > 0 ? string.Join(" ", warnings) : null;
 
             output = new RhinoDraftOutput
             {
                 Breps = breps,
                 CoreResult = coreResult,
+                DisplaySurfaces = displaySurfaces,
                 ResolvedPullVector = pullDir,
                 IsClosedLoop = chain.IsClosedLoop,
                 AllHaveSupportSurface = chain.AllHaveSupportSurface,
                 CornerTrimSuccessCount = trimSuccess,
                 CornerTrimFallbackCount = trimFallback,
+                TrimConvertSuccessCount = convertSuccess,
+                TrimConvertFallbackCount = convertFallback,
                 WarningMessage = warning,
                 Anchor = chain.Anchor
             };

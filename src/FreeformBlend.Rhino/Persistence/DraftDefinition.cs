@@ -155,6 +155,7 @@ public sealed class DraftDefinition
         d.Set("DoubleSided", p.DoubleSided);
         d.Set("DoubleSidedSingleSurface", p.DoubleSidedSingleSurface);
         d.Set("IntersectFlanges", p.IntersectFlanges);
+        d.Set("TrimConvert", p.TrimConvert);
         d.Set("OutputType", (int)p.OutputType);
         d.Set("BezierSurfaces", p.BezierSurfaces);
         d.Set("ExplicitControl", p.ExplicitControl);
@@ -229,6 +230,7 @@ public sealed class DraftDefinition
             DoubleSided = d.GetBool("DoubleSided", false),
             DoubleSidedSingleSurface = d.GetBool("DoubleSidedSingleSurface", false),
             IntersectFlanges = d.GetBool("IntersectFlanges", true),
+            TrimConvert = d.GetBool("TrimConvert", false),
             OutputType = (BlendOutputType)System.Math.Clamp(d.GetInteger("OutputType", (int)BlendOutputType.SingleSurface), 0, 1),
             BezierSurfaces = d.GetBool("BezierSurfaces", false),
             ExplicitControl = d.GetBool("ExplicitControl", false),

@@ -1015,6 +1015,7 @@ public sealed class FreeformBlendPlugin : PlugIn
             DoubleSided = Settings.GetBool("DraftPref.DoubleSided", p.DoubleSided),
             DoubleSidedSingleSurface = Settings.GetBool("DraftPref.DoubleSidedSingleSurface", p.DoubleSidedSingleSurface),
             IntersectFlanges = Settings.GetBool("DraftPref.IntersectFlanges", p.IntersectFlanges),
+            TrimConvert = Settings.GetBool("DraftPref.TrimConvert", p.TrimConvert),
             OutputType = (BlendOutputType)System.Math.Clamp(Settings.GetInteger("DraftPref.OutputType", (int)p.OutputType), 0, 1),
             BezierSurfaces = Settings.GetBool("DraftPref.BezierSurfaces", p.BezierSurfaces),
             ExplicitControl = Settings.GetBool("DraftPref.ExplicitControl", p.ExplicitControl),
@@ -1070,6 +1071,7 @@ public sealed class FreeformBlendPlugin : PlugIn
         Settings.SetBool("DraftPref.DoubleSided", p.DoubleSided);
         Settings.SetBool("DraftPref.DoubleSidedSingleSurface", p.DoubleSidedSingleSurface);
         Settings.SetBool("DraftPref.IntersectFlanges", p.IntersectFlanges);
+        Settings.SetBool("DraftPref.TrimConvert", p.TrimConvert);
         // Do not overwrite the single-curve OutputType default when committing an auto-switched multi-segment draft.
         if (!isMultiSegmentInput || !markToolOptionsSaved)
             Settings.SetInteger("DraftPref.OutputType", (int)p.OutputType);
