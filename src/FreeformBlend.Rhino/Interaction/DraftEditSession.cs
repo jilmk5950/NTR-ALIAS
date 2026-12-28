@@ -37,7 +37,8 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
         {
             if (ReferenceEquals(x, y)) return true;
             if (x is null || y is null) return false;
-            if (!(x.Parameters with { VariableStations = null }).Equals(y.Parameters with { VariableStations = null }))
+            if (!(x.Parameters with { VariableStations = null, FlippedChainIndices = null })
+                .Equals(y.Parameters with { VariableStations = null, FlippedChainIndices = null }))
                 return false;
 
             var s1 = x.Parameters.VariableStations;
@@ -54,13 +55,25 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
                     return false;
                 }
             }
+
+            var f1 = x.Parameters.FlippedChainIndices;
+            var f2 = y.Parameters.FlippedChainIndices;
+            int fc1 = f1?.Count ?? 0;
+            int fc2 = f2?.Count ?? 0;
+            if (fc1 != fc2) return false;
+            for (int i = 0; i < fc1; i++)
+            {
+                if (f1![i] != f2![i])
+                    return false;
+            }
             return true;
         }
 
         public int GetHashCode(DraftDefinition obj) =>
             HashCode.Combine(
-                (obj.Parameters with { VariableStations = null }).GetHashCode(),
-                obj.Parameters.VariableStations?.Count ?? 0);
+                (obj.Parameters with { VariableStations = null, FlippedChainIndices = null }).GetHashCode(),
+                obj.Parameters.VariableStations?.Count ?? 0,
+                obj.Parameters.FlippedChainIndices?.Count ?? 0);
     }
 
     private readonly RhinoDoc _doc;
@@ -93,7 +106,8 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
         IReadOnlyList<Guid>? existingMemberIds,
         bool allHaveSupportSurface,
         FreeformDraftDialog? existingDialog = null,
-        bool isMultiSegmentInput = false)
+        bool isMultiSegmentInput = false,
+        int chainCount = 1)
     {
         _doc = doc;
         _existingMemberIds = existingMemberIds is { Count: > 0 }
@@ -132,11 +146,13 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
         {
             _dialog = existingDialog;
             _dialog.SetPreSelectionMode(false);
-            _dialog.SyncFromDefinition(_definition, _allHaveSupportSurface);
+            _dialog.SyncFromDefinition(_definition, _allHaveSupportSurface, chainCount: chainCount);
         }
         else
         {
             _dialog = new FreeformDraftDialog(_definition, _allHaveSupportSurface, _isEditMode);
+            if (chainCount > 1)
+                _dialog.SetChainCount(chainCount);
         }
         _dialog.ParametersChanged += OnDialogParametersChanged;
         _dialog.SliderDragging += OnDialogSliderDragging;
@@ -187,14 +203,15 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
         IReadOnlyList<Guid>? existingMemberIds = null,
         bool allHaveSupportSurface = true,
         FreeformDraftDialog? existingDialog = null,
-        bool isMultiSegmentInput = false)
+        bool isMultiSegmentInput = false,
+        int chainCount = 1)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(initialDefinition);
 
         ActiveSessionManager.CancelActiveSession();
 
-        var session = new DraftEditSession(doc, initialDefinition, existingMemberIds, allHaveSupportSurface, existingDialog, isMultiSegmentInput);
+        var session = new DraftEditSession(doc, initialDefinition, existingMemberIds, allHaveSupportSurface, existingDialog, isMultiSegmentInput, chainCount);
         ActiveSessionManager.RegisterActive(session);
         DraftHistoryHandler.ActiveEditedGroupFeatureId = existingMemberIds is { Count: > 0 }
             ? initialDefinition.GroupFeatureId
@@ -512,10 +529,7 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
     {
         _pendingReleaseRecompute = false;
         _conduit.IsDraggingWireframe = false;
-        _definition.Parameters = target.Parameters with
-        {
-            PullVector = target.Parameters.PullVector with { }
-        };
+        _definition.Parameters = target.Clone().Parameters;
         _conduit.Definition = _definition;
         _dialog.SyncFromDefinition(_definition, _allHaveSupportSurface);
         UpdateUndoRedoButtons();
@@ -583,6 +597,7 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
 
             _conduit.Definition = _definition;
             _conduit.Output = output;
+            _dialog.SetChainCount(output.ChainCount);
             _dialog.UpdateDiagnostics(output, null, _doc.ModelAbsoluteTolerance);
         }
         else

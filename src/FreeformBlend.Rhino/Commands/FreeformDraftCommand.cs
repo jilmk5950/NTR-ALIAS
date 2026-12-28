@@ -29,6 +29,7 @@ public sealed class FreeformDraftCommand : Command
     private bool _chainEdges = true;
     private bool _allowG0Corners = true;
     private bool _autoCos = true;
+    private bool _multiChain = false;
 
     public FreeformDraftCommand()
     {
@@ -162,6 +163,8 @@ public sealed class FreeformDraftCommand : Command
             definition.IsClosedLoop = resolved.IsClosedLoop;
             if (!resolved.AllHaveSupportSurface && definition.Parameters.Type == DraftType.Normal)
                 definition.Parameters = definition.Parameters with { Type = DraftType.Draft };
+            if (resolved.HasDisjointChains && definition.Parameters.VariableDraft)
+                definition.Parameters = definition.Parameters with { VariableDraft = false };
 
             // Default multi-segment chains and compound PolyCurves/PolylineCurves to Multiple Surfaces
             // unless the user explicitly changed Surface Type during pre-selection, avoiding single-surface distortion.
@@ -174,7 +177,7 @@ public sealed class FreeformDraftCommand : Command
                 };
             }
 
-            dialog.SyncFromDefinition(definition, allHaveSupportSurface: resolved.AllHaveSupportSurface);
+            dialog.SyncFromDefinition(definition, allHaveSupportSurface: resolved.AllHaveSupportSurface, chainCount: resolved.ChainCount);
 
             DetachHandlers();
             host.MarkHandedOff();
@@ -184,7 +187,8 @@ public sealed class FreeformDraftCommand : Command
                 existingMemberIds: null,
                 allHaveSupportSurface: resolved.AllHaveSupportSurface,
                 existingDialog: dialog,
-                isMultiSegmentInput: isMultiSegment);
+                isMultiSegmentInput: isMultiSegment,
+                chainCount: resolved.ChainCount);
             return Result.Success;
         }
         finally
@@ -208,7 +212,9 @@ public sealed class FreeformDraftCommand : Command
         {
             using var go = new GetObject();
             go.SetCommandPrompt(segments.Count == 0
-                ? "Select edges or curves for Multi-Surface Draft"
+                ? (_multiChain
+                    ? "Select edges or curves for Multi-Surface Draft (MultiChain — Enter when done)"
+                    : "Select edges or curves for Multi-Surface Draft")
                 : $"Select more edges or curves ({segments.Count} selected — Enter to continue)");
             go.GeometryFilter = ObjectType.EdgeFilter | ObjectType.Curve;
             go.SubObjectSelect = true;
@@ -219,9 +225,11 @@ public sealed class FreeformDraftCommand : Command
             var chainOpt = new OptionToggle(_chainEdges, "No", "Yes");
             var g0Opt = new OptionToggle(_allowG0Corners, "No", "Yes");
             var cosOpt = new OptionToggle(_autoCos, "No", "Yes");
+            var multiOpt = new OptionToggle(_multiChain, "No", "Yes");
             int chainIdx = go.AddOptionToggle("ChainEdges", ref chainOpt);
             int g0Idx = go.AddOptionToggle("AllowG0Corners", ref g0Opt);
             int cosIdx = go.AddOptionToggle("AutoCOS", ref cosOpt);
+            int multiIdx = go.AddOptionToggle("MultiChain", ref multiOpt);
             int pickSupIdx = go.AddOption("PickSupport");
             int clearIdx = segments.Count > 0 ? go.AddOption("Clear") : -1;
 
@@ -232,7 +240,7 @@ public sealed class FreeformDraftCommand : Command
                 return !seenKeys.Contains((seg.ObjectId, seg.EdgeIndex));
             });
 
-            GetResult res = _chainEdges && segments.Count == 0
+            GetResult res = (!_multiChain && _chainEdges && segments.Count == 0)
                 ? go.Get()
                 : go.GetMultiple(1, 0);
             if (res == GetResult.Option)
@@ -241,6 +249,7 @@ public sealed class FreeformDraftCommand : Command
                 if (idx == chainIdx) _chainEdges = chainOpt.CurrentValue;
                 else if (idx == g0Idx) _allowG0Corners = g0Opt.CurrentValue;
                 else if (idx == cosIdx) _autoCos = cosOpt.CurrentValue;
+                else if (idx == multiIdx) _multiChain = multiOpt.CurrentValue;
                 else if (idx == pickSupIdx)
                 {
                     forcePickSupport = true;
@@ -292,6 +301,17 @@ public sealed class FreeformDraftCommand : Command
             conduit.SetActiveChain(doc, segments);
             doc.Objects.UnselectAll();
             doc.Views.Redraw();
+
+            // In MultiChain mode, always stay in the pick loop until Enter / Right-Click so disjoint chains can be accumulated.
+            if (_multiChain)
+            {
+                if (beforeCount == 0 && segments.Count > 0)
+                {
+                    RhinoApp.WriteLine(
+                        $"FreeformDraft: MultiChain active ({segments.Count} segment(s) selected). Pick more chains, press Enter to accept, or use Clear.");
+                }
+                continue;
+            }
 
             // When ChainEdges auto-chained 2+ segments, stay in the pick loop with yellow highlight visible
             // so the user can inspect the chained selection and press Enter / Right-Click to confirm (or add/Clear).

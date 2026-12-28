@@ -25,6 +25,17 @@ public readonly record struct DraftStationAnchor(
     Vector3d TiltAxis);
 
 /// <summary>
+/// Viewport anchor and local direction frame for a per-chain flip arrow in batch disjoint-chain mode.
+/// </summary>
+public readonly record struct DraftChainFlipAnchor(
+    int ChainIndex,
+    Point3d Origin,
+    Vector3d Tangent,
+    Vector3d FlangeDir,
+    Vector3d SideOffset,
+    bool IsFlipped);
+
+/// <summary>
 /// Disposable Rhino-level solve output for Multi-Surface Draft.
 /// </summary>
 public sealed class RhinoDraftOutput : IDisposable
@@ -33,6 +44,9 @@ public sealed class RhinoDraftOutput : IDisposable
     public required DraftSolveResult CoreResult { get; init; }
     public required IReadOnlyList<BSplineSurfaceData> DisplaySurfaces { get; init; }
     public IReadOnlyList<DraftStationAnchor> StationAnchors { get; init; } = Array.Empty<DraftStationAnchor>();
+    public IReadOnlyList<DraftChainFlipAnchor> ChainFlipAnchors { get; init; } = Array.Empty<DraftChainFlipAnchor>();
+    public int ChainCount { get; init; } = 1;
+    public bool HasDisjointChains => ChainCount > 1;
     public Curve? SpineCurve { get; init; }
     public Vector3d ResolvedPullVector { get; init; }
     public bool IsClosedLoop { get; init; }
@@ -95,6 +109,8 @@ public static class DraftSolveService
         DraftParameters effectiveParams = def.Parameters;
         if (!chain.AllHaveSupportSurface && effectiveParams.Type == DraftType.Normal)
             effectiveParams = effectiveParams with { Type = DraftType.Draft };
+        if (chain.HasDisjointChains && effectiveParams.VariableDraft)
+            effectiveParams = effectiveParams with { VariableDraft = false };
 
         DraftSolveResult coreResult;
         try
@@ -186,8 +202,19 @@ public static class DraftSolveService
                 warnings.Add($"{convertFallback} Trim Convert surface(s) kept as trimmed Breps.");
             string? warning = warnings.Count > 0 ? string.Join(" ", warnings) : null;
 
-            DraftChainResolver.BuildGlobalSpineCurve(doc, def.InputSegments, out Curve? spineCurve);
-            var stationAnchors = BuildStationAnchors(chain, effectiveParams, pullDir);
+            Curve? spineCurve = null;
+            IReadOnlyList<DraftStationAnchor> stationAnchors = Array.Empty<DraftStationAnchor>();
+            IReadOnlyList<DraftChainFlipAnchor> chainFlipAnchors = Array.Empty<DraftChainFlipAnchor>();
+
+            if (!chain.HasDisjointChains)
+            {
+                DraftChainResolver.BuildGlobalSpineCurve(doc, def.InputSegments, out spineCurve);
+                stationAnchors = BuildStationAnchors(chain, effectiveParams, pullDir);
+            }
+            else
+            {
+                chainFlipAnchors = BuildChainFlipAnchors(chain, coreResult, displaySurfaces, effectiveParams, pullDir);
+            }
 
             output = new RhinoDraftOutput
             {
@@ -195,6 +222,8 @@ public static class DraftSolveService
                 CoreResult = coreResult,
                 DisplaySurfaces = displaySurfaces,
                 StationAnchors = stationAnchors,
+                ChainFlipAnchors = chainFlipAnchors,
+                ChainCount = chain.ChainCount,
                 SpineCurve = spineCurve,
                 ResolvedPullVector = pullDir,
                 IsClosedLoop = chain.IsClosedLoop,
@@ -230,6 +259,66 @@ public static class DraftSolveService
             AddSidePairs(patches, junctions, secondSide: true, pairs);
 
         return pairs;
+    }
+
+    private static List<DraftChainFlipAnchor> BuildChainFlipAnchors(
+        ResolvedDraftChain chain,
+        DraftSolveResult coreResult,
+        IReadOnlyList<BSplineSurfaceData> displaySurfaces,
+        DraftParameters parameters,
+        Vector3d pullDir)
+    {
+        var anchors = new List<DraftChainFlipAnchor>(chain.Components.Count);
+        foreach (ResolvedDraftComponent comp in chain.Components)
+        {
+            Vector3d flangeDir = Vector3d.Unset;
+            for (int pIdx = 0; pIdx < coreResult.Patches.Count && pIdx < displaySurfaces.Count; pIdx++)
+            {
+                if (coreResult.Patches[pIdx].ChainIndex == comp.ChainIndex)
+                {
+                    var srf = displaySurfaces[pIdx];
+                    int uMid = srf.UCount / 2;
+                    var p0 = srf.ControlPoints[uMid, 0];
+                    var p1 = srf.ControlPoints[uMid, srf.VCount - 1];
+                    var v = new Vector3d(p1.X - p0.X, p1.Y - p0.Y, p1.Z - p0.Z);
+                    if (v.IsValid && v.Unitize())
+                        flangeDir = v;
+                    break;
+                }
+            }
+
+            if (!flangeDir.IsValid || !flangeDir.Unitize())
+            {
+                flangeDir = parameters.Type == DraftType.Normal && comp.Anchor.Normal.IsValid
+                    ? comp.Anchor.Normal
+                    : pullDir;
+                if (!flangeDir.IsValid || !flangeDir.Unitize())
+                    flangeDir = Vector3d.ZAxis;
+                if (parameters.FlipDirection)
+                    flangeDir.Reverse();
+            }
+
+            Vector3d tangent = comp.Anchor.Tangent;
+            if (!tangent.IsValid || !tangent.Unitize())
+                tangent = Vector3d.XAxis;
+
+            Vector3d sideOffset = Vector3d.CrossProduct(flangeDir, tangent);
+            if (!sideOffset.IsValid || !sideOffset.Unitize())
+            {
+                sideOffset = comp.Anchor.Cross;
+                if (!sideOffset.IsValid || !sideOffset.Unitize())
+                    sideOffset = Vector3d.XAxis;
+            }
+
+            anchors.Add(new DraftChainFlipAnchor(
+                ChainIndex: comp.ChainIndex,
+                Origin: comp.Anchor.Origin,
+                Tangent: tangent,
+                FlangeDir: flangeDir,
+                SideOffset: sideOffset,
+                IsFlipped: parameters.IsChainFlipped(comp.ChainIndex)));
+        }
+        return anchors;
     }
 
     private static List<DraftStationAnchor> BuildStationAnchors(

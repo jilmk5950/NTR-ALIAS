@@ -51,13 +51,38 @@ public static class DraftSurfaceSolver
         int maxVDeg = 0;
         int maxVSpans = 0;
 
+        bool hasDisjointChains = false;
+        if (subChains.Count > 1)
+        {
+            int firstChainIdx = subChains[0].ChainIndex;
+            for (int i = 1; i < subChains.Count; i++)
+            {
+                if (subChains[i].ChainIndex != firstChainIdx)
+                {
+                    hasDisjointChains = true;
+                    break;
+                }
+            }
+        }
+
         for (int chainIdx = 0; chainIdx < subChains.Count; chainIdx++)
         {
             DraftSubChainInput subChain = subChains[chainIdx];
             if (subChain.Samples is null || subChain.Samples.Length < 2)
                 continue;
 
-            var chainPatches = SolveSubChain(subChain, parameters, pull, length, safeTol);
+            DraftParameters chainParams = parameters;
+            if (hasDisjointChains && chainParams.VariableDraft)
+                chainParams = chainParams with { VariableDraft = false };
+
+            if (chainParams.IsChainFlipped(subChain.ChainIndex))
+            {
+                chainParams = chainParams.Type == DraftType.Normal
+                    ? chainParams with { FlipDirection = !chainParams.FlipDirection }
+                    : chainParams with { FlipAngle = !chainParams.FlipAngle };
+            }
+
+            var chainPatches = SolveSubChain(subChain, chainParams, pull, length, safeTol);
             foreach (var patch in chainPatches)
             {
                 patches.Add(patch);
@@ -117,6 +142,7 @@ public static class DraftSurfaceSolver
                     perSegmentResults.Add(new DraftPatchResult
                     {
                         Surface = p.Surface,
+                        ChainIndex = subChain.ChainIndex,
                         SubChainIndex = subChain.SubChainIndex,
                         SegmentIndex = segIdx,
                         IsSecondSide = p.IsSecondSide,
@@ -281,6 +307,7 @@ public static class DraftSurfaceSolver
                 results.Add(new DraftPatchResult
                 {
                     Surface = finalPatches[segIdx],
+                    ChainIndex = subChain.ChainIndex,
                     SubChainIndex = subChain.SubChainIndex,
                     SegmentIndex = segIdx,
                     IsSecondSide = isSecondSide,

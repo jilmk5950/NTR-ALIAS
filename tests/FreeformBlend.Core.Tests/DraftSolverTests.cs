@@ -1158,4 +1158,119 @@ public class DraftSolverTests
         BSplineBasis.EvaluateSurface(resOff.Patches[0].Surface, 0.0, 1.0, out Vec3 t0, out _, out _, out _, out _, out _);
         Assert.InRange(System.Math.Abs(Vec3.Distance(b0, t0) - 10.0), 0.0, 1e-9);
     }
+
+    [Fact]
+    public void BatchDisjointChains_PerChainFlipAngle_DraftMode_TiltsOnlyFlippedChain()
+    {
+        var sc0 = new DraftSubChainInput
+        {
+            Samples = CreateLineSamples(new Vec3(0.0, 0.0, 0.0), new Vec3(10.0, 0.0, 0.0), Vec3.ZAxis, count: 17, hasSurface: false),
+            ChainIndex = 0,
+            SubChainIndex = 0
+        };
+        var sc1 = new DraftSubChainInput
+        {
+            Samples = CreateLineSamples(new Vec3(0.0, 30.0, 0.0), new Vec3(10.0, 30.0, 0.0), Vec3.ZAxis, count: 17, hasSurface: false),
+            ChainIndex = 1,
+            SubChainIndex = 1
+        };
+
+        var res = DraftSurfaceSolver.Solve(new[] { sc0, sc1 }, new DraftParameters
+        {
+            Type = DraftType.Draft,
+            AngleMode = DraftAngleMode.TrueMoldDraft,
+            PullVector = new AlignVectorSpec(AlignVectorMode.Z),
+            Length = 10.0,
+            AngleDegrees = 15.0,
+            FlippedChainIndices = new[] { 1 }
+        });
+
+        AssertAllNonRational(res);
+        Assert.Equal(2, res.Patches.Count);
+        Assert.Equal(0, res.Patches[0].ChainIndex);
+        Assert.Equal(1, res.Patches[1].ChainIndex);
+
+        BSplineBasis.EvaluateSurface(res.Patches[0].Surface, 0.5, 1.0, out Vec3 top0, out _, out _, out _, out _, out _);
+        BSplineBasis.EvaluateSurface(res.Patches[1].Surface, 0.5, 1.0, out Vec3 top1, out _, out _, out _, out _, out _);
+
+        double dy0 = top0.Y - 0.0;
+        double dy1 = top1.Y - 30.0;
+        Assert.True(System.Math.Abs(dy0) > 1.0, $"Expected chain 0 lateral tilt > 1.0, got {dy0}");
+        Assert.InRange(System.Math.Abs(dy0 + dy1), 0.0, 1e-6);
+        Assert.InRange(System.Math.Abs(top0.Z - top1.Z), 0.0, 1e-6);
+    }
+
+    [Fact]
+    public void BatchDisjointChains_PerChainFlipDirection_NormalMode_ReversesOnlyFlippedChain()
+    {
+        var sc0 = new DraftSubChainInput
+        {
+            Samples = CreateLineSamples(new Vec3(0.0, 0.0, 0.0), new Vec3(10.0, 0.0, 0.0), Vec3.ZAxis, count: 17, hasSurface: true),
+            ChainIndex = 0,
+            SubChainIndex = 0
+        };
+        var sc1 = new DraftSubChainInput
+        {
+            Samples = CreateLineSamples(new Vec3(0.0, 30.0, 0.0), new Vec3(10.0, 30.0, 0.0), Vec3.ZAxis, count: 17, hasSurface: true),
+            ChainIndex = 1,
+            SubChainIndex = 1
+        };
+
+        var res = DraftSurfaceSolver.Solve(new[] { sc0, sc1 }, new DraftParameters
+        {
+            Type = DraftType.Normal,
+            Length = 8.0,
+            AngleDegrees = 0.0,
+            FlippedChainIndices = new[] { 1 }
+        });
+
+        AssertAllNonRational(res);
+        Assert.Equal(2, res.Patches.Count);
+
+        BSplineBasis.EvaluateSurface(res.Patches[0].Surface, 0.5, 1.0, out Vec3 top0, out _, out _, out _, out _, out _);
+        BSplineBasis.EvaluateSurface(res.Patches[1].Surface, 0.5, 1.0, out Vec3 top1, out _, out _, out _, out _, out _);
+        Assert.InRange(System.Math.Abs(top0.Z - 8.0), 0.0, 1e-6);
+        Assert.InRange(System.Math.Abs(top1.Z + 8.0), 0.0, 1e-6);
+    }
+
+    [Fact]
+    public void BatchDisjointChains_AutoDisablesVariableDraft_UsesConstantLengthAndAngle()
+    {
+        var sc0 = new DraftSubChainInput
+        {
+            Samples = CreateLineSamples(new Vec3(0.0, 0.0, 0.0), new Vec3(10.0, 0.0, 0.0), Vec3.ZAxis, count: 17),
+            ChainIndex = 0,
+            SubChainIndex = 0
+        };
+        var sc1 = new DraftSubChainInput
+        {
+            Samples = CreateLineSamples(new Vec3(0.0, 30.0, 0.0), new Vec3(10.0, 30.0, 0.0), Vec3.ZAxis, count: 17),
+            ChainIndex = 1,
+            SubChainIndex = 1
+        };
+
+        var res = DraftSurfaceSolver.Solve(new[] { sc0, sc1 }, new DraftParameters
+        {
+            Length = 10.0,
+            AngleDegrees = 0.0,
+            VariableDraft = true,
+            VariableStations = new[]
+            {
+                new VariableDraftStation(0.0, 2.0, 20.0),
+                new VariableDraftStation(1.0, 30.0, 40.0)
+            }
+        });
+
+        AssertAllNonRational(res);
+        Assert.Equal(2, res.Patches.Count);
+        foreach (var patch in res.Patches)
+        {
+            BSplineBasis.EvaluateSurface(patch.Surface, 0.0, 0.0, out Vec3 b0, out _, out _, out _, out _, out _);
+            BSplineBasis.EvaluateSurface(patch.Surface, 0.0, 1.0, out Vec3 t0, out _, out _, out _, out _, out _);
+            BSplineBasis.EvaluateSurface(patch.Surface, 1.0, 0.0, out Vec3 b1, out _, out _, out _, out _, out _);
+            BSplineBasis.EvaluateSurface(patch.Surface, 1.0, 1.0, out Vec3 t1, out _, out _, out _, out _, out _);
+            Assert.InRange(System.Math.Abs(Vec3.Distance(b0, t0) - 10.0), 0.0, 1e-6);
+            Assert.InRange(System.Math.Abs(Vec3.Distance(b1, t1) - 10.0), 0.0, 1e-6);
+        }
+    }
 }

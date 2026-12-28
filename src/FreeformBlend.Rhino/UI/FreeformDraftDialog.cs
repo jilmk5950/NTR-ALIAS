@@ -70,6 +70,7 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         return _definition.Clone();
     }
     private bool _allHaveSupportSurface;
+    private int _chainCount = 1;
     private readonly SliderSettleGuard _sliderSettleGuard;
     private readonly UITimer _stepperCommitTimer;
     private bool _stepperTypingActive;
@@ -104,6 +105,14 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
     // Variable multi-station Draft (Phase 2 S3)
     private readonly CheckBox _variableDraftCheck = ControlWindowPrimitives.CreateCheckBox(
         "Variable Draft", "Enable PCHIP multi-station variable Length & Angle along the chain (Shift+Click curve to add)");
+    private readonly Label _multiChainVarHintLabel = new()
+    {
+        Font = ControlWindowPrimitives.DiagFont,
+        TextColor = ControlWindowPrimitives.MutedTextColor,
+        Text = "Variable Draft is disabled for multiple disjoint chains.",
+        Wrap = WrapMode.Word
+    };
+    private readonly Panel _multiChainVarHintPanel = new();
     private readonly Panel _variableStationPanel = new();
     private readonly DropDown _stationDropDown = ControlWindowPrimitives.CreateCompactDropDown("S1 (u=0.00)", "S2 (u=1.00)");
     private readonly Button _addStationBtn = ControlWindowPrimitives.CreateButton("+", 26, "Add a new variable draft station at midpoint of largest gap");
@@ -321,6 +330,8 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
 
         stack.Items.Add(ControlWindowPrimitives.MakeSectionHeader("Dimensions"));
         stack.Items.Add(_variableDraftCheck);
+        _multiChainVarHintPanel.Content = _multiChainVarHintLabel;
+        stack.Items.Add(_multiChainVarHintPanel);
         _variableStationPanel.Content = new TableLayout
         {
             Spacing = new Size(3, 0),
@@ -386,7 +397,7 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         {
             Text = "Viewport: Drag Length tip arrow, Angle rotation arc arrow, or Crown arrow (Ctrl = 0.15x).\n" +
                    "Variable Draft: Shift+Click spine to add station, Shift+Click/Right-Click dot to remove, drag dot to slide (Osnap / Alt off).\n" +
-                   "Click ○──▶ Flip arrow to reverse direction. Quick right-click commits.",
+                   "MultiChain: Click per-chain ○──▶ arrows to flip Angle (Draft) or Normal (Normal). Quick right-click commits.",
             Font = ControlWindowPrimitives.DiagFont,
             TextColor = ControlWindowPrimitives.MutedTextColor,
             Wrap = WrapMode.Word
@@ -734,10 +745,30 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         }
     }
 
-    public void SyncFromDefinition(DraftDefinition def, bool? allHaveSupportSurface = null, Vector3d? resolvedPullVector = null)
+    public void SetChainCount(int chainCount)
+    {
+        int next = System.Math.Max(1, chainCount);
+        if (_chainCount == next)
+            return;
+        _chainCount = next;
+        bool prevSuppress = _suppressEvents;
+        _suppressEvents = true;
+        try
+        {
+            UpdateConditionalVisibility();
+        }
+        finally
+        {
+            _suppressEvents = prevSuppress;
+        }
+    }
+
+    public void SyncFromDefinition(DraftDefinition def, bool? allHaveSupportSurface = null, Vector3d? resolvedPullVector = null, int? chainCount = null)
     {
         if (allHaveSupportSurface.HasValue)
             _allHaveSupportSurface = allHaveSupportSurface.Value;
+        if (chainCount.HasValue)
+            _chainCount = System.Math.Max(1, chainCount.Value);
 
         _suppressEvents = true;
         try
@@ -952,7 +983,8 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
               (output.TrimConvertSuccessCount > 0 ? $" ({output.TrimConvertSuccessCount} converted)" : "")
             : string.Empty;
 
-        string diag = $"{output.Breps.Count} surf · U deg {maxUDeg} ({maxUSpans} sp) · V deg {maxVDeg} ({maxVSpans} sp) · {g0Str}{cornerStr}";
+        string chainStr = output.ChainCount > 1 ? $"{output.ChainCount} chains · " : string.Empty;
+        string diag = $"{chainStr}{output.Breps.Count} surf · U deg {maxUDeg} ({maxUSpans} sp) · V deg {maxVDeg} ({maxVSpans} sp) · {g0Str}{cornerStr}";
         if (hasWarning)
             diag += $"\n⚠ {output.WarningMessage}";
 
@@ -993,7 +1025,12 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         _doubleSidedSinglePanel.Visible = dblSided;
         _doubleSidedSingleCheck.Enabled = dblSided;
 
-        _variableStationPanel.Visible = _variableDraftCheck.Checked == true;
+        bool multiChain = _chainCount > 1;
+        _variableDraftCheck.Enabled = !multiChain;
+        if (multiChain)
+            _variableDraftCheck.Checked = false;
+        _multiChainVarHintPanel.Visible = multiChain;
+        _variableStationPanel.Visible = !multiChain && _variableDraftCheck.Checked == true;
 
         bool intersectOn = _intersectFlangesCheck.Checked == true;
         _trimConvertPanel.Visible = intersectOn;
@@ -1028,7 +1065,7 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
             ? DraftType.Draft
             : (DraftType)System.Math.Clamp(_draftType.SelectedIndex, 0, 1);
 
-        bool varDraft = _variableDraftCheck.Checked == true;
+        bool varDraft = _chainCount <= 1 && _variableDraftCheck.Checked == true;
         List<VariableDraftStation>? varStations = null;
         double baseLen = System.Math.Max(0.01, _lengthNum.Value);
         double baseAng = _angleNum.Value;
@@ -1048,6 +1085,7 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
             AngleDegrees = varDraft ? updated.Parameters.AngleDegrees : baseAng,
             VariableDraft = varDraft,
             VariableStations = varDraft ? varStations : updated.Parameters.VariableStations,
+            FlippedChainIndices = _definition.Parameters.FlippedChainIndices,
             FlipDirection = _flipDirectionCheck.Checked == true,
             FlipAngle = _flipAngleCheck.Checked == true,
             DoubleSided = _doubleSidedCheck.Checked == true,

@@ -66,7 +66,7 @@ public sealed class FreeformDraftEditCommand : Command
         bool allHaveSupport = DraftChainResolver.TryResolve(doc, definition.InputSegments, out var resolved, out _)
             && resolved is { AllHaveSupportSurface: true };
 
-        DraftEditSession.Start(doc, definition, existingMemberIds, allHaveSupport);
+        DraftEditSession.Start(doc, definition, existingMemberIds, allHaveSupport, chainCount: resolved?.ChainCount ?? 1);
         return Result.Success;
     }
 

@@ -1,9 +1,9 @@
 # FreeformDraft（多面拔模曲面）需求与演进路线图
 
-> **文档状态**：Phase 2 全部完成（`P2-S1 Crown`、`P2-S2 Trim Convert`、`P2-S3` 可变多站拔模已全部落地；下一步为 Phase 3）  
+> **文档状态**：Phase 3 进行中（**`P3-S1` 批量非连通链已完成**；下一步为 `P3-S2 Modify Range`、`P3-S3` 拔模角诊断覆盖层）  
 > **参考规范**：Autodesk Alias 2026 — Surfaces > Draft Surfaces > Multi-Surface Draft（`GUID-EAA705FC-F5B8-444C-A54D-EEDB027D64E5`）  
 > **Phase 1 基线 Commits**：`26db8d2`（Phase 1 全链路 + 第一轮 10 项修复）、`2d1eb54`（先弹控制面板再拾取物体）、`ae83cdf`（P1 收口：T16/T18 + 多段/组合线默认 `Multiple Surfaces`）  
-> **Phase 2 Commits**：`5c08d65`（`P2-S1 Crown`）、`1e3acdd`（`P2-S2 Trim Convert` 兼容 Crown 与 Bezier）、及本轮 `P2-S3` 可变多站拔模
+> **Phase 2 Commits**：`5c08d65`（`P2-S1 Crown`）、`1e3acdd`（`P2-S2 Trim Convert` 兼容 Crown 与 Bezier）、`9ab2bc1`（`P2-S3` 可变多站拔模）
 
 ---
 
@@ -61,9 +61,13 @@
 ### 2.3 Phase 3 [高阶扩展 — 批量非连通链 + Modify Range + 拔模角诊断]
 - **核心目标**：提升复杂工程件的批量处理效率与模具可制造性实时反馈。
 - **核心能力**：
-  1. **批量非连通链（Batch Disjoint Chains）**：单次命令支持同时拾取多条互不相连的边链/曲面边界，统一参数批量生成并按组管理。
-  2. **Modify Range（起止范围裁剪）**：支持在视口拖拽首尾范围手柄（Start / End Ratio），仅在输入边链的指定局部区间内生成拔模面。
-  3. **拔模角诊断覆盖层（Draft-Angle Diagnostic Overlay）**：在视口 DisplayConduit 中实时叠加拔模角色彩/梳状诊断反馈，直观标示负拔模、零拔模（倒扣风险区）及实测最小拔模角位置。
+  1. **[已完成] P3-S1 — 批量非连通链（Batch Disjoint Chains）**：
+     - 保持单点立即进入预览，命令行新增 `MultiChain`（`No / Yes`）选项支持拾取/框选多条非连通边链。
+     - `DraftChainResolver` 按端点距离并查集提前拆分连通分量（`ResolvedDraftComponent`），仅在分量内检测闭合环与 G0 角点；所有输出面统一归入同一 Rhino Group（Option A）。
+     - 每条独立链渲染可点击的 `○──▶` 翻转箭头：`Draft` 模式下翻转该链的**拔模角倾向侧（`FlipAngle`）**，`Normal` 模式下翻转该链法向（`FlipDirection`），并持久化 `FlippedChainIndices`。
+     - 选中 **2 条及以上非连通链** 时，自动禁用 `Variable Draft`（以及后续 `Modify Range`）以保持视口手柄简洁。
+  2. **P3-S2 — Modify Range（起止范围裁剪）**：支持在视口拖拽首尾范围手柄（Start / End Ratio），仅在输入边链的指定局部区间内生成拔模面。
+  3. **P3-S3 — 拔模角诊断覆盖层（Draft-Angle Diagnostic Overlay）**：在视口 DisplayConduit 中实时叠加拔模角色彩/梳状诊断反馈，直观标示负拔模、零拔模（倒扣风险区）及实测最小拔模角位置。
 
 ---
 

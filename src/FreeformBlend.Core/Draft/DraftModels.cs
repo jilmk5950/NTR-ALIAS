@@ -97,6 +97,23 @@ public sealed record DraftParameters
     /// <summary>True when variable multi-station draft is enabled with at least one station.</summary>
     public bool HasActiveVariableStations => VariableDraft && VariableStations is { Count: >= 1 };
 
+    // Per-chain flip overrides for batch disjoint chains (Phase 3 S1):
+    // flips Angle side in Draft mode, or Direction in Normal mode.
+    public IReadOnlyList<int>? FlippedChainIndices { get; init; }
+
+    /// <summary>Returns true when the given disjoint chain index has its per-chain flip override enabled.</summary>
+    public bool IsChainFlipped(int chainIndex)
+    {
+        if (FlippedChainIndices is null || FlippedChainIndices.Count == 0)
+            return false;
+        for (int i = 0; i < FlippedChainIndices.Count; i++)
+        {
+            if (FlippedChainIndices[i] == chainIndex)
+                return true;
+        }
+        return false;
+    }
+
     /// <summary>Returns the sanitized flange length clamped to >= 1e-4.</summary>
     public double EffectiveLength =>
         double.IsFinite(Length) ? System.Math.Max(1e-4, Length) : 10.0;
@@ -159,6 +176,7 @@ public sealed class DraftSubChainInput
     /// </summary>
     public bool IsC2ContinuousAtSeam { get; init; } = true;
     public bool HasSupportSurface { get; init; }
+    public int ChainIndex { get; init; } = 0;
     public int SubChainIndex { get; init; }
     /// <summary>Global normalized arc-length start parameter in [0, 1] across the entire input chain.</summary>
     public double GlobalUStart { get; init; } = 0.0;
@@ -172,6 +190,7 @@ public sealed class DraftSubChainInput
 public sealed class DraftPatchResult
 {
     public required BSplineSurfaceData Surface { get; init; }
+    public int ChainIndex { get; init; } = 0;
     public int SubChainIndex { get; init; }
     public int SegmentIndex { get; init; }
     public bool IsSecondSide { get; init; }

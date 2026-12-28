@@ -28,23 +28,43 @@ public readonly record struct DraftManipulatorAnchor(
     Vector3d Cross);
 
 /// <summary>
-/// Resolved and sampled input topology for Multi-Surface Draft.
+/// One connected component (disjoint chain) resolved independently so G0 corner detection,
+/// closed-loop classification, and per-chain flipping never bleed across disconnected curves.
 /// </summary>
-public sealed class ResolvedDraftChain
+public sealed class ResolvedDraftComponent
 {
+    public int ChainIndex { get; init; }
     public required IReadOnlyList<DraftSubChainInput> SubChains { get; init; }
     public required IReadOnlyList<DraftCornerJunction> CornerJunctions { get; init; }
     public bool IsClosedLoop { get; init; }
     public bool AllHaveSupportSurface { get; init; }
     public double TotalLength { get; init; }
     public DraftManipulatorAnchor Anchor { get; init; }
+}
+
+/// <summary>
+/// Resolved and sampled input topology for Multi-Surface Draft.
+/// </summary>
+public sealed class ResolvedDraftChain
+{
+    public required IReadOnlyList<DraftSubChainInput> SubChains { get; init; }
+    public required IReadOnlyList<DraftCornerJunction> CornerJunctions { get; init; }
+    public IReadOnlyList<ResolvedDraftComponent> Components { get; init; } = Array.Empty<ResolvedDraftComponent>();
+    public int ChainCount => Components.Count > 0 ? Components.Count : 1;
+    public bool HasDisjointChains => Components.Count > 1;
+    public bool IsClosedLoop { get; init; }
+    public bool AllHaveSupportSurface { get; init; }
+    public double TotalLength { get; init; }
+    public DraftManipulatorAnchor Anchor { get; init; }
 
     /// <summary>
-    /// True when the resolved input contains multiple G1 sub-chains or multiple atomic curve/edge segments
-    /// (e.g. a PolyCurve, PolylineCurve, or multi-edge chain).
+    /// True when the resolved input contains multiple disjoint chains, multiple G1 sub-chains,
+    /// or multiple atomic curve/edge segments (e.g. a PolyCurve, PolylineCurve, or multi-edge chain).
     /// </summary>
     public bool IsMultiSegmentInput =>
-        SubChains.Count > 1 || (SubChains.Count == 1 && SubChains[0].AtomicSegments is { Count: > 1 });
+        Components.Count > 1 ||
+        SubChains.Count > 1 ||
+        (SubChains.Count == 1 && SubChains[0].AtomicSegments is { Count: > 1 });
 }
 
 /// <summary>
@@ -104,170 +124,288 @@ public static class DraftChainResolver
             return false;
         }
 
-        var ordered = BoundaryChainSampler.OrderSegments(doc, inputSegments, out Curve? joinedRaw);
-        joinedRaw?.Dispose();
-
-        if (ordered.Count == 0)
+        double gapTol = System.Math.Max(doc.ModelAbsoluteTolerance * 20.0, 0.05);
+        List<List<BoundarySegmentRef>> componentGroups = PartitionIntoConnectedComponents(doc, inputSegments, gapTol);
+        if (componentGroups.Count == 0)
         {
             errorMessage = "Could not resolve any valid boundary segments from the document.";
             return false;
         }
 
-        var atoms = new List<AtomicCurveItem>();
-        try
+        var allSubChains = new List<DraftSubChainInput>();
+        var allCorners = new List<DraftCornerJunction>();
+        var components = new List<ResolvedDraftComponent>(componentGroups.Count);
+        bool allHaveSupport = true;
+        double grandTotalLength = 0.0;
+        int nextGlobalSubChainIndex = 0;
+
+        for (int compIdx = 0; compIdx < componentGroups.Count; compIdx++)
         {
-            foreach (var seg in ordered)
-            {
-                using Curve? rawCurve = ExtractOrientedCurve(doc, seg);
-                if (rawCurve is null)
-                {
-                    errorMessage = "One or more input edges/curves could not be extracted.";
-                    return false;
-                }
+            var ordered = BoundaryChainSampler.OrderSegments(doc, componentGroups[compIdx], out Curve? joinedRaw);
+            joinedRaw?.Dispose();
 
-                List<Curve> exploded = ExplodeToAtomicCurves(rawCurve, doc.ModelAbsoluteTolerance);
-                foreach (Curve piece in exploded)
-                {
-                    ResolveSupportFace(doc, seg.Ref, out Brep? supBrep, out bool ownsSup, out int supFaceIdx);
-                    atoms.Add(new AtomicCurveItem
-                    {
-                        Curve = piece,
-                        SourceRef = seg.Ref,
-                        SupportBrep = supBrep,
-                        OwnsSupportBrep = ownsSup,
-                        SupportFaceIndex = supFaceIdx
-                    });
-                }
-            }
-
-            if (atoms.Count == 0)
+            if (ordered.Count == 0)
             {
-                errorMessage = "No valid curve segments could be extracted.";
+                errorMessage = "Could not resolve any valid boundary segments from the document.";
                 return false;
             }
 
-            double closedTol = System.Math.Max(doc.ModelAbsoluteTolerance * 5.0, 1e-3);
-            Point3d chainStart = atoms[0].Curve.PointAtStart;
-            Point3d chainEnd = atoms[^1].Curve.PointAtEnd;
-            bool isClosedLoop = atoms.Count == 1
-                ? (atoms[0].Curve.IsClosed || chainStart.DistanceTo(chainEnd) <= closedTol)
-                : chainStart.DistanceTo(chainEnd) <= closedTol;
-
-            // Partition exploded atomic curves into contiguous G1 sub-chains split at G0 sharp corners (> ~5 deg).
-            var subChainAtomGroups = new List<List<AtomicCurveItem>>();
-            var junctionPoints = new List<Point3d>();
-            var currentGroup = new List<AtomicCurveItem> { atoms[0] };
-
-            for (int i = 0; i < atoms.Count - 1; i++)
+            var atoms = new List<AtomicCurveItem>();
+            try
             {
-                Vector3d tanOut = atoms[i].Curve.TangentAtEnd;
-                Vector3d tanIn = atoms[i + 1].Curve.TangentAtStart;
-                bool isSharpCorner = !tanOut.Unitize() || !tanIn.Unitize() ||
-                    Vector3d.VectorAngle(tanOut, tanIn) > SharpCornerAngleRad;
-
-                if (isSharpCorner)
+                foreach (var seg in ordered)
                 {
-                    subChainAtomGroups.Add(currentGroup);
-                    junctionPoints.Add(0.5 * (atoms[i].Curve.PointAtEnd + atoms[i + 1].Curve.PointAtStart));
-                    currentGroup = new List<AtomicCurveItem> { atoms[i + 1] };
-                }
-                else
-                {
-                    currentGroup.Add(atoms[i + 1]);
-                }
-            }
-            subChainAtomGroups.Add(currentGroup);
-
-            // Build corner junction pairs between consecutive G1 sub-chains.
-            var corners = new List<DraftCornerJunction>(junctionPoints.Count + 1);
-            for (int i = 0; i < junctionPoints.Count; i++)
-                corners.Add(new DraftCornerJunction(i, i + 1, junctionPoints[i]));
-
-            // Check closing junction when a closed loop was split into 2+ G1 sub-chains.
-            if (isClosedLoop && subChainAtomGroups.Count >= 2)
-            {
-                Vector3d tanLast = atoms[^1].Curve.TangentAtEnd;
-                Vector3d tanFirst = atoms[0].Curve.TangentAtStart;
-                bool closingCorner = !tanLast.Unitize() || !tanFirst.Unitize() ||
-                    Vector3d.VectorAngle(tanLast, tanFirst) > SharpCornerAngleRad;
-
-                if (closingCorner)
-                {
-                    Point3d closePt = 0.5 * (chainEnd + chainStart);
-                    corners.Add(new DraftCornerJunction(subChainAtomGroups.Count - 1, 0, closePt));
-                }
-            }
-
-            // Compute cumulative arc length across all exploded atoms for exact global U mapping in [0, 1].
-            var atomLengths = new double[atoms.Count];
-            double totalChainLen = 0.0;
-            for (int i = 0; i < atoms.Count; i++)
-            {
-                atomLengths[i] = System.Math.Max(atoms[i].Curve.GetLength(), 1e-6);
-                totalChainLen += atomLengths[i];
-            }
-            if (totalChainLen <= 1e-9) totalChainLen = 1.0;
-
-            // Sample each G1 sub-chain (and its atomic segments for Multiple Surfaces mode).
-            var subChains = new List<DraftSubChainInput>(subChainAtomGroups.Count);
-            bool allHaveSupport = true;
-            double cumArc = 0.0;
-
-            for (int i = 0; i < subChainAtomGroups.Count; i++)
-            {
-                List<AtomicCurveItem> group = subChainAtomGroups[i];
-                bool groupHasSupport = true;
-                double groupLen = 0.0;
-                foreach (var atom in group)
-                {
-                    groupLen += System.Math.Max(atom.Curve.GetLength(), 1e-6);
-                    if (!atom.HasSupport)
+                    using Curve? rawCurve = ExtractOrientedCurve(doc, seg);
+                    if (rawCurve is null)
                     {
-                        groupHasSupport = false;
-                        allHaveSupport = false;
+                        errorMessage = "One or more input edges/curves could not be extracted.";
+                        return false;
+                    }
+
+                    List<Curve> exploded = ExplodeToAtomicCurves(rawCurve, doc.ModelAbsoluteTolerance);
+                    foreach (Curve piece in exploded)
+                    {
+                        ResolveSupportFace(doc, seg.Ref, out Brep? supBrep, out bool ownsSup, out int supFaceIdx);
+                        atoms.Add(new AtomicCurveItem
+                        {
+                            Curve = piece,
+                            SourceRef = seg.Ref,
+                            SupportBrep = supBrep,
+                            OwnsSupportBrep = ownsSup,
+                            SupportFaceIndex = supFaceIdx
+                        });
                     }
                 }
 
-                double gStart = System.Math.Clamp(cumArc / totalChainLen, 0.0, 1.0);
-                double gEnd = System.Math.Clamp((cumArc + groupLen) / totalChainLen, gStart, 1.0);
-                cumArc += groupLen;
+                if (atoms.Count == 0)
+                {
+                    errorMessage = "No valid curve segments could be extracted.";
+                    return false;
+                }
 
-                bool subChainClosed = isClosedLoop && subChainAtomGroups.Count == 1;
-                DraftSubChainInput subChainInput = BuildSubChainInput(
-                    group,
-                    subChainIndex: i,
-                    isClosedLoop: subChainClosed,
-                    hasSupportSurface: groupHasSupport,
-                    baseSampleCount: sampleCount,
-                    globalUStart: gStart,
-                    globalUEnd: gEnd);
+                double closedTol = System.Math.Max(doc.ModelAbsoluteTolerance * 5.0, 1e-3);
+                Point3d chainStart = atoms[0].Curve.PointAtStart;
+                Point3d chainEnd = atoms[^1].Curve.PointAtEnd;
+                bool compClosedLoop = atoms.Count == 1
+                    ? (atoms[0].Curve.IsClosed || chainStart.DistanceTo(chainEnd) <= closedTol)
+                    : chainStart.DistanceTo(chainEnd) <= closedTol;
 
-                subChains.Add(subChainInput);
+                // Partition exploded atomic curves into contiguous G1 sub-chains split at G0 sharp corners (> ~5 deg).
+                var subChainAtomGroups = new List<List<AtomicCurveItem>>();
+                var junctionPoints = new List<Point3d>();
+                var currentGroup = new List<AtomicCurveItem> { atoms[0] };
+
+                for (int i = 0; i < atoms.Count - 1; i++)
+                {
+                    Vector3d tanOut = atoms[i].Curve.TangentAtEnd;
+                    Vector3d tanIn = atoms[i + 1].Curve.TangentAtStart;
+                    bool isSharpCorner = !tanOut.Unitize() || !tanIn.Unitize() ||
+                        Vector3d.VectorAngle(tanOut, tanIn) > SharpCornerAngleRad;
+
+                    if (isSharpCorner)
+                    {
+                        subChainAtomGroups.Add(currentGroup);
+                        junctionPoints.Add(0.5 * (atoms[i].Curve.PointAtEnd + atoms[i + 1].Curve.PointAtStart));
+                        currentGroup = new List<AtomicCurveItem> { atoms[i + 1] };
+                    }
+                    else
+                    {
+                        currentGroup.Add(atoms[i + 1]);
+                    }
+                }
+                subChainAtomGroups.Add(currentGroup);
+
+                int subChainBaseOffset = nextGlobalSubChainIndex;
+                var compCorners = new List<DraftCornerJunction>(junctionPoints.Count + 1);
+                for (int i = 0; i < junctionPoints.Count; i++)
+                    compCorners.Add(new DraftCornerJunction(subChainBaseOffset + i, subChainBaseOffset + i + 1, junctionPoints[i]));
+
+                // Check closing junction when a closed loop was split into 2+ G1 sub-chains.
+                if (compClosedLoop && subChainAtomGroups.Count >= 2)
+                {
+                    Vector3d tanLast = atoms[^1].Curve.TangentAtEnd;
+                    Vector3d tanFirst = atoms[0].Curve.TangentAtStart;
+                    bool closingCorner = !tanLast.Unitize() || !tanFirst.Unitize() ||
+                        Vector3d.VectorAngle(tanLast, tanFirst) > SharpCornerAngleRad;
+
+                    if (closingCorner)
+                    {
+                        Point3d closePt = 0.5 * (chainEnd + chainStart);
+                        compCorners.Add(new DraftCornerJunction(
+                            subChainBaseOffset + subChainAtomGroups.Count - 1,
+                            subChainBaseOffset,
+                            closePt));
+                    }
+                }
+
+                // Compute cumulative arc length across all exploded atoms in this component for exact global U mapping.
+                double compTotalLen = 0.0;
+                for (int i = 0; i < atoms.Count; i++)
+                    compTotalLen += System.Math.Max(atoms[i].Curve.GetLength(), 1e-6);
+                if (compTotalLen <= 1e-9) compTotalLen = 1.0;
+
+                var compSubChains = new List<DraftSubChainInput>(subChainAtomGroups.Count);
+                bool compAllSupport = true;
+                double cumArc = 0.0;
+
+                for (int i = 0; i < subChainAtomGroups.Count; i++)
+                {
+                    List<AtomicCurveItem> group = subChainAtomGroups[i];
+                    bool groupHasSupport = true;
+                    double groupLen = 0.0;
+                    foreach (var atom in group)
+                    {
+                        groupLen += System.Math.Max(atom.Curve.GetLength(), 1e-6);
+                        if (!atom.HasSupport)
+                        {
+                            groupHasSupport = false;
+                            compAllSupport = false;
+                            allHaveSupport = false;
+                        }
+                    }
+
+                    double gStart = System.Math.Clamp(cumArc / compTotalLen, 0.0, 1.0);
+                    double gEnd = System.Math.Clamp((cumArc + groupLen) / compTotalLen, gStart, 1.0);
+                    cumArc += groupLen;
+
+                    bool subChainClosed = compClosedLoop && subChainAtomGroups.Count == 1;
+                    int globalSubIdx = nextGlobalSubChainIndex++;
+                    DraftSubChainInput subChainInput = BuildSubChainInput(
+                        group,
+                        chainIndex: compIdx,
+                        subChainIndex: globalSubIdx,
+                        isClosedLoop: subChainClosed,
+                        hasSupportSurface: groupHasSupport,
+                        baseSampleCount: sampleCount,
+                        globalUStart: gStart,
+                        globalUEnd: gEnd);
+
+                    compSubChains.Add(subChainInput);
+                }
+
+                DraftManipulatorAnchor compAnchor = ComputeAnchor(compSubChains[0].Samples);
+                components.Add(new ResolvedDraftComponent
+                {
+                    ChainIndex = compIdx,
+                    SubChains = compSubChains,
+                    CornerJunctions = compCorners,
+                    IsClosedLoop = compClosedLoop,
+                    AllHaveSupportSurface = compAllSupport,
+                    TotalLength = compTotalLen,
+                    Anchor = compAnchor
+                });
+
+                allSubChains.AddRange(compSubChains);
+                allCorners.AddRange(compCorners);
+                grandTotalLength += compTotalLen;
             }
-
-            DraftManipulatorAnchor anchor = ComputeAnchor(subChains[0].Samples);
-
-            resolved = new ResolvedDraftChain
+            catch (Exception ex)
             {
-                SubChains = subChains,
-                CornerJunctions = corners,
-                IsClosedLoop = isClosedLoop,
-                AllHaveSupportSurface = allHaveSupport,
-                TotalLength = totalChainLen,
-                Anchor = anchor
-            };
-            return true;
+                errorMessage = ex.Message;
+                return false;
+            }
+            finally
+            {
+                foreach (var atom in atoms)
+                    atom.Dispose();
+            }
         }
-        catch (Exception ex)
+
+        if (components.Count == 0 || allSubChains.Count == 0)
         {
-            errorMessage = ex.Message;
+            errorMessage = "No valid curve segments could be extracted.";
             return false;
         }
-        finally
+
+        resolved = new ResolvedDraftChain
         {
-            foreach (var atom in atoms)
-                atom.Dispose();
+            SubChains = allSubChains,
+            CornerJunctions = allCorners,
+            Components = components,
+            IsClosedLoop = components.Count == 1 && components[0].IsClosedLoop,
+            AllHaveSupportSurface = allHaveSupport,
+            TotalLength = grandTotalLength,
+            Anchor = components[0].Anchor
+        };
+        return true;
+    }
+
+    private static List<List<BoundarySegmentRef>> PartitionIntoConnectedComponents(
+        RhinoDoc doc,
+        IReadOnlyList<BoundarySegmentRef> inputSegments,
+        double gapTol)
+    {
+        var validRefs = new List<BoundarySegmentRef>(inputSegments.Count);
+        var starts = new List<Point3d>(inputSegments.Count);
+        var ends = new List<Point3d>(inputSegments.Count);
+
+        foreach (var seg in inputSegments)
+        {
+            using Curve? crv = BoundaryChainSampler.ExtractCurveFromSegment(doc, seg);
+            if (crv is null || !crv.IsValid)
+                continue;
+
+            validRefs.Add(seg);
+            starts.Add(crv.PointAtStart);
+            ends.Add(crv.PointAtEnd);
         }
+
+        int n = validRefs.Count;
+        if (n == 0)
+            return new List<List<BoundarySegmentRef>>();
+        if (n == 1)
+            return new List<List<BoundarySegmentRef>> { validRefs };
+
+        var parent = new int[n];
+        for (int i = 0; i < n; i++)
+            parent[i] = i;
+
+        int Find(int x)
+        {
+            while (parent[x] != x)
+            {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            return x;
+        }
+
+        void Union(int a, int b)
+        {
+            int ra = Find(a);
+            int rb = Find(b);
+            if (ra == rb) return;
+            if (ra < rb) parent[rb] = ra;
+            else parent[ra] = rb;
+        }
+
+        for (int i = 0; i < n; i++)
+        {
+            for (int j = i + 1; j < n; j++)
+            {
+                double d = System.Math.Min(
+                    System.Math.Min(starts[i].DistanceTo(starts[j]), starts[i].DistanceTo(ends[j])),
+                    System.Math.Min(ends[i].DistanceTo(starts[j]), ends[i].DistanceTo(ends[j])));
+                if (d <= gapTol)
+                    Union(i, j);
+            }
+        }
+
+        var groups = new List<List<BoundarySegmentRef>>();
+        var rootToGroup = new Dictionary<int, List<BoundarySegmentRef>>();
+        for (int i = 0; i < n; i++)
+        {
+            int root = Find(i);
+            if (!rootToGroup.TryGetValue(root, out var list))
+            {
+                list = new List<BoundarySegmentRef>();
+                rootToGroup[root] = list;
+                groups.Add(list);
+            }
+            list.Add(validRefs[i]);
+        }
+
+        return groups;
     }
 
     /// <summary>
@@ -316,6 +454,7 @@ public static class DraftChainResolver
 
     private static DraftSubChainInput BuildSubChainInput(
         List<AtomicCurveItem> group,
+        int chainIndex,
         int subChainIndex,
         bool isClosedLoop,
         bool hasSupportSurface,
@@ -324,7 +463,7 @@ public static class DraftChainResolver
         double globalUEnd)
     {
         if (group.Count == 1)
-            return SampleSingleAtomicCurve(group[0], subChainIndex, isClosedLoop, baseSampleCount, globalUStart, globalUEnd);
+            return SampleSingleAtomicCurve(group[0], chainIndex, subChainIndex, isClosedLoop, baseSampleCount, globalUStart, globalUEnd);
 
         // Multi-segment G1 sub-chain:
         // 1. Sample each atomic segment independently (with its exact curve structure) for Multiple Surfaces mode.
@@ -345,7 +484,7 @@ public static class DraftChainResolver
             double aStart = globalUStart + (atomCum / totalLen) * gSpan;
             atomCum += lengths[k];
             double aEnd = globalUStart + (atomCum / totalLen) * gSpan;
-            atomicInputs.Add(SampleSingleAtomicCurve(group[k], subChainIndex, isClosedLoop: false, baseSampleCount, aStart, aEnd));
+            atomicInputs.Add(SampleSingleAtomicCurve(group[k], chainIndex, subChainIndex, isClosedLoop: false, baseSampleCount, aStart, aEnd));
         }
 
         // 2. Also sample the unified G1 chain densely for Single Surface mode & segment break fractions.
@@ -399,6 +538,7 @@ public static class DraftChainResolver
             IsClosedLoop = isClosedLoop,
             IsC2ContinuousAtSeam = isC2AtSeam,
             HasSupportSurface = hasSupportSurface,
+            ChainIndex = chainIndex,
             SubChainIndex = subChainIndex,
             GlobalUStart = globalUStart,
             GlobalUEnd = globalUEnd
@@ -407,6 +547,7 @@ public static class DraftChainResolver
 
     private static DraftSubChainInput SampleSingleAtomicCurve(
         AtomicCurveItem atom,
+        int chainIndex,
         int subChainIndex,
         bool isClosedLoop,
         int baseSampleCount,
@@ -453,6 +594,7 @@ public static class DraftChainResolver
             IsClosedLoop = isClosedLoop,
             IsC2ContinuousAtSeam = isC2AtSeam,
             HasSupportSurface = atom.HasSupport,
+            ChainIndex = chainIndex,
             SubChainIndex = subChainIndex,
             GlobalUStart = globalUStart,
             GlobalUEnd = globalUEnd

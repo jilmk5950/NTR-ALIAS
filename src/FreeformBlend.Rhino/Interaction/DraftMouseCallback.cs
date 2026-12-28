@@ -100,7 +100,8 @@ public sealed class DraftMouseCallback : MouseCallback
                 return;
 
             // Shift+Left-Click: remove existing station base dot, OR add a new variable station on the input spine curve.
-            if (e.ShiftKeyDown)
+            // Disabled automatically in batch disjoint-chain mode.
+            if (e.ShiftKeyDown && _conduit.Output is not { HasDisjointChains: true })
             {
                 if (def.Parameters.VariableDraft)
                 {
@@ -143,6 +144,25 @@ public sealed class DraftMouseCallback : MouseCallback
                     e.Cancel = true;
                     _onDefinitionEdited(def, false);
                     return;
+
+                case DraftHandleKind.ChainFlipArrow:
+                {
+                    var flipped = def.Parameters.FlippedChainIndices is { Count: > 0 } existing
+                        ? new List<int>(existing)
+                        : new List<int>();
+                    if (flipped.Contains(hitStationIdx))
+                        flipped.Remove(hitStationIdx);
+                    else
+                        flipped.Add(hitStationIdx);
+                    flipped.Sort();
+                    def.Parameters = def.Parameters with
+                    {
+                        FlippedChainIndices = flipped.Count > 0 ? flipped : null
+                    };
+                    e.Cancel = true;
+                    _onDefinitionEdited(def, false);
+                    return;
+                }
 
                 case DraftHandleKind.StationBaseDot:
                 {
@@ -286,10 +306,15 @@ public sealed class DraftMouseCallback : MouseCallback
             _hoverThrottle.Restart();
 
             var (hovered, hoveredIdx) = HitTestHandles(vp, e.ViewportPoint.X, e.ViewportPoint.Y);
-            if (hovered != _conduit.HoveredHandle || hoveredIdx != _conduit.HoveredStationIndex)
+            int hoveredChain = hovered == DraftHandleKind.ChainFlipArrow ? hoveredIdx : -1;
+            int hoveredStation = hovered == DraftHandleKind.ChainFlipArrow ? -1 : hoveredIdx;
+            if (hovered != _conduit.HoveredHandle ||
+                hoveredStation != _conduit.HoveredStationIndex ||
+                hoveredChain != _conduit.HoveredChainIndex)
             {
                 _conduit.HoveredHandle = hovered;
-                _conduit.HoveredStationIndex = hoveredIdx;
+                _conduit.HoveredStationIndex = hoveredStation;
+                _conduit.HoveredChainIndex = hoveredChain;
                 _onRedrawRequested();
             }
         }
@@ -626,6 +651,19 @@ public sealed class DraftMouseCallback : MouseCallback
         // Priority 1: Flip arrow click
         if (MouseDragPrimitives.TryHitTestSegment(vp, screenX, screenY, flipBase, flipTip, 16.0, out _))
             return (DraftHandleKind.FlipArrow, -1);
+
+        // Priority 1b: Per-chain flip arrows in batch disjoint-chain mode
+        if (_conduit.Output is { HasDisjointChains: true } multiOut)
+        {
+            for (int c = 0; c < multiOut.ChainFlipAnchors.Count; c++)
+            {
+                if (_conduit.TryGetChainFlipArrowGeometry(vp, c, out Point3d cBase, out Point3d cTip, out _, out _) &&
+                    MouseDragPrimitives.TryHitTestSegment(vp, screenX, screenY, cBase, cTip, 16.0, out _))
+                {
+                    return (DraftHandleKind.ChainFlipArrow, c);
+                }
+            }
+        }
 
         // Priority 2: Variable station handles when active
         var def = _getDefinition();

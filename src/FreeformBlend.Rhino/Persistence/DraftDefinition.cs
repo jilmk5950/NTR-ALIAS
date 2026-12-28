@@ -66,6 +66,9 @@ public sealed class DraftDefinition
                 PullVector = Parameters.PullVector with { },
                 VariableStations = Parameters.VariableStations is { Count: > 0 }
                     ? new List<VariableDraftStation>(Parameters.VariableStations)
+                    : null,
+                FlippedChainIndices = Parameters.FlippedChainIndices is { Count: > 0 }
+                    ? new List<int>(Parameters.FlippedChainIndices)
                     : null
             },
             IsClosedLoop = IsClosedLoop,
@@ -185,6 +188,14 @@ public sealed class DraftDefinition
             }
         }
 
+        int flipChainCount = p.FlippedChainIndices?.Count ?? 0;
+        d.Set("FlipChain_Count", flipChainCount);
+        if (p.FlippedChainIndices is not null)
+        {
+            for (int i = 0; i < flipChainCount; i++)
+                d.Set($"FlipChain_{i}", p.FlippedChainIndices[i]);
+        }
+
         d.Set("ShowControlPolygon", ShowControlPolygon);
         d.Set("ShowPullVector", ShowPullVector);
         d.Set("DragUpdate", (int)DragUpdate);
@@ -250,6 +261,21 @@ public sealed class DraftDefinition
             }
         }
 
+        int flipChainCount = d.GetInteger("FlipChain_Count", 0);
+        List<int>? flippedChains = null;
+        if (flipChainCount > 0)
+        {
+            flippedChains = new List<int>(flipChainCount);
+            for (int i = 0; i < flipChainCount; i++)
+            {
+                int ci = d.GetInteger($"FlipChain_{i}", -1);
+                if (ci >= 0 && !flippedChains.Contains(ci))
+                    flippedChains.Add(ci);
+            }
+            if (flippedChains.Count == 0)
+                flippedChains = null;
+        }
+
         var parameters = new DraftParameters
         {
             Type = (DraftType)System.Math.Clamp(d.GetInteger("DraftType", (int)DraftType.Draft), 0, 1),
@@ -274,7 +300,8 @@ public sealed class DraftDefinition
             CrownShape = System.Math.Clamp(d.GetDouble("CrownShape", 1.0), 0.20, 2.00),
             CrownPosition = System.Math.Clamp(d.GetDouble("CrownPosition", 0.0), -1.0, 1.0),
             VariableDraft = variableDraft,
-            VariableStations = varStations
+            VariableStations = varStations,
+            FlippedChainIndices = flippedChains
         };
 
         def = new DraftDefinition

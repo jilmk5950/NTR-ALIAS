@@ -23,7 +23,8 @@ public enum DraftHandleKind
     CrownArrow = 4,
     StationBaseDot = 5,
     StationLengthTip = 6,
-    StationAngleArc = 7
+    StationAngleArc = 7,
+    ChainFlipArrow = 8
 }
 
 /// <summary>
@@ -61,6 +62,8 @@ public sealed class DraftDisplayConduit : DisplayConduit, IDisposable
     public int HoveredStationIndex { get; set; } = -1;
     public int ActiveStationIndex { get; set; } = -1;
     public int SelectedStationIndex { get; set; } = 0;
+    public int HoveredChainIndex { get; set; } = -1;
+    public int ActiveChainIndex { get; set; } = -1;
     public CurveOsnapHit? ActiveOsnapHit { get; set; }
 
     public DraftDisplayConduit()
@@ -304,6 +307,57 @@ public sealed class DraftDisplayConduit : DisplayConduit, IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Computes the viewport geometry for a per-chain flip arrow in batch disjoint-chain mode.
+    /// In Draft mode the arrow indicates lateral draft-angle side (FlipAngle); in Normal mode it indicates Normal side (FlipDirection).
+    /// </summary>
+    public bool TryGetChainFlipArrowGeometry(
+        RhinoViewport viewport,
+        int chainIdx,
+        out Point3d flipBase,
+        out Point3d flipTip,
+        out Vector3d flipDir,
+        out bool isFlipped)
+    {
+        flipBase = Point3d.Unset;
+        flipTip = Point3d.Unset;
+        flipDir = Vector3d.Unset;
+        isFlipped = false;
+
+        if (Definition is not { } def || Output is not { } output ||
+            chainIdx < 0 || chainIdx >= output.ChainFlipAnchors.Count)
+        {
+            return false;
+        }
+
+        DraftChainFlipAnchor anchor = output.ChainFlipAnchors[chainIdx];
+        isFlipped = anchor.IsFlipped;
+        double len = def.Parameters.EffectiveLength;
+        double arrowLen = ComputeWorldLengthForPixels(viewport, anchor.Origin, System.Math.Max(len * 0.35, 1.0), 46.0);
+
+        if (def.Parameters.Type == DraftType.Draft)
+        {
+            Vector3d side = anchor.SideOffset;
+            if (!side.IsValid || !side.Unitize())
+                side = Vector3d.XAxis;
+            flipDir = isFlipped ? -side : side;
+            flipBase = anchor.Origin + anchor.FlangeDir * (len * 0.25);
+            flipTip = flipBase + flipDir * arrowLen;
+            return true;
+        }
+
+        Vector3d dir = anchor.FlangeDir;
+        if (!dir.IsValid || !dir.Unitize())
+            dir = Vector3d.ZAxis;
+        Vector3d off = anchor.SideOffset;
+        if (!off.IsValid || !off.Unitize())
+            off = Vector3d.XAxis;
+        flipDir = dir;
+        flipBase = anchor.Origin + off * (arrowLen * 0.38);
+        flipTip = flipBase + flipDir * arrowLen;
+        return true;
+    }
+
     private static Vector3d ComputeAnchorFlangeDirection(RhinoDraftOutput output, DraftParameters p)
     {
         // Prefer exact direction from the first solved patch V-isoparm at mid-U so the handle lies on the surface.
@@ -385,6 +439,12 @@ public sealed class DraftDisplayConduit : DisplayConduit, IDisposable
 
                 if (output.Anchor.Origin.IsValid)
                     bbox.Union(output.Anchor.Origin);
+
+                for (int i = 0; i < output.ChainFlipAnchors.Count; i++)
+                {
+                    if (output.ChainFlipAnchors[i].Origin.IsValid)
+                        bbox.Union(output.ChainFlipAnchors[i].Origin);
+                }
             }
 
             if (bbox.IsValid)
@@ -601,6 +661,34 @@ public sealed class DraftDisplayConduit : DisplayConduit, IDisposable
                 e.Display.DrawArrowHead(flipTip, flipDir, flipColor, flipHi ? 15.0 : 12.0, 0.0);
             if (flipHi && ConduitPrimitives.IsPointInFrontOfNearPlane(vp, flipTip))
                 e.Display.DrawDot(flipTip, "Flip Direction", ConduitPrimitives.HighlightGoldColor, Color.Black);
+
+            // 4b. Per-chain flip arrows in batch disjoint-chain mode
+            if (output.HasDisjointChains)
+            {
+                for (int c = 0; c < output.ChainFlipAnchors.Count; c++)
+                {
+                    if (!TryGetChainFlipArrowGeometry(vp, c, out Point3d cBase, out Point3d cTip, out Vector3d cDir, out bool cFlipped))
+                        continue;
+
+                    bool cHi = (HoveredHandle == DraftHandleKind.ChainFlipArrow && HoveredChainIndex == c) ||
+                               (ActiveHandle == DraftHandleKind.ChainFlipArrow && ActiveChainIndex == c);
+                    Color cColor = cHi
+                        ? ConduitPrimitives.HighlightGoldColor
+                        : (cFlipped ? Color.FromArgb(60, 215, 235) : Color.FromArgb(255, 130, 55));
+
+                    e.Display.DrawLine(cBase, cTip, cColor, cHi ? 3 : 2);
+                    if (ConduitPrimitives.IsPointInFrontOfNearPlane(vp, cBase))
+                        e.Display.DrawPoint(cBase, PointStyle.RoundControlPoint, cHi ? 7 : 5, cColor);
+                    if (ConduitPrimitives.IsPointInFrontOfNearPlane(vp, cTip))
+                        e.Display.DrawArrowHead(cTip, cDir, cColor, cHi ? 15.0 : 12.0, 0.0);
+                    if (cHi && ConduitPrimitives.IsPointInFrontOfNearPlane(vp, cTip))
+                    {
+                        string modeTxt = p.Type == DraftType.Draft ? "Flip Angle" : "Flip Normal";
+                        string lbl = $"Chain {c + 1}: {modeTxt}{(cFlipped ? " (Flipped)" : "")}";
+                        e.Display.DrawDot(cTip, lbl, ConduitPrimitives.HighlightGoldColor, Color.Black);
+                    }
+                }
+            }
 
             // 5. Crown arch-height arrow (only when CrownMode != Off)
             if (TryGetCrownHandleGeometry(vp, out Point3d crownBase, out Point3d crownTip, out Vector3d crownDir))
