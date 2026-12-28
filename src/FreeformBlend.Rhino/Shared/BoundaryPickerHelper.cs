@@ -205,7 +205,9 @@ public static class BoundaryPickerHelper
         string commandName,
         ref bool chainEdges,
         ref bool autoCos,
-        out List<BoundarySegmentRef>[] boundaries)
+        out List<BoundarySegmentRef>[] boundaries,
+        Action<string>? onPromptChanged = null,
+        Func<bool>? isCancelled = null)
     {
         boundaries = new List<BoundarySegmentRef>[4];
         var forbiddenKeys = new HashSet<(Guid, int)>();
@@ -215,7 +217,12 @@ public static class BoundaryPickerHelper
         {
             for (int sideIdx = 0; sideIdx < 4; sideIdx++)
             {
+                if (isCancelled?.Invoke() == true)
+                    return false;
+
                 string sideLabel = $"Boundary {sideIdx + 1}";
+                onPromptChanged?.Invoke($"Step {sideIdx + 1}/4: Select {sideLabel} edge(s) or curve(s)");
+
                 if (!TryPickBoundaryChain(
                         doc,
                         commandName,
@@ -229,6 +236,9 @@ public static class BoundaryPickerHelper
                 {
                     return false;
                 }
+
+                if (isCancelled?.Invoke() == true)
+                    return false;
 
                 segs = CosSupportResolver.ResolveCosSupportsInteractive(
                     doc, segs, sideLabel, autoCos, forcePickSupport, out int cosCount);

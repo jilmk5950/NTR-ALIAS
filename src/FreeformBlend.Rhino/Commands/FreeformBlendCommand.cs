@@ -7,6 +7,8 @@ using FreeformBlend.Core.Solver;
 using FreeformBlend.Rhino.Geometry;
 using FreeformBlend.Rhino.Interaction;
 using FreeformBlend.Rhino.Persistence;
+using FreeformBlend.Rhino.Shared;
+using FreeformBlend.Rhino.UI;
 using Rhino;
 using Rhino.Commands;
 using Rhino.Display;
@@ -43,95 +45,189 @@ public sealed class FreeformBlendCommand : Command
         if (BlendEditSession.WasJustConfirmedByViewportKey())
             return Result.Cancel;
 
-        List<BoundarySegmentRef> side1Segs;
-        List<BoundarySegmentRef> side2Segs;
-        HashSet<(Guid, int)> side1Keys;
+        ActiveSessionManager.CancelActiveSession();
 
-        using (var previewConduit = new ChainPreviewConduit { Enabled = true })
+        var draftDef = new BlendDefinition
         {
-            try
+            Parameters = new BlendParameters
             {
-                if (!TryPickBoundaryChain(doc, "Side 1", ref _chainEdgesEnabled, ref _autoCosEnabled, previewConduit, forbiddenKeys: null, out side1Segs, out bool forceSup1))
-                    return Result.Cancel;
+                Side1Continuity = ContinuityOrder.G2,
+                Side2Continuity = ContinuityOrder.G2,
+                ExplicitControl = true,
+                SurfaceStructure = BlendSurfaceStructure.SingleSpanBezier,
+                OutputType = BlendOutputType.SingleSurface,
+                BezierSurfaces = false,
+                InteriorFlow = InteriorFlowMode.Free,
+                UDegree = 5,
+                USpans = 1,
+                VSpans = 1
+            }
+        };
+        FreeformBlendPlugin.Instance?.ApplyUserPreferences(draftDef, side1HasSurface: true, side2HasSurface: true);
 
-                side1Segs = CosSupportResolver.ResolveCosSupportsInteractive(doc, side1Segs, "Side 1", _autoCosEnabled, forceSup1, out int cos1Count);
-                if (side1Segs.Count > 1)
-                    RhinoApp.WriteLine($"FreeformBlend: Side 1 chained {side1Segs.Count} continuous segments.");
-                if (cos1Count > 0)
-                    RhinoApp.WriteLine($"FreeformBlend: Side 1 detected {cos1Count} Curve-on-Surface (COS) segment(s) -> G0-G3 enabled.");
+        bool userEditedExplicitStructure = false;
+        bool userEditedOutputType = false;
 
-                previewConduit.SetActiveChain(doc, Array.Empty<BoundarySegmentRef>());
-                previewConduit.SetLockedSide1(doc, side1Segs);
-                doc.Views.Redraw();
+        var dialog = new FreeformBlendDialog(draftDef, isEditMode: false);
+        dialog.SetPreSelectionMode(true, "Step 1/2: Select Side 1 edge(s) or curve(s)");
 
-                side1Keys = new HashSet<(Guid, int)>();
-                foreach (var s in side1Segs)
+        using var host = new PreSelectionHost(doc, dialog);
+
+        void OnParamsChanged(BlendDefinition updated)
+        {
+            if (updated.Parameters.ExplicitControl != draftDef.Parameters.ExplicitControl ||
+                updated.Parameters.UDegree != draftDef.Parameters.UDegree ||
+                updated.Parameters.USpans != draftDef.Parameters.USpans ||
+                updated.Parameters.VDegree != draftDef.Parameters.VDegree ||
+                updated.Parameters.VSpans != draftDef.Parameters.VSpans)
+            {
+                userEditedExplicitStructure = true;
+            }
+            if (updated.Parameters.OutputType != draftDef.Parameters.OutputType)
+                userEditedOutputType = true;
+            draftDef = updated;
+        }
+
+        void OnSliderDragging(BlendDefinition updated) => draftDef = updated;
+
+        void OnResetDefaults()
+        {
+            draftDef = new BlendDefinition();
+            userEditedExplicitStructure = false;
+            userEditedOutputType = false;
+            dialog.SyncFromDefinition(draftDef);
+            dialog.SetPreSelectionPrompt(dialog.IsPreSelectionMode ? "Step 1/2: Select Side 1 edge(s) or curve(s)" : string.Empty);
+        }
+
+        void OnCancel() => host.RequestCancel();
+
+        void DetachHandlers()
+        {
+            dialog.ParametersChanged -= OnParamsChanged;
+            dialog.SliderDragging -= OnSliderDragging;
+            dialog.ResetDefaultsRequested -= OnResetDefaults;
+            dialog.CancelRequested -= OnCancel;
+        }
+
+        dialog.ParametersChanged += OnParamsChanged;
+        dialog.SliderDragging += OnSliderDragging;
+        dialog.ResetDefaultsRequested += OnResetDefaults;
+        dialog.CancelRequested += OnCancel;
+
+        try
+        {
+            List<BoundarySegmentRef> side1Segs;
+            List<BoundarySegmentRef> side2Segs;
+            HashSet<(Guid, int)> side1Keys;
+
+            using (var previewConduit = new ChainPreviewConduit { Enabled = true })
+            {
+                try
                 {
-                    if (!s.IsShortPathCos)
-                        side1Keys.Add((s.ObjectId, s.EdgeIndex));
+                    if (!TryPickBoundaryChain(doc, "Side 1", ref _chainEdgesEnabled, ref _autoCosEnabled, previewConduit, forbiddenKeys: null, out side1Segs, out bool forceSup1)
+                        || host.CancelledByDialog)
+                    {
+                        return Result.Cancel;
+                    }
+
+                    side1Segs = CosSupportResolver.ResolveCosSupportsInteractive(doc, side1Segs, "Side 1", _autoCosEnabled, forceSup1, out int cos1Count);
+                    if (host.CancelledByDialog)
+                        return Result.Cancel;
+                    if (side1Segs.Count > 1)
+                        RhinoApp.WriteLine($"FreeformBlend: Side 1 chained {side1Segs.Count} continuous segments.");
+                    if (cos1Count > 0)
+                        RhinoApp.WriteLine($"FreeformBlend: Side 1 detected {cos1Count} Curve-on-Surface (COS) segment(s) -> G0-G3 enabled.");
+
+                    previewConduit.SetActiveChain(doc, Array.Empty<BoundarySegmentRef>());
+                    previewConduit.SetLockedSide1(doc, side1Segs);
+                    doc.Views.Redraw();
+
+                    side1Keys = new HashSet<(Guid, int)>();
+                    foreach (var s in side1Segs)
+                    {
+                        if (!s.IsShortPathCos)
+                            side1Keys.Add((s.ObjectId, s.EdgeIndex));
+                    }
+
+                    dialog.SetPreSelectionPrompt("Step 2/2: Select Side 2 edge(s) or curve(s)");
+
+                    if (!TryPickBoundaryChain(doc, "Side 2", ref _chainEdgesEnabled, ref _autoCosEnabled, previewConduit, side1Keys, out side2Segs, out bool forceSup2)
+                        || host.CancelledByDialog)
+                    {
+                        return Result.Cancel;
+                    }
+
+                    side2Segs = CosSupportResolver.ResolveCosSupportsInteractive(doc, side2Segs, "Side 2", _autoCosEnabled, forceSup2, out int cos2Count);
+                    if (host.CancelledByDialog)
+                        return Result.Cancel;
+                    if (side2Segs.Count > 1)
+                        RhinoApp.WriteLine($"FreeformBlend: Side 2 chained {side2Segs.Count} continuous segments.");
+                    if (cos2Count > 0)
+                        RhinoApp.WriteLine($"FreeformBlend: Side 2 detected {cos2Count} Curve-on-Surface (COS) segment(s) -> G0-G3 enabled.");
                 }
+                finally
+                {
+                    previewConduit.Enabled = false;
+                    doc.Objects.UnselectAll();
+                    doc.Views.Redraw();
+                }
+            }
 
-                if (!TryPickBoundaryChain(doc, "Side 2", ref _chainEdgesEnabled, ref _autoCosEnabled, previewConduit, side1Keys, out side2Segs, out bool forceSup2))
+            foreach (var s in side2Segs)
+            {
+                if (!s.IsShortPathCos && side1Keys.Contains((s.ObjectId, s.EdgeIndex)))
+                {
+                    RhinoApp.WriteLine("FreeformBlend: Side 1 and Side 2 cannot share the same edge or curve.");
                     return Result.Cancel;
-
-                side2Segs = CosSupportResolver.ResolveCosSupportsInteractive(doc, side2Segs, "Side 2", _autoCosEnabled, forceSup2, out int cos2Count);
-                if (side2Segs.Count > 1)
-                    RhinoApp.WriteLine($"FreeformBlend: Side 2 chained {side2Segs.Count} continuous segments.");
-                if (cos2Count > 0)
-                    RhinoApp.WriteLine($"FreeformBlend: Side 2 detected {cos2Count} Curve-on-Surface (COS) segment(s) -> G0-G3 enabled.");
+                }
             }
-            finally
+
+            bool autoFlip2 = BoundaryChainSampler.ShouldAutoFlipSide2(doc, side1Segs, side2Segs);
+            bool side1HasSurface = side1Segs.Exists(s => s.HasSupportSurface);
+            bool side2HasSurface = side2Segs.Exists(s => s.HasSupportSurface);
+            bool isMultiChain = side1Segs.Count > 1 || side2Segs.Count > 1;
+
+            ProbeInitialUStructure(doc, side1Segs, side2Segs, autoFlip2, out int initialUDegree, out int initialUSpans, out var initialStructure);
+
+            var definition = dialog.GetCurrentDefinitionSnapshot();
+            definition.Side1Segments = side1Segs;
+            definition.Side2Segments = side2Segs;
+
+            var p = definition.Parameters;
+            var effCont1 = side1HasSurface ? p.Side1Continuity : ContinuityOrder.G0;
+            var effCont2 = side2HasSurface ? p.Side2Continuity : ContinuityOrder.G0;
+            var effOutput = (!userEditedOutputType && isMultiChain) ? BlendOutputType.MultipleSurfaces : p.OutputType;
+            int effUDeg = userEditedExplicitStructure ? p.UDegree : initialUDegree;
+            int effUSpans = userEditedExplicitStructure ? p.USpans : initialUSpans;
+            var effStructure = userEditedExplicitStructure ? p.SurfaceStructure : initialStructure;
+            bool effExplicit = userEditedExplicitStructure ? p.ExplicitControl : (isMultiChain ? false : p.ExplicitControl);
+
+            var merged = p with
             {
-                previewConduit.Enabled = false;
-                doc.Objects.UnselectAll();
-                doc.Views.Redraw();
-            }
-        }
-
-        foreach (var s in side2Segs)
-        {
-            if (!s.IsShortPathCos && side1Keys.Contains((s.ObjectId, s.EdgeIndex)))
+                Side1Continuity = effCont1,
+                Side2Continuity = effCont2,
+                ExplicitControl = effExplicit,
+                SurfaceStructure = effStructure,
+                OutputType = effOutput,
+                UDegree = effUDeg,
+                USpans = effUSpans,
+                FlipSide2Direction = autoFlip2
+            };
+            int minVDeg = merged.MinimumVDegree(side1HasSurface, side2HasSurface);
+            definition.Parameters = merged with
             {
-                RhinoApp.WriteLine("FreeformBlend: Side 1 and Side 2 cannot share the same edge or curve.");
-                return Result.Cancel;
-            }
+                VDegree = System.Math.Clamp(userEditedExplicitStructure ? System.Math.Max(merged.VDegree, minVDeg) : minVDeg, 1, 9)
+            };
+
+            DetachHandlers();
+            host.MarkHandedOff();
+            BlendEditSession.Start(doc, definition, existingDialog: dialog);
+            return Result.Success;
         }
-
-        bool autoFlip2 = BoundaryChainSampler.ShouldAutoFlipSide2(doc, side1Segs, side2Segs);
-        bool side1HasSurface = side1Segs.Exists(s => s.HasSupportSurface);
-        bool side2HasSurface = side2Segs.Exists(s => s.HasSupportSurface);
-        bool isMultiChain = side1Segs.Count > 1 || side2Segs.Count > 1;
-
-        ProbeInitialUStructure(doc, side1Segs, side2Segs, autoFlip2, out int initialUDegree, out int initialUSpans, out var initialStructure);
-
-        var initialCont1 = side1HasSurface ? ContinuityOrder.G2 : ContinuityOrder.G0;
-        var initialCont2 = side2HasSurface ? ContinuityOrder.G2 : ContinuityOrder.G0;
-        var baseParams = new BlendParameters
+        finally
         {
-            Side1Continuity = initialCont1,
-            Side2Continuity = initialCont2,
-            ExplicitControl = !isMultiChain,
-            SurfaceStructure = initialStructure,
-            OutputType = isMultiChain ? BlendOutputType.MultipleSurfaces : BlendOutputType.SingleSurface,
-            BezierSurfaces = false,
-            InteriorFlow = InteriorFlowMode.Free,
-            UDegree = initialUDegree,
-            USpans = initialUSpans,
-            VSpans = 1,
-            FlipSide2Direction = autoFlip2
-        };
-        int initialVDegree = System.Math.Clamp(baseParams.MinimumVDegree(side1HasSurface, side2HasSurface), 1, 9);
-
-        var definition = new BlendDefinition
-        {
-            Side1Segments = side1Segs,
-            Side2Segments = side2Segs,
-            Parameters = baseParams with { VDegree = initialVDegree }
-        };
-
-        FreeformBlendPlugin.Instance?.ApplyUserPreferences(definition, side1HasSurface, side2HasSurface);
-        BlendEditSession.Start(doc, definition);
-        return Result.Success;
+            DetachHandlers();
+        }
     }
 
     /// <summary>

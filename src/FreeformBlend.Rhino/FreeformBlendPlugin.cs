@@ -251,7 +251,7 @@ public sealed class FreeformBlendPlugin : PlugIn
     /// Applies persisted Freeform Curve Blend tool options and Control Options preferences to a newly created definition.
     /// Alignment defaults to CurveFlow for all inputs and gracefully falls back from SurfaceFlow when a side has no parent surface.
     /// </summary>
-    public void ApplyCurveUserPreferences(CurveBlendDefinition def)
+    public void ApplyCurveUserPreferences(CurveBlendDefinition def, bool assumeSurfaceCapable = false)
     {
         def.CreateMetadata = true;
         def.CreateHistory = Settings.GetBool("CurvePref.CreateHistory", def.CreateHistory);
@@ -266,10 +266,13 @@ public sealed class FreeformBlendPlugin : PlugIn
         var savedS2Align = (CurveAlignMode)System.Math.Clamp(
             Settings.GetInteger("CurvePref.Side2Alignment", (int)CurveAlignMode.CurveFlow), 0, 3);
 
-        if (!def.Side1Anchor.HasSurface && savedS1Align == CurveAlignMode.SurfaceFlow)
-            savedS1Align = CurveAlignMode.CurveFlow;
-        if (!def.Side2Anchor.HasSurface && savedS2Align == CurveAlignMode.SurfaceFlow)
-            savedS2Align = CurveAlignMode.CurveFlow;
+        if (!assumeSurfaceCapable)
+        {
+            if (!def.Side1Anchor.HasSurface && savedS1Align == CurveAlignMode.SurfaceFlow)
+                savedS1Align = CurveAlignMode.CurveFlow;
+            if (!def.Side2Anchor.HasSurface && savedS2Align == CurveAlignMode.SurfaceFlow)
+                savedS2Align = CurveAlignMode.CurveFlow;
+        }
 
         def.Parameters = p with
         {
@@ -284,7 +287,7 @@ public sealed class FreeformBlendPlugin : PlugIn
             LockShapeControls = Settings.GetBool("CurvePref.LockShapeControls", true),
             Side1Shape = System.Math.Clamp(Settings.GetDouble("CurvePref.Side1Shape", 1.0), 0.05, 5.0),
             Side2Shape = System.Math.Clamp(Settings.GetDouble("CurvePref.Side2Shape", 1.0), 0.05, 5.0),
-            Rebuild = def.SupportsRebuild && Settings.GetBool("CurvePref.Rebuild", false)
+            Rebuild = (assumeSurfaceCapable || def.SupportsRebuild) && Settings.GetBool("CurvePref.Rebuild", false)
         };
     }
 
@@ -657,7 +660,7 @@ public sealed class FreeformBlendPlugin : PlugIn
     /// <summary>
     /// Applies persisted Freeform Curve Fillet Control Options and tool defaults to a newly created definition.
     /// </summary>
-    public void ApplyCurveFilletUserPreferences(CurveFilletDefinition def)
+    public void ApplyCurveFilletUserPreferences(CurveFilletDefinition def, bool allowTrimWhenUnpicked = false)
     {
         def.AutoUpdateHistory = Settings.GetBool("CurveFilletPref.AutoUpdateHistory", def.AutoUpdateHistory);
         def.ShowCurvatureComb = Settings.GetBool("CurveFilletPref.ShowCurvatureComb", def.ShowCurvatureComb);
@@ -671,8 +674,8 @@ public sealed class FreeformBlendPlugin : PlugIn
         if (!Settings.GetBool("CurveFilletPref.HasSavedOptions", false))
             return;
 
-        def.TrimSide1 = def.CanTrimSide1 && Settings.GetBool("CurveFilletPref.TrimSide1", def.TrimSide1);
-        def.TrimSide2 = def.CanTrimSide2 && Settings.GetBool("CurveFilletPref.TrimSide2", def.TrimSide2);
+        def.TrimSide1 = (allowTrimWhenUnpicked || def.CanTrimSide1) && Settings.GetBool("CurveFilletPref.TrimSide1", def.TrimSide1);
+        def.TrimSide2 = (allowTrimWhenUnpicked || def.CanTrimSide2) && Settings.GetBool("CurveFilletPref.TrimSide2", def.TrimSide2);
 
         var p = def.Parameters;
         def.Parameters = p with

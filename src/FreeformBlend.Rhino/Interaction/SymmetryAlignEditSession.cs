@@ -57,7 +57,8 @@ public sealed class SymmetryAlignEditSession : IInteractiveToolSession, IDisposa
         RhinoDoc doc,
         SymmetryAlignDefinition initialDefinition,
         SymmetryAlignSolveService solveService,
-        Guid existingAlignedId)
+        Guid existingAlignedId,
+        FreeformSymmetryAlignDialog? existingDialog = null)
     {
         _doc = doc;
         _existingAlignedId = existingAlignedId;
@@ -81,7 +82,16 @@ public sealed class SymmetryAlignEditSession : IInteractiveToolSession, IDisposa
             CommitAndClose,
             () => _doc.Views.Redraw());
 
-        _dialog = new FreeformSymmetryAlignDialog(_definition, isEditMode: existingAlignedId != Guid.Empty);
+        if (existingDialog is not null)
+        {
+            _dialog = existingDialog;
+            _dialog.SetPreSelectionMode(false);
+            _dialog.SyncFromDefinition(_definition);
+        }
+        else
+        {
+            _dialog = new FreeformSymmetryAlignDialog(_definition, isEditMode: existingAlignedId != Guid.Empty);
+        }
         _dialog.ParametersChanged += OnDialogParametersChanged;
         _dialog.SliderDragging += OnDialogSliderDragging;
         _dialog.SliderDragCompleted += OnDragCompleted;
@@ -132,7 +142,8 @@ public sealed class SymmetryAlignEditSession : IInteractiveToolSession, IDisposa
         RhinoDoc doc,
         SymmetryAlignDefinition initialDefinition,
         SymmetryAlignSolveService solveService,
-        Guid existingAlignedId = default)
+        Guid existingAlignedId = default,
+        FreeformSymmetryAlignDialog? existingDialog = null)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(initialDefinition);
@@ -140,7 +151,7 @@ public sealed class SymmetryAlignEditSession : IInteractiveToolSession, IDisposa
 
         ActiveSessionManager.CancelActiveSession();
 
-        var session = new SymmetryAlignEditSession(doc, initialDefinition, solveService, existingAlignedId);
+        var session = new SymmetryAlignEditSession(doc, initialDefinition, solveService, existingAlignedId, existingDialog);
         ActiveSessionManager.RegisterActive(session);
         session.Begin();
     }
@@ -161,7 +172,8 @@ public sealed class SymmetryAlignEditSession : IInteractiveToolSession, IDisposa
         _undoStack.Reset(CaptureUndoSnapshot());
         UpdateUndoRedoButtons();
         Recompute(syncLiveDocument: true);
-        _dialog.Show();
+        if (!_dialog.Visible)
+            _dialog.Show();
     }
 
     private void UpdateHiddenOriginalObjectId()

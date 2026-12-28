@@ -26,6 +26,7 @@ public sealed class CurvePlanarizeEditSession : IInteractiveToolSession, IDispos
     private readonly RhinoDoc _doc;
     private readonly CurvePlanarizeSolveService _solveService;
     private readonly CurvePlanarizeDisplayConduit _conduit;
+    private readonly CurvePlanarizeMouseCallback _mouseCallback;
     private readonly FreeformCurvePlanarizeDialog _dialog;
     private readonly ViewportInputGuard _inputGuard = new();
     private readonly SessionUndoStack<CurvePlanarizeParameters> _undoStack = new(64);
@@ -41,7 +42,8 @@ public sealed class CurvePlanarizeEditSession : IInteractiveToolSession, IDispos
     private CurvePlanarizeEditSession(
         RhinoDoc doc,
         CurvePlanarizeSolveService solveService,
-        CurvePlanarizeParameters initialParameters)
+        CurvePlanarizeParameters initialParameters,
+        FreeformCurvePlanarizeDialog? existingDialog = null)
     {
         _doc = doc;
         _solveService = solveService;
@@ -55,7 +57,17 @@ public sealed class CurvePlanarizeEditSession : IInteractiveToolSession, IDispos
             Parameters = _parameters
         };
 
-        _dialog = new FreeformCurvePlanarizeDialog(_parameters);
+        _mouseCallback = new CurvePlanarizeMouseCallback(CommitAndClose);
+
+        if (existingDialog is not null)
+        {
+            _dialog = existingDialog;
+            _dialog.SetPreSelectionMode(false);
+        }
+        else
+        {
+            _dialog = new FreeformCurvePlanarizeDialog(_parameters);
+        }
         _dialog.ParametersChanged += OnDialogParametersChanged;
         _dialog.UndoRequested += OnSessionUndoRequested;
         _dialog.RedoRequested += OnSessionRedoRequested;
@@ -88,7 +100,8 @@ public sealed class CurvePlanarizeEditSession : IInteractiveToolSession, IDispos
     public static void Start(
         RhinoDoc doc,
         CurvePlanarizeSolveService solveService,
-        CurvePlanarizeParameters initialParameters)
+        CurvePlanarizeParameters initialParameters,
+        FreeformCurvePlanarizeDialog? existingDialog = null)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(solveService);
@@ -96,7 +109,7 @@ public sealed class CurvePlanarizeEditSession : IInteractiveToolSession, IDispos
 
         ActiveSessionManager.CancelActiveSession();
 
-        var session = new CurvePlanarizeEditSession(doc, solveService, initialParameters);
+        var session = new CurvePlanarizeEditSession(doc, solveService, initialParameters, existingDialog);
         ActiveSessionManager.RegisterActive(session);
         session.Begin();
     }
@@ -104,6 +117,7 @@ public sealed class CurvePlanarizeEditSession : IInteractiveToolSession, IDispos
     private void Begin()
     {
         _conduit.Enabled = true;
+        _mouseCallback.Enabled = true;
 
         RhinoDoc.CloseDocument += OnDocumentClosed;
         RhinoApp.KeyboardEvent += OnRhinoKeyboardEvent;
@@ -112,7 +126,8 @@ public sealed class CurvePlanarizeEditSession : IInteractiveToolSession, IDispos
 
         _undoStack.Reset(_parameters);
         Recompute();
-        _dialog.Show();
+        if (!_dialog.Visible)
+            _dialog.Show();
     }
 
     private void OnDialogParametersChanged(CurvePlanarizeParameters nextParams)
@@ -301,6 +316,7 @@ public sealed class CurvePlanarizeEditSession : IInteractiveToolSession, IDispos
         _deleteWatcher.Dispose();
 
         _conduit.Enabled = false;
+        _mouseCallback.Enabled = false;
         _conduit.HiddenOriginalObjectIds.Clear();
 
         _currentOutput?.Dispose();

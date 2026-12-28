@@ -1,11 +1,13 @@
 using System;
 using System.Drawing;
+using FreeformBlend.Core.Align;
 using FreeformBlend.Core.Fillet;
 using FreeformBlend.Core.Math;
 using FreeformBlend.Rhino.Geometry;
 using FreeformBlend.Rhino.Interaction;
 using FreeformBlend.Rhino.Persistence;
 using FreeformBlend.Rhino.Shared;
+using FreeformBlend.Rhino.UI;
 using Rhino;
 using Rhino.Commands;
 using Rhino.Display;
@@ -45,41 +47,6 @@ public sealed class FreeformCurveFilletCommand : Command
 
         ActiveSessionManager.CancelActiveSession();
 
-        CurveAnchorRef side1Anchor;
-        CurveAnchorRef side2Anchor;
-
-        using (var previewConduit = new CurveFilletPickPreviewConduit { Enabled = true })
-        {
-            try
-            {
-                if (!TryPickCurveOrEdge(doc, "Select first curve or surface edge (Pink) for Curve Fillet", out side1Anchor))
-                    return Result.Cancel;
-
-                previewConduit.SetSide1Preview(doc, side1Anchor);
-                doc.Views.Redraw();
-
-                if (!TryPickCurveOrEdge(doc, "Select second curve or surface edge (Yellow) for Curve Fillet", out side2Anchor))
-                    return Result.Cancel;
-
-                if (side1Anchor.ObjectId == side2Anchor.ObjectId &&
-                    side1Anchor.Kind == side2Anchor.Kind &&
-                    side1Anchor.EdgeIndex == side2Anchor.EdgeIndex)
-                {
-                    RhinoApp.WriteLine("FreeformCurveFillet: Please select two distinct curves or surface edges.");
-                    return Result.Cancel;
-                }
-
-                previewConduit.SetSide2Preview(doc, side2Anchor);
-                doc.Views.Redraw();
-            }
-            finally
-            {
-                previewConduit.Enabled = false;
-                doc.Objects.UnselectAll();
-                doc.Views.Redraw();
-            }
-        }
-
         var parameters = new CurveFilletParameters();
         if (AlignVectorHelper.TryCaptureActiveViewDirection(doc, out Vec3 viewDir))
         {
@@ -89,37 +56,129 @@ public sealed class FreeformCurveFilletCommand : Command
             };
         }
 
-        var definition = new CurveFilletDefinition
+        var draftDef = new CurveFilletDefinition
         {
-            Side1Anchor = side1Anchor,
-            Side2Anchor = side2Anchor,
-            Side1PickParamT = side1Anchor.CurveParamT,
-            Side2PickParamT = side2Anchor.CurveParamT,
             Parameters = parameters,
             TrimSide1 = false,
             TrimSide2 = false,
             AutoUpdateHistory = true
         };
+        FreeformBlendPlugin.Instance?.ApplyCurveFilletUserPreferences(draftDef, allowTrimWhenUnpicked: true);
 
-        FreeformBlendPlugin.Instance?.ApplyCurveFilletUserPreferences(definition);
+        var dialog = new FreeformCurveFilletDialog(draftDef, isEditMode: false);
+        dialog.SetPreSelectionMode(true, "Step 1/2: Select first curve or edge (Pink)");
 
-        // Enforce that trimming is only ever enabled on FreeCurve inputs (never BrepEdge).
-        if (!definition.CanTrimSide1)
-            definition.TrimSide1 = false;
-        if (!definition.CanTrimSide2)
-            definition.TrimSide2 = false;
+        using var host = new PreSelectionHost(doc, dialog);
 
-        // Preserve captured active view direction after applying saved preferences.
-        if (AlignVectorHelper.TryCaptureActiveViewDirection(doc, out Vec3 freshView))
+        void OnParamsChanged(CurveFilletDefinition updated) => draftDef = updated;
+        void OnSliderDragging(CurveFilletDefinition updated) => draftDef = updated;
+        void OnRefreshView()
         {
-            definition.Parameters = definition.Parameters with
+            if (AlignVectorHelper.TryCaptureActiveViewDirection(doc, out Vec3 v))
             {
-                PlaneVector = definition.Parameters.PlaneVector with { SavedViewDirection = freshView }
-            };
+                draftDef.Parameters = draftDef.Parameters with
+                {
+                    PlaneVector = draftDef.Parameters.PlaneVector with { SavedViewDirection = v }
+                };
+                dialog.SyncFromDefinition(draftDef, new Vector3d(v.X, v.Y, v.Z));
+            }
+        }
+        void OnReset()
+        {
+            draftDef = new CurveFilletDefinition();
+            dialog.SyncFromDefinition(draftDef);
+        }
+        void OnCancel() => host.RequestCancel();
+
+        void DetachHandlers()
+        {
+            dialog.ParametersChanged -= OnParamsChanged;
+            dialog.SliderDragging -= OnSliderDragging;
+            dialog.RefreshViewVectorRequested -= OnRefreshView;
+            dialog.ResetRequested -= OnReset;
+            dialog.CancelRequested -= OnCancel;
         }
 
-        CurveFilletEditSession.Start(doc, definition);
-        return Result.Success;
+        dialog.ParametersChanged += OnParamsChanged;
+        dialog.SliderDragging += OnSliderDragging;
+        dialog.RefreshViewVectorRequested += OnRefreshView;
+        dialog.ResetRequested += OnReset;
+        dialog.CancelRequested += OnCancel;
+
+        try
+        {
+            CurveAnchorRef side1Anchor;
+            CurveAnchorRef side2Anchor;
+
+            using (var previewConduit = new CurveFilletPickPreviewConduit { Enabled = true })
+            {
+                try
+                {
+                    if (!TryPickCurveOrEdge(doc, "Select first curve or surface edge (Pink) for Curve Fillet", out side1Anchor)
+                        || host.CancelledByDialog)
+                    {
+                        return Result.Cancel;
+                    }
+
+                    previewConduit.SetSide1Preview(doc, side1Anchor);
+                    doc.Views.Redraw();
+                    dialog.SetPreSelectionPrompt("Step 2/2: Select second curve or edge (Yellow)");
+
+                    if (!TryPickCurveOrEdge(doc, "Select second curve or surface edge (Yellow) for Curve Fillet", out side2Anchor)
+                        || host.CancelledByDialog)
+                    {
+                        return Result.Cancel;
+                    }
+
+                    if (side1Anchor.ObjectId == side2Anchor.ObjectId &&
+                        side1Anchor.Kind == side2Anchor.Kind &&
+                        side1Anchor.EdgeIndex == side2Anchor.EdgeIndex)
+                    {
+                        RhinoApp.WriteLine("FreeformCurveFillet: Please select two distinct curves or surface edges.");
+                        return Result.Cancel;
+                    }
+
+                    previewConduit.SetSide2Preview(doc, side2Anchor);
+                    doc.Views.Redraw();
+                }
+                finally
+                {
+                    previewConduit.Enabled = false;
+                    doc.Objects.UnselectAll();
+                    doc.Views.Redraw();
+                }
+            }
+
+            var definition = dialog.GetCurrentDefinitionSnapshot();
+            definition.Side1Anchor = side1Anchor;
+            definition.Side2Anchor = side2Anchor;
+            definition.Side1PickParamT = side1Anchor.CurveParamT;
+            definition.Side2PickParamT = side2Anchor.CurveParamT;
+
+            // Enforce that trimming is only ever enabled on FreeCurve inputs (never BrepEdge).
+            if (!definition.CanTrimSide1)
+                definition.TrimSide1 = false;
+            if (!definition.CanTrimSide2)
+                definition.TrimSide2 = false;
+
+            if (definition.Parameters.PlaneVector.Mode == AlignVectorMode.View &&
+                AlignVectorHelper.TryCaptureActiveViewDirection(doc, out Vec3 freshView))
+            {
+                definition.Parameters = definition.Parameters with
+                {
+                    PlaneVector = definition.Parameters.PlaneVector with { SavedViewDirection = freshView }
+                };
+            }
+
+            DetachHandlers();
+            host.MarkHandedOff();
+            CurveFilletEditSession.Start(doc, definition, existingDialog: dialog);
+            return Result.Success;
+        }
+        finally
+        {
+            DetachHandlers();
+        }
     }
 
     private static bool TryPickCurveOrEdge(RhinoDoc doc, string prompt, out CurveAnchorRef anchor)

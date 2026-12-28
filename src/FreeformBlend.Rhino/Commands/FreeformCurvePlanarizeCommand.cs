@@ -4,6 +4,7 @@ using FreeformBlend.Core.PlanarizeCurve;
 using FreeformBlend.Rhino.Geometry;
 using FreeformBlend.Rhino.Interaction;
 using FreeformBlend.Rhino.Shared;
+using FreeformBlend.Rhino.UI;
 using Rhino;
 using Rhino.Commands;
 using Rhino.DocObjects;
@@ -37,37 +38,117 @@ public sealed class FreeformCurvePlanarizeCommand : Command
 
         ActiveSessionManager.CancelActiveSession();
 
-        if (!TryPickCurvesOrEdges(doc, out List<ObjRef> pickedRefs))
-            return Result.Cancel;
+        CurvePlanarizeParameters initialParams =
+            FreeformBlendPlugin.Instance?.ReadCurvePlanarizePreferences()
+            ?? CurvePlanarizeParameters.Default;
 
-        var solveService = new CurvePlanarizeSolveService();
+        if (TryCollectPreSelectedCurves(doc, out List<ObjRef> preSelectedRefs))
+        {
+            var preSolve = new CurvePlanarizeSolveService();
+            try
+            {
+                if (!preSolve.Initialize(doc, preSelectedRefs, out string initErr))
+                {
+                    RhinoApp.WriteLine($"FreeformCurvePlanarize: {initErr}");
+                    preSolve.Dispose();
+                    return Result.Failure;
+                }
+
+                CurvePlanarizeEditSession.Start(doc, preSolve, initialParams);
+                return Result.Success;
+            }
+            catch (Exception ex)
+            {
+                RhinoApp.WriteLine($"FreeformCurvePlanarize: {ex.Message}");
+                preSolve.Dispose();
+                return Result.Failure;
+            }
+            finally
+            {
+                for (int i = 0; i < preSelectedRefs.Count; i++)
+                    preSelectedRefs[i].Dispose();
+            }
+        }
+
+        var dialog = new FreeformCurvePlanarizeDialog(initialParams);
+        dialog.SetPreSelectionMode(true, "Select curve(s) or surface edge(s), Enter to continue");
+
+        using var host = new PreSelectionHost(doc, dialog);
+
+        void OnParamsChanged(CurvePlanarizeParameters p) => initialParams = p;
+        void OnReset()
+        {
+            initialParams = CurvePlanarizeParameters.Default;
+            dialog.SyncState(initialParams, 0, null, canUndo: false, canRedo: false);
+            dialog.SetPreSelectionPrompt("Select curve(s) or surface edge(s), Enter to continue");
+        }
+        void OnCancel() => host.RequestCancel();
+
+        void DetachHandlers()
+        {
+            dialog.ParametersChanged -= OnParamsChanged;
+            dialog.ResetRequested -= OnReset;
+            dialog.CancelRequested -= OnCancel;
+        }
+
+        dialog.ParametersChanged += OnParamsChanged;
+        dialog.ResetRequested += OnReset;
+        dialog.CancelRequested += OnCancel;
+
         try
         {
-            if (!solveService.Initialize(doc, pickedRefs, out string initErr))
+            if (!TryPickCurvesOrEdges(doc, out List<ObjRef> pickedRefs) || host.CancelledByDialog)
+                return Result.Cancel;
+
+            var solveService = new CurvePlanarizeSolveService();
+            try
             {
-                RhinoApp.WriteLine($"FreeformCurvePlanarize: {initErr}");
+                if (!solveService.Initialize(doc, pickedRefs, out string initErr))
+                {
+                    RhinoApp.WriteLine($"FreeformCurvePlanarize: {initErr}");
+                    solveService.Dispose();
+                    return Result.Failure;
+                }
+
+                DetachHandlers();
+                host.MarkHandedOff();
+                CurvePlanarizeEditSession.Start(doc, solveService, initialParams, existingDialog: dialog);
+                return Result.Success;
+            }
+            catch (Exception ex)
+            {
+                RhinoApp.WriteLine($"FreeformCurvePlanarize: {ex.Message}");
                 solveService.Dispose();
                 return Result.Failure;
             }
-
-            CurvePlanarizeParameters initialParams =
-                FreeformBlendPlugin.Instance?.ReadCurvePlanarizePreferences()
-                ?? CurvePlanarizeParameters.Default;
-
-            CurvePlanarizeEditSession.Start(doc, solveService, initialParams);
-            return Result.Success;
-        }
-        catch (Exception ex)
-        {
-            RhinoApp.WriteLine($"FreeformCurvePlanarize: {ex.Message}");
-            solveService.Dispose();
-            return Result.Failure;
+            finally
+            {
+                for (int i = 0; i < pickedRefs.Count; i++)
+                    pickedRefs[i].Dispose();
+            }
         }
         finally
         {
-            for (int i = 0; i < pickedRefs.Count; i++)
-                pickedRefs[i].Dispose();
+            DetachHandlers();
         }
+    }
+
+    private static bool TryCollectPreSelectedCurves(RhinoDoc doc, out List<ObjRef> pickedRefs)
+    {
+        pickedRefs = new List<ObjRef>();
+        foreach (var rhObj in doc.Objects.GetSelectedObjects(includeLights: false, includeGrips: false))
+        {
+            if (rhObj?.Geometry is Curve && rhObj.Id != Guid.Empty)
+                pickedRefs.Add(new ObjRef(doc, rhObj.Id));
+        }
+
+        if (pickedRefs.Count > 0)
+        {
+            doc.Objects.UnselectAll();
+            doc.Views.Redraw();
+            return true;
+        }
+        return false;
     }
 
     private static bool TryPickCurvesOrEdges(RhinoDoc doc, out List<ObjRef> pickedRefs)

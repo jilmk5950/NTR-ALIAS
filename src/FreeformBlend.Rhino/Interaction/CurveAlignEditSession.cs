@@ -72,7 +72,8 @@ public sealed class CurveAlignEditSession : IInteractiveToolSession
         RhinoDoc doc,
         CurveAlignDefinition initialDefinition,
         CurveAlignSolveService solveService,
-        Guid existingAlignedId)
+        Guid existingAlignedId,
+        FreeformCurveAlignDialog? existingDialog = null)
     {
         _doc = doc;
         _existingAlignedId = existingAlignedId;
@@ -112,7 +113,17 @@ public sealed class CurveAlignEditSession : IInteractiveToolSession
             onDeferredCheck: OnDeferredDeleteCheck);
 
         bool isEditMode = existingAlignedId != Guid.Empty;
-        _dialog = new FreeformCurveAlignDialog(_definition, isEditMode);
+        if (existingDialog is not null)
+        {
+            _dialog = existingDialog;
+            _dialog.SetPreSelectionMode(false);
+            _dialog.UpdateMasterHasSurface(_definition.HasMasterSurface);
+            _dialog.SyncFromDefinition(_definition);
+        }
+        else
+        {
+            _dialog = new FreeformCurveAlignDialog(_definition, isEditMode);
+        }
         _dialog.ParametersChanged += OnDialogParametersChanged;
         _dialog.SliderDragging += OnDialogSliderDragging;
         _dialog.SliderDragCompleted += OnDragCompleted;
@@ -134,11 +145,12 @@ public sealed class CurveAlignEditSession : IInteractiveToolSession
         RhinoDoc doc,
         CurveAlignDefinition initialDefinition,
         CurveAlignSolveService solveService,
-        Guid existingAlignedId = default)
+        Guid existingAlignedId = default,
+        FreeformCurveAlignDialog? existingDialog = null)
     {
         ActiveSessionManager.CancelActiveSession();
 
-        var session = new CurveAlignEditSession(doc, initialDefinition, solveService, existingAlignedId);
+        var session = new CurveAlignEditSession(doc, initialDefinition, solveService, existingAlignedId, existingDialog);
         ActiveSessionManager.RegisterActive(session);
         session.Begin();
     }
@@ -212,7 +224,8 @@ public sealed class CurveAlignEditSession : IInteractiveToolSession
         _deleteWatcher.Start();
 
         Recompute(syncLiveDocument: true);
-        _dialog.Show();
+        if (!_dialog.Visible)
+            _dialog.Show();
     }
 
     private void UpdateHiddenOriginalObjectId()

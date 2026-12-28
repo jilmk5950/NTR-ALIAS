@@ -34,7 +34,54 @@ public sealed class FreeformCurveAlignDialog : AliasControlFormBase
     }
 
     private bool _suppressEvents;
+    private bool _preSelectionMode;
     private bool _masterHasSurface;
+
+    public bool IsPreSelectionMode => _preSelectionMode;
+
+    public void SetPreSelectionMode(bool active, string? prompt = null)
+    {
+        _preSelectionMode = active;
+        _applyBtn.Enabled = !active;
+        _undoBtn.Enabled = !active && _undoBtn.Enabled;
+        _redoBtn.Enabled = !active && _redoBtn.Enabled;
+        _vectorPanel.SetPickEnabled(!active);
+
+        if (active)
+        {
+            _masterHasSurface = true;
+            _statusLabel.TextColor = ControlWindowPrimitives.PreSelectionStatusColor;
+            _statusLabel.Text = prompt ?? "Step 2/2: Select master curve, edge, surface, or Isoparm";
+            _diagnosticsLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
+            _diagnosticsLabel.Text = ControlWindowPrimitives.PreSelectionHintText;
+        }
+        else
+        {
+            _statusLabel.TextColor = SystemColors.ControlText;
+            _diagnosticsLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
+        }
+    }
+
+    public void SetPreSelectionPrompt(string prompt)
+    {
+        if (!_preSelectionMode)
+            return;
+
+        _statusLabel.TextColor = ControlWindowPrimitives.PreSelectionStatusColor;
+        _statusLabel.Text = prompt;
+        _diagnosticsLabel.Text = ControlWindowPrimitives.PreSelectionHintText;
+    }
+
+    public void UpdateMasterHasSurface(bool masterHasSurface)
+    {
+        _masterHasSurface = masterHasSurface;
+    }
+
+    public CurveAlignDefinition GetCurrentDefinitionSnapshot()
+    {
+        SyncDefinitionFromControls();
+        return _definition.Clone();
+    }
     private CurveAlignDefinition _definition;
     private readonly SliderSettleGuard _sliderSettleGuard;
 
@@ -525,7 +572,7 @@ public sealed class FreeformCurveAlignDialog : AliasControlFormBase
             onUndo: () => UndoRequested?.Invoke(),
             onRedo: () => RedoRequested?.Invoke(),
             onCancel: () => RevertRequested?.Invoke(),
-            onConfirm: () => ApplyRequested?.Invoke(),
+            onConfirm: () => { if (!_preSelectionMode) ApplyRequested?.Invoke(); },
             beforeInvoke: () => _sliderSettleGuard.Stop());
 
         Closed += (_, _) => _sliderSettleGuard.Dispose();

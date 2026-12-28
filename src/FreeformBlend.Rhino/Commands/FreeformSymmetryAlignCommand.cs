@@ -5,6 +5,7 @@ using FreeformBlend.Rhino.Geometry;
 using FreeformBlend.Rhino.Interaction;
 using FreeformBlend.Rhino.Persistence;
 using FreeformBlend.Rhino.Shared;
+using FreeformBlend.Rhino.UI;
 using Rhino;
 using Rhino.Commands;
 using Rhino.DocObjects;
@@ -40,85 +41,125 @@ public sealed class FreeformSymmetryAlignCommand : Command
 
         ActiveSessionManager.CancelActiveSession();
 
-        while (true)
+        var draftDef = new SymmetryAlignDefinition { IsCurve = false };
+        FreeformBlendPlugin.Instance?.ApplySymmetryAlignUserPreferences(draftDef);
+
+        var dialog = new FreeformSymmetryAlignDialog(draftDef, isEditMode: false);
+        dialog.SetPreSelectionMode(true, "Select surface natural edge or curve end");
+
+        using var host = new PreSelectionHost(doc, dialog);
+
+        void OnParamsChanged(SymmetryAlignDefinition updated) => draftDef = updated;
+        void OnSliderDragging(SymmetryAlignDefinition updated) => draftDef = updated;
+        void OnReset()
         {
-            using var go = new GetObject();
-            go.SetCommandPrompt("Select a surface natural edge or curve end to align to symmetry plane");
-            go.GeometryFilter = ObjectType.EdgeFilter | ObjectType.Curve;
-            go.SubObjectSelect = true;
-            go.EnablePreSelect(false, true);
-            go.DeselectAllBeforePostSelect = true;
+            draftDef = new SymmetryAlignDefinition { IsCurve = false };
+            dialog.SyncFromDefinition(draftDef);
+        }
+        void OnCancel() => host.RequestCancel();
 
-            GetResult res = go.Get();
-            if (res != GetResult.Object || go.ObjectCount == 0)
-                return Result.Cancel;
+        void DetachHandlers()
+        {
+            dialog.ParametersChanged -= OnParamsChanged;
+            dialog.SliderDragging -= OnSliderDragging;
+            dialog.ResetRequested -= OnReset;
+            dialog.RevertRequested -= OnCancel;
+        }
 
-            using ObjRef pickedRef = go.Object(0);
-            doc.Objects.UnselectAll();
+        dialog.ParametersChanged += OnParamsChanged;
+        dialog.SliderDragging += OnSliderDragging;
+        dialog.ResetRequested += OnReset;
+        dialog.RevertRequested += OnCancel;
 
-            bool isEdge = pickedRef.Edge() is not null || pickedRef.Trim()?.Edge is not null;
-            var solveService = new SymmetryAlignSolveService();
-            try
+        try
+        {
+            while (true)
             {
-                if (isEdge)
+                if (host.CancelledByDialog)
+                    return Result.Cancel;
+
+                using var go = new GetObject();
+                go.SetCommandPrompt("Select a surface natural edge or curve end to align to symmetry plane");
+                go.GeometryFilter = ObjectType.EdgeFilter | ObjectType.Curve;
+                go.SubObjectSelect = true;
+                go.EnablePreSelect(false, true);
+                go.DeselectAllBeforePostSelect = true;
+
+                GetResult res = go.Get();
+                if (host.CancelledByDialog || res != GetResult.Object || go.ObjectCount == 0)
+                    return Result.Cancel;
+
+                using ObjRef pickedRef = go.Object(0);
+                doc.Objects.UnselectAll();
+
+                bool isEdge = pickedRef.Edge() is not null || pickedRef.Trim()?.Edge is not null;
+                var solveService = new SymmetryAlignSolveService();
+                try
                 {
-                    if (!solveService.InitializeSurface(doc, pickedRef, out string err) || solveService.SurfaceInputInfo is null)
+                    if (isEdge)
                     {
-                        RhinoApp.WriteLine($"FreeformSymmetryAlign: {err}");
-                        solveService.Dispose();
-                        continue;
+                        if (!solveService.InitializeSurface(doc, pickedRef, out string err) || solveService.SurfaceInputInfo is null)
+                        {
+                            RhinoApp.WriteLine($"FreeformSymmetryAlign: {err}");
+                            solveService.Dispose();
+                            continue;
+                        }
+
+                        var info = solveService.SurfaceInputInfo;
+                        var def = dialog.GetCurrentDefinitionSnapshot();
+                        def.IsCurve = false;
+                        def.InputObjectId = info.ObjectId;
+                        def.InputEdgeIndex = info.EdgeIndex;
+                        def.InputFaceIndex = info.FaceIndex;
+                        def.InputSide = info.BoundarySide;
+                        def.BaseSurfaceSnapshot = AlignDefinition.CloneSurfaceData(info.CoreSurface);
+
+                        doc.Views.Redraw();
+                        DetachHandlers();
+                        host.MarkHandedOff();
+                        SymmetryAlignEditSession.Start(doc, def, solveService, existingDialog: dialog);
+                        return Result.Success;
                     }
 
-                    var info = solveService.SurfaceInputInfo;
-                    var def = new SymmetryAlignDefinition
+                    if (pickedRef.Curve() is not null)
                     {
-                        IsCurve = false,
-                        InputObjectId = info.ObjectId,
-                        InputEdgeIndex = info.EdgeIndex,
-                        InputFaceIndex = info.FaceIndex,
-                        InputSide = info.BoundarySide,
-                        BaseSurfaceSnapshot = AlignDefinition.CloneSurfaceData(info.CoreSurface)
-                    };
+                        if (!solveService.InitializeCurve(doc, pickedRef, out string err) || solveService.CurveInputInfo is null)
+                        {
+                            RhinoApp.WriteLine($"FreeformSymmetryAlign: {err}");
+                            solveService.Dispose();
+                            continue;
+                        }
 
-                    FreeformBlendPlugin.Instance?.ApplySymmetryAlignUserPreferences(def);
-                    doc.Views.Redraw();
-                    SymmetryAlignEditSession.Start(doc, def, solveService);
-                    return Result.Success;
-                }
+                        var info = solveService.CurveInputInfo;
+                        var def = dialog.GetCurrentDefinitionSnapshot();
+                        def.IsCurve = true;
+                        def.InputObjectId = info.ObjectId;
+                        def.AlignAtEnd = info.AlignAtEnd;
+                        def.BaseCurveSnapshot = CurveAlignDefinition.CloneCurveData(info.CoreCurve);
 
-                if (pickedRef.Curve() is not null)
-                {
-                    if (!solveService.InitializeCurve(doc, pickedRef, out string err) || solveService.CurveInputInfo is null)
-                    {
-                        RhinoApp.WriteLine($"FreeformSymmetryAlign: {err}");
-                        solveService.Dispose();
-                        continue;
+                        doc.Views.Redraw();
+                        DetachHandlers();
+                        var curveDialog = new FreeformSymmetryAlignDialog(def, isEditMode: false);
+                        host.SwapDialog(curveDialog, preserveLocation: true);
+                        host.MarkHandedOff();
+                        SymmetryAlignEditSession.Start(doc, def, solveService, existingDialog: curveDialog);
+                        return Result.Success;
                     }
 
-                    var info = solveService.CurveInputInfo;
-                    var def = new SymmetryAlignDefinition
-                    {
-                        IsCurve = true,
-                        InputObjectId = info.ObjectId,
-                        AlignAtEnd = info.AlignAtEnd,
-                        BaseCurveSnapshot = CurveAlignDefinition.CloneCurveData(info.CoreCurve)
-                    };
-
-                    FreeformBlendPlugin.Instance?.ApplySymmetryAlignUserPreferences(def);
-                    doc.Views.Redraw();
-                    SymmetryAlignEditSession.Start(doc, def, solveService);
-                    return Result.Success;
+                    solveService.Dispose();
+                    RhinoApp.WriteLine("FreeformSymmetryAlign: Please select a surface natural boundary edge or an open curve.");
                 }
-
-                solveService.Dispose();
-                RhinoApp.WriteLine("FreeformSymmetryAlign: Please select a surface natural boundary edge or an open curve.");
+                catch (Exception ex)
+                {
+                    RhinoApp.WriteLine($"FreeformSymmetryAlign: {ex.Message}");
+                    solveService.Dispose();
+                    return Result.Failure;
+                }
             }
-            catch (Exception ex)
-            {
-                RhinoApp.WriteLine($"FreeformSymmetryAlign: {ex.Message}");
-                solveService.Dispose();
-                return Result.Failure;
-            }
+        }
+        finally
+        {
+            DetachHandlers();
         }
     }
 }

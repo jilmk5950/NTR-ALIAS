@@ -35,7 +35,49 @@ public sealed class FreeformSymmetryAlignDialog : AliasControlFormBase
     }
 
     private bool _suppressEvents;
+    private bool _preSelectionMode;
     private bool _hasBaseArms;
+
+    public bool IsPreSelectionMode => _preSelectionMode;
+
+    public void SetPreSelectionMode(bool active, string? prompt = null)
+    {
+        _preSelectionMode = active;
+        _applyBtn.Enabled = !active;
+        _undoBtn.Enabled = !active && _undoBtn.Enabled;
+        _redoBtn.Enabled = !active && _redoBtn.Enabled;
+        _pickPlaneBtn.Enabled = !active;
+
+        if (active)
+        {
+            _statusLabel.TextColor = ControlWindowPrimitives.PreSelectionStatusColor;
+            _statusLabel.Text = prompt ?? "Select surface natural edge or curve end";
+            _diagnosticsLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
+            _diagnosticsLabel.Text = ControlWindowPrimitives.PreSelectionHintText;
+        }
+        else
+        {
+            _statusLabel.TextColor = SystemColors.ControlText;
+            _diagnosticsLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
+            _pickPlaneBtn.Enabled = true;
+        }
+    }
+
+    public void SetPreSelectionPrompt(string prompt)
+    {
+        if (!_preSelectionMode)
+            return;
+
+        _statusLabel.TextColor = ControlWindowPrimitives.PreSelectionStatusColor;
+        _statusLabel.Text = prompt;
+        _diagnosticsLabel.Text = ControlWindowPrimitives.PreSelectionHintText;
+    }
+
+    public SymmetryAlignDefinition GetCurrentDefinitionSnapshot()
+    {
+        SyncDefinitionFromControls();
+        return _definition.Clone();
+    }
     private bool _isDraggingScaleSlider;
     private readonly bool _isCurve;
     private AlignBaseArmLengths _baseArmLengths = new(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0);
@@ -596,7 +638,7 @@ public sealed class FreeformSymmetryAlignDialog : AliasControlFormBase
             onUndo: () => UndoRequested?.Invoke(),
             onRedo: () => RedoRequested?.Invoke(),
             onCancel: () => RevertRequested?.Invoke(),
-            onConfirm: () => ApplyRequested?.Invoke(),
+            onConfirm: () => { if (!_preSelectionMode) ApplyRequested?.Invoke(); },
             beforeInvoke: () => _sliderSettleGuard.Stop());
 
         Closed += (_, _) => _sliderSettleGuard.Dispose();

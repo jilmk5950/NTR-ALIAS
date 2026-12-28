@@ -63,7 +63,8 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
     private CurveStretchEditSession(
         RhinoDoc doc,
         CurveStretchSolveService solveService,
-        CurveStretchPreferences initialPrefs)
+        CurveStretchPreferences initialPrefs,
+        FreeformCurveStretchDialog? existingDialog = null)
     {
         _doc = doc;
         _solveService = solveService;
@@ -102,7 +103,16 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
             CommitAndClose,
             () => _doc.Views.Redraw());
 
-        _dialog = new FreeformCurveStretchDialog(_state, _prefs, prepared.MaxHandles);
+        if (existingDialog is not null)
+        {
+            _dialog = existingDialog;
+            _dialog.SetPreSelectionMode(false);
+            _dialog.UpdateMaxHandles(prepared.MaxHandles);
+        }
+        else
+        {
+            _dialog = new FreeformCurveStretchDialog(_state, _prefs, prepared.MaxHandles);
+        }
         _dialog.ParameterModeChanged += OnParameterModeChanged;
         _dialog.AddHandleRequested += OnAddHandleRequested;
         _dialog.RemoveHandleRequested += OnRemoveHandleRequested;
@@ -146,7 +156,8 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
     public static void Start(
         RhinoDoc doc,
         CurveStretchSolveService solveService,
-        CurveStretchPreferences initialPrefs)
+        CurveStretchPreferences initialPrefs,
+        FreeformCurveStretchDialog? existingDialog = null)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(solveService);
@@ -154,7 +165,7 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
 
         ActiveSessionManager.CancelActiveSession();
 
-        var session = new CurveStretchEditSession(doc, solveService, initialPrefs);
+        var session = new CurveStretchEditSession(doc, solveService, initialPrefs, existingDialog);
         ActiveSessionManager.RegisterActive(session);
         session.Begin();
     }
@@ -173,7 +184,8 @@ public sealed class CurveStretchEditSession : IInteractiveToolSession, IDisposab
         _undoStack.Reset(_state);
         Recompute(syncLiveDocument: true);
         SyncFullDialogState();
-        _dialog.Show();
+        if (!_dialog.Visible)
+            _dialog.Show();
     }
 
     private void SyncHiddenIds(bool hideLivePreview)

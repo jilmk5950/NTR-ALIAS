@@ -76,7 +76,8 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
     private FilletEditSession(
         RhinoDoc doc,
         FilletDefinition initialDefinition,
-        Guid existingFilletId)
+        Guid existingFilletId,
+        FreeformFilletDialog? existingDialog = null)
     {
         _doc = doc;
         _existingFilletId = existingFilletId;
@@ -111,7 +112,16 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
             () => _doc.Views.Redraw(),
             OnInlineSizeEditRequested);
 
-        _dialog = new FreeformFilletDialog(_definition, isEditMode: existingFilletId != Guid.Empty);
+        if (existingDialog is not null)
+        {
+            _dialog = existingDialog;
+            _dialog.SetPreSelectionMode(false);
+            _dialog.SyncFromDefinition(_definition);
+        }
+        else
+        {
+            _dialog = new FreeformFilletDialog(_definition, isEditMode: existingFilletId != Guid.Empty);
+        }
         _dialog.ParametersChanged += OnDialogParametersChanged;
         _dialog.SliderDragging += OnDialogSliderDragging;
         _dialog.SliderDragCompleted += OnDragCompleted;
@@ -164,14 +174,15 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
     public static void Start(
         RhinoDoc doc,
         FilletDefinition initialDefinition,
-        Guid existingFilletId = default)
+        Guid existingFilletId = default,
+        FreeformFilletDialog? existingDialog = null)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(initialDefinition);
 
         ActiveSessionManager.CancelActiveSession();
 
-        var session = new FilletEditSession(doc, initialDefinition, existingFilletId);
+        var session = new FilletEditSession(doc, initialDefinition, existingFilletId, existingDialog);
         ActiveSessionManager.RegisterActive(session);
         FilletHistoryHandler.ActiveEditedFilletId = existingFilletId;
         session.Begin();
@@ -192,7 +203,8 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
         _undoStack.Reset(_definition);
         UpdateUndoRedoButtons();
         Recompute(syncLiveDocument: true);
-        _dialog.Show();
+        if (!_dialog.Visible)
+            _dialog.Show();
     }
 
     private void BuildParentBoundaryHighlights()

@@ -74,7 +74,7 @@ public sealed class CurveBlendSession : IInteractiveToolSession, IDisposable
         return false;
     }
 
-    private CurveBlendSession(RhinoDoc doc, CurveBlendDefinition initialDefinition, Guid existingCurveId)
+    private CurveBlendSession(RhinoDoc doc, CurveBlendDefinition initialDefinition, Guid existingCurveId, FreeformCurveBlendDialog? existingDialog = null)
     {
         _doc = doc;
         _existingCurveId = existingCurveId;
@@ -96,7 +96,17 @@ public sealed class CurveBlendSession : IInteractiveToolSession, IDisposable
             CommitAndClose,
             () => _doc.Views.Redraw());
 
-        _dialog = new FreeformCurveBlendDialog(_definition, isEditMode: existingCurveId != Guid.Empty);
+        if (existingDialog is not null)
+        {
+            _dialog = existingDialog;
+            _dialog.SetPreSelectionMode(false);
+            _dialog.UpdateAnchorCapabilities(_definition.Side1Anchor.HasSurface, _definition.Side2Anchor.HasSurface, _definition.SupportsRebuild);
+            _dialog.SyncFromDefinition(_definition);
+        }
+        else
+        {
+            _dialog = new FreeformCurveBlendDialog(_definition, isEditMode: existingCurveId != Guid.Empty);
+        }
         _dialog.ParametersChanged += OnDialogParametersChanged;
         _dialog.SliderDragging += OnDialogSliderDragging;
         _dialog.SliderDragCompleted += OnDragCompleted;
@@ -117,12 +127,12 @@ public sealed class CurveBlendSession : IInteractiveToolSession, IDisposable
     void IInteractiveToolSession.NotifyParentsChanged(uint docSerial, IReadOnlyCollection<Guid> changedIds) =>
         NotifyParentsChanged(docSerial, changedIds);
 
-    public static void Start(RhinoDoc doc, CurveBlendDefinition initialDefinition, Guid existingCurveId = default)
+    public static void Start(RhinoDoc doc, CurveBlendDefinition initialDefinition, Guid existingCurveId = default, FreeformCurveBlendDialog? existingDialog = null)
     {
         ActiveSessionManager.CancelActiveSession();
         _activeSession?.CancelAndClose();
 
-        var session = new CurveBlendSession(doc, initialDefinition, existingCurveId);
+        var session = new CurveBlendSession(doc, initialDefinition, existingCurveId, existingDialog);
         _activeSession = session;
         ActiveSessionManager.RegisterActive(session);
         session.Begin();
@@ -155,7 +165,8 @@ public sealed class CurveBlendSession : IInteractiveToolSession, IDisposable
 
         PushHistorySnapshot(_definition);
         Recompute();
-        _dialog.Show();
+        if (!_dialog.Visible)
+            _dialog.Show();
     }
 
     private void OnRhinoEscapeKeyPressed(object? sender, EventArgs e)

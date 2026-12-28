@@ -24,6 +24,8 @@ public static class ControlWindowPrimitives
     public static Color DividerColor => new(SystemColors.ControlText, 0.18f);
     public static Color MutedTextColor => new(SystemColors.ControlText, 0.58f);
     public static Color SectionHeaderColor => new(SystemColors.ControlText, 0.74f);
+    public static readonly Color PreSelectionStatusColor = Color.FromArgb(40, 145, 225);
+    public const string PreSelectionHintText = "Adjust parameters above, then select in viewport (Esc to cancel).";
 
     // --- Compact control factories ---
 

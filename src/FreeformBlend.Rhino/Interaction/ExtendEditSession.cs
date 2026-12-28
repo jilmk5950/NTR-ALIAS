@@ -60,7 +60,8 @@ public sealed class ExtendEditSession : IInteractiveToolSession, IDisposable
         ExtendSolveService solveService,
         ExtendParameters initialParameters,
         bool showControlPolygon,
-        double dragSensitivity)
+        double dragSensitivity,
+        FreeformExtendDialog? existingDialog = null)
     {
         _doc = doc;
         _solveService = solveService;
@@ -84,15 +85,32 @@ public sealed class ExtendEditSession : IInteractiveToolSession, IDisposable
             () => _doc.Views.Redraw());
 
         var primary = _solveService.Targets[0];
-        _dialog = new FreeformExtendDialog(
-            _parameters,
-            _showControlPolygon,
-            _dragSensitivity,
-            _solveService.CharacteristicSideLength,
-            primary.StartSideArcLength,
-            primary.EndSideArcLength,
-            _solveService.IsMultiTarget,
-            _solveService.AllowOuterCornerHandles);
+        if (existingDialog is not null)
+        {
+            _dialog = existingDialog;
+            _dialog.SetPreSelectionMode(false);
+            _dialog.SyncState(
+                _parameters,
+                _showControlPolygon,
+                _dragSensitivity,
+                _solveService.CharacteristicSideLength,
+                primary.StartSideArcLength,
+                primary.EndSideArcLength,
+                _solveService.IsMultiTarget,
+                _solveService.AllowOuterCornerHandles);
+        }
+        else
+        {
+            _dialog = new FreeformExtendDialog(
+                _parameters,
+                _showControlPolygon,
+                _dragSensitivity,
+                _solveService.CharacteristicSideLength,
+                primary.StartSideArcLength,
+                primary.EndSideArcLength,
+                _solveService.IsMultiTarget,
+                _solveService.AllowOuterCornerHandles);
+        }
 
         _dialog.ParametersChanged += OnDialogParametersChanged;
         _dialog.ChainSelectToggled += OnChainSelectToggled;
@@ -135,7 +153,8 @@ public sealed class ExtendEditSession : IInteractiveToolSession, IDisposable
         ExtendSolveService solveService,
         ExtendParameters initialParameters,
         bool showControlPolygon,
-        double dragSensitivity)
+        double dragSensitivity,
+        FreeformExtendDialog? existingDialog = null)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(solveService);
@@ -143,7 +162,7 @@ public sealed class ExtendEditSession : IInteractiveToolSession, IDisposable
 
         ActiveSessionManager.CancelActiveSession();
 
-        var session = new ExtendEditSession(doc, solveService, initialParameters, showControlPolygon, dragSensitivity);
+        var session = new ExtendEditSession(doc, solveService, initialParameters, showControlPolygon, dragSensitivity, existingDialog);
         ActiveSessionManager.RegisterActive(session);
         session.Begin();
     }
@@ -162,7 +181,8 @@ public sealed class ExtendEditSession : IInteractiveToolSession, IDisposable
         _undoStack.Reset(_parameters);
         UpdateUndoRedoButtons();
         Recompute(syncLiveDocument: true);
-        _dialog.Show();
+        if (!_dialog.Visible)
+            _dialog.Show();
     }
 
     private bool IsAnyPreviewMutating()

@@ -70,7 +70,8 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
         RhinoDoc doc,
         DraftDefinition initialDefinition,
         IReadOnlyList<Guid>? existingMemberIds,
-        bool allHaveSupportSurface)
+        bool allHaveSupportSurface,
+        FreeformDraftDialog? existingDialog = null)
     {
         _doc = doc;
         _existingMemberIds = existingMemberIds is { Count: > 0 }
@@ -102,7 +103,16 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
             CommitAndClose,
             () => _doc.Views.Redraw());
 
-        _dialog = new FreeformDraftDialog(_definition, _allHaveSupportSurface, _isEditMode);
+        if (existingDialog is not null)
+        {
+            _dialog = existingDialog;
+            _dialog.SetPreSelectionMode(false);
+            _dialog.SyncFromDefinition(_definition, _allHaveSupportSurface);
+        }
+        else
+        {
+            _dialog = new FreeformDraftDialog(_definition, _allHaveSupportSurface, _isEditMode);
+        }
         _dialog.ParametersChanged += OnDialogParametersChanged;
         _dialog.SliderDragging += OnDialogSliderDragging;
         _dialog.SliderDragCompleted += OnDragCompleted;
@@ -149,14 +159,15 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
         RhinoDoc doc,
         DraftDefinition initialDefinition,
         IReadOnlyList<Guid>? existingMemberIds = null,
-        bool allHaveSupportSurface = true)
+        bool allHaveSupportSurface = true,
+        FreeformDraftDialog? existingDialog = null)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(initialDefinition);
 
         ActiveSessionManager.CancelActiveSession();
 
-        var session = new DraftEditSession(doc, initialDefinition, existingMemberIds, allHaveSupportSurface);
+        var session = new DraftEditSession(doc, initialDefinition, existingMemberIds, allHaveSupportSurface, existingDialog);
         ActiveSessionManager.RegisterActive(session);
         DraftHistoryHandler.ActiveEditedGroupFeatureId = existingMemberIds is { Count: > 0 }
             ? initialDefinition.GroupFeatureId
@@ -179,7 +190,8 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
         _undoStack.Reset(_definition);
         UpdateUndoRedoButtons();
         Recompute(syncLiveDocument: true);
-        _dialog.Show();
+        if (!_dialog.Visible)
+            _dialog.Show();
     }
 
     private void BuildInputHighlightCurves()

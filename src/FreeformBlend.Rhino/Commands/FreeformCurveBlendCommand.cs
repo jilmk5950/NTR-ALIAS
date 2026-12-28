@@ -4,6 +4,8 @@ using FreeformBlend.Core.Models;
 using FreeformBlend.Rhino.Geometry;
 using FreeformBlend.Rhino.Interaction;
 using FreeformBlend.Rhino.Persistence;
+using FreeformBlend.Rhino.Shared;
+using FreeformBlend.Rhino.UI;
 using Rhino;
 using Rhino.Commands;
 using Rhino.Display;
@@ -40,45 +42,10 @@ public sealed class FreeformCurveBlendCommand : Command
         if (CurveBlendSession.WasJustConfirmedByViewportKey())
             return Result.Cancel;
 
-        CurveAnchorRef side1Anchor;
-        CurveAnchorRef side2Anchor;
+        ActiveSessionManager.CancelActiveSession();
 
-        using (var previewConduit = new CurvePickPreviewConduit { Enabled = true })
+        var draftDef = new CurveBlendDefinition
         {
-            try
-            {
-                if (!TryPickCurveAnchor(doc, "Side 1", isSide1: true, ref _lastIsoDirection, out side1Anchor))
-                    return Result.Cancel;
-
-                previewConduit.SetSide1Preview(doc, side1Anchor);
-                doc.Views.Redraw();
-
-                if (!TryPickCurveAnchor(doc, "Side 2", isSide1: false, ref _lastIsoDirection, out side2Anchor))
-                    return Result.Cancel;
-            }
-            finally
-            {
-                previewConduit.Enabled = false;
-                doc.Objects.UnselectAll();
-                doc.Views.Redraw();
-            }
-        }
-
-        if (RhinoCurveEndpointSampler.TryEvaluateAnchorPoint(doc, side1Anchor, out Point3d p1) &&
-            RhinoCurveEndpointSampler.TryEvaluateAnchorPoint(doc, side2Anchor, out Point3d p2))
-        {
-            double tol = System.Math.Max(doc.ModelAbsoluteTolerance * 2.0, 1e-6);
-            if (p1.DistanceTo(p2) <= tol)
-            {
-                RhinoApp.WriteLine("FreeformCurveBlend: Side 1 and Side 2 blend points coincide; pick two distinct locations.");
-                return Result.Cancel;
-            }
-        }
-
-        var definition = new CurveBlendDefinition
-        {
-            Side1Anchor = side1Anchor,
-            Side2Anchor = side2Anchor,
             Parameters = new CurveBlendParameters
             {
                 Side1Continuity = ContinuityOrder.G2,
@@ -91,10 +58,105 @@ public sealed class FreeformCurveBlendCommand : Command
             CreateMetadata = true,
             CreateHistory = true
         };
+        FreeformBlendPlugin.Instance?.ApplyCurveUserPreferences(draftDef, assumeSurfaceCapable: true);
 
-        FreeformBlendPlugin.Instance?.ApplyCurveUserPreferences(definition);
-        CurveBlendSession.Start(doc, definition);
-        return Result.Success;
+        var dialog = new FreeformCurveBlendDialog(draftDef, isEditMode: false);
+        dialog.SetPreSelectionMode(true, "Step 1/2: Select Side 1 curve, edge, or Isoparm");
+
+        using var host = new PreSelectionHost(doc, dialog);
+
+        void OnParamsChanged(CurveBlendDefinition updated) => draftDef = updated;
+        void OnSliderDragging(CurveBlendDefinition updated) => draftDef = updated;
+        void OnResetDefaults()
+        {
+            draftDef = new CurveBlendDefinition();
+            dialog.SyncFromDefinition(draftDef);
+            dialog.UpdateAnchorCapabilities(side1HasSurface: true, side2HasSurface: true, supportsRebuild: true);
+        }
+        void OnCancel() => host.RequestCancel();
+
+        void DetachHandlers()
+        {
+            dialog.ParametersChanged -= OnParamsChanged;
+            dialog.SliderDragging -= OnSliderDragging;
+            dialog.ResetDefaultsRequested -= OnResetDefaults;
+            dialog.CancelRequested -= OnCancel;
+        }
+
+        dialog.ParametersChanged += OnParamsChanged;
+        dialog.SliderDragging += OnSliderDragging;
+        dialog.ResetDefaultsRequested += OnResetDefaults;
+        dialog.CancelRequested += OnCancel;
+
+        try
+        {
+            CurveAnchorRef side1Anchor;
+            CurveAnchorRef side2Anchor;
+
+            using (var previewConduit = new CurvePickPreviewConduit { Enabled = true })
+            {
+                try
+                {
+                    if (!TryPickCurveAnchor(doc, "Side 1", isSide1: true, ref _lastIsoDirection, out side1Anchor)
+                        || host.CancelledByDialog)
+                    {
+                        return Result.Cancel;
+                    }
+
+                    previewConduit.SetSide1Preview(doc, side1Anchor);
+                    doc.Views.Redraw();
+                    dialog.SetPreSelectionPrompt("Step 2/2: Select Side 2 curve, edge, or Isoparm");
+
+                    if (!TryPickCurveAnchor(doc, "Side 2", isSide1: false, ref _lastIsoDirection, out side2Anchor)
+                        || host.CancelledByDialog)
+                    {
+                        return Result.Cancel;
+                    }
+                }
+                finally
+                {
+                    previewConduit.Enabled = false;
+                    doc.Objects.UnselectAll();
+                    doc.Views.Redraw();
+                }
+            }
+
+            if (RhinoCurveEndpointSampler.TryEvaluateAnchorPoint(doc, side1Anchor, out Point3d p1) &&
+                RhinoCurveEndpointSampler.TryEvaluateAnchorPoint(doc, side2Anchor, out Point3d p2))
+            {
+                double tol = System.Math.Max(doc.ModelAbsoluteTolerance * 2.0, 1e-6);
+                if (p1.DistanceTo(p2) <= tol)
+                {
+                    RhinoApp.WriteLine("FreeformCurveBlend: Side 1 and Side 2 blend points coincide; pick two distinct locations.");
+                    return Result.Cancel;
+                }
+            }
+
+            var definition = dialog.GetCurrentDefinitionSnapshot();
+            definition.Side1Anchor = side1Anchor;
+            definition.Side2Anchor = side2Anchor;
+
+            var p = definition.Parameters;
+            definition.Parameters = p with
+            {
+                Side1Alignment = !side1Anchor.HasSurface && p.Side1Alignment == CurveAlignMode.SurfaceFlow
+                    ? CurveAlignMode.CurveFlow
+                    : p.Side1Alignment,
+                Side2Alignment = !side2Anchor.HasSurface && p.Side2Alignment == CurveAlignMode.SurfaceFlow
+                    ? CurveAlignMode.CurveFlow
+                    : p.Side2Alignment,
+                Rebuild = definition.SupportsRebuild && p.Rebuild
+            };
+
+            DetachHandlers();
+            host.MarkHandedOff();
+            CurveBlendSession.Start(doc, definition, existingDialog: dialog);
+            return Result.Success;
+        }
+        finally
+        {
+            DetachHandlers();
+        }
     }
 
     private static bool TryPickCurveAnchor(

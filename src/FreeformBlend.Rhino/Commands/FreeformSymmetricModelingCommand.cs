@@ -6,6 +6,7 @@ using FreeformBlend.Rhino.Geometry;
 using FreeformBlend.Rhino.Interaction;
 using FreeformBlend.Rhino.Persistence;
 using FreeformBlend.Rhino.Shared;
+using FreeformBlend.Rhino.UI;
 using Rhino;
 using Rhino.Commands;
 using Rhino.DocObjects;
@@ -68,25 +69,100 @@ public sealed class FreeformSymmetricModelingCommand : Command
             }
         }
 
-        // 2. If nothing usable was pre-selected, prompt for one or more curves / surfaces.
+        // 2. If nothing usable was pre-selected, open the panel immediately while prompting for objects.
         if (selectedIds.Count == 0)
         {
-            using var go = new GetObject();
-            go.SetCommandPrompt("Select open curves or single-face surfaces for Symmetric Modeling");
-            go.GeometryFilter = ObjectType.Curve | ObjectType.Surface | ObjectType.Brep;
-            go.SubObjectSelect = false;
-            go.EnablePreSelect(false, true);
-            go.DeselectAllBeforePostSelect = true;
+            var dialog = new FreeformSymmetricModelingDialog(def, hasAnySurface: true, isEditMode: false);
+            dialog.SetPreSelectionMode(true, "Select open curve(s) or single-face surface(s), Enter to continue");
 
-            GetResult res = go.GetMultiple(1, 0);
-            if (res != GetResult.Object || go.ObjectCount == 0)
-                return Result.Cancel;
+            using var host = new PreSelectionHost(doc, dialog);
 
-            for (int i = 0; i < go.ObjectCount; i++)
+            void OnOptionsChanged(SymmetricModelingParameters p, bool createHistory, bool showPlane, bool showHull, bool showGhost)
             {
-                using ObjRef objRef = go.Object(i);
-                if (objRef.ObjectId != Guid.Empty && seen.Add(objRef.ObjectId))
-                    selectedIds.Add(objRef.ObjectId);
+                def.Parameters = p;
+                def.CreateHistory = createHistory;
+                def.ShowSymmetryPlane = showPlane;
+                def.ShowControlHull = showHull;
+                def.ShowOriginalGhost = showGhost;
+            }
+            void OnFlipMasterSide()
+            {
+                var nextSide = def.Parameters.MasterSide == SymmetryMasterSide.Start
+                    ? SymmetryMasterSide.End
+                    : SymmetryMasterSide.Start;
+                def.Parameters = def.Parameters with { MasterSide = nextSide };
+                dialog.SyncFromState(def, null, canUndo: false, canRedo: false);
+                dialog.SetPreSelectionPrompt("Select open curve(s) or single-face surface(s), Enter to continue");
+            }
+            void OnReset()
+            {
+                def = new SymmetricModelingDefinition();
+                dialog.SyncFromState(def, null, canUndo: false, canRedo: false);
+                dialog.SetPreSelectionPrompt("Select open curve(s) or single-face surface(s), Enter to continue");
+            }
+            void OnCancel() => host.RequestCancel();
+
+            void DetachHandlers()
+            {
+                dialog.OptionsChanged -= OnOptionsChanged;
+                dialog.FlipMasterSideRequested -= OnFlipMasterSide;
+                dialog.ResetRequested -= OnReset;
+                dialog.RevertRequested -= OnCancel;
+            }
+
+            dialog.OptionsChanged += OnOptionsChanged;
+            dialog.FlipMasterSideRequested += OnFlipMasterSide;
+            dialog.ResetRequested += OnReset;
+            dialog.RevertRequested += OnCancel;
+
+            try
+            {
+                using var go = new GetObject();
+                go.SetCommandPrompt("Select open curves or single-face surfaces for Symmetric Modeling");
+                go.GeometryFilter = ObjectType.Curve | ObjectType.Surface | ObjectType.Brep;
+                go.SubObjectSelect = false;
+                go.EnablePreSelect(false, true);
+                go.DeselectAllBeforePostSelect = true;
+
+                GetResult res = go.GetMultiple(1, 0);
+                if (host.CancelledByDialog || res != GetResult.Object || go.ObjectCount == 0)
+                    return Result.Cancel;
+
+                for (int i = 0; i < go.ObjectCount; i++)
+                {
+                    using ObjRef objRef = go.Object(i);
+                    if (objRef.ObjectId != Guid.Empty && seen.Add(objRef.ObjectId))
+                        selectedIds.Add(objRef.ObjectId);
+                }
+
+                doc.Objects.UnselectAll();
+
+                var solveServicePicked = new SymmetricModelingSolveService();
+                try
+                {
+                    if (!solveServicePicked.InitializeTargets(doc, selectedIds, out string err))
+                    {
+                        RhinoApp.WriteLine($"FreeformSymmetricModeling: {err}");
+                        solveServicePicked.Dispose();
+                        return Result.Failure;
+                    }
+
+                    doc.Views.Redraw();
+                    DetachHandlers();
+                    host.MarkHandedOff();
+                    SymmetricModelingSession.Start(doc, def, solveServicePicked, isEditMode: false, existingDialog: dialog);
+                    return Result.Success;
+                }
+                catch (Exception ex)
+                {
+                    RhinoApp.WriteLine($"FreeformSymmetricModeling: {ex.Message}");
+                    solveServicePicked.Dispose();
+                    return Result.Failure;
+                }
+            }
+            finally
+            {
+                DetachHandlers();
             }
         }
 

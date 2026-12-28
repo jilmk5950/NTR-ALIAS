@@ -23,7 +23,63 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
     private const int BaseClientHeight = 588;
 
     private bool _suppressEvents;
+    private bool _preSelectionMode;
     private FilletDefinition _definition;
+
+    public bool IsPreSelectionMode => _preSelectionMode;
+
+    public void SetPreSelectionMode(bool active, string? prompt = null)
+    {
+        _preSelectionMode = active;
+        _commitBtn.Enabled = !active;
+        _undoBtn.Enabled = !active && _undoBtn.Enabled;
+        _redoBtn.Enabled = !active && _redoBtn.Enabled;
+        _addStationBtn.Enabled = !active;
+        _removeStationBtn.Enabled = !active;
+        _stationSelector.Enabled = !active;
+        _stationUNum.Enabled = !active;
+        _stationSizeNum.Enabled = !active;
+
+        if (active)
+        {
+            _statusLabel.TextColor = ControlWindowPrimitives.PreSelectionStatusColor;
+            _statusLabel.Text = prompt ?? "Select Set 1 (Pink) surface(s)";
+            _diagnosticsLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
+            _diagnosticsLabel.Text = ControlWindowPrimitives.PreSelectionHintText;
+        }
+        else
+        {
+            _statusLabel.TextColor = SystemColors.ControlText;
+            _diagnosticsLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
+            _addStationBtn.Enabled = true;
+            _removeStationBtn.Enabled = true;
+            _stationSelector.Enabled = true;
+            _stationUNum.Enabled = true;
+            _stationSizeNum.Enabled = true;
+        }
+    }
+
+    public void SetPreSelectionPrompt(string prompt)
+    {
+        if (!_preSelectionMode)
+            return;
+
+        _statusLabel.TextColor = ControlWindowPrimitives.PreSelectionStatusColor;
+        _statusLabel.Text = prompt;
+        _diagnosticsLabel.Text = ControlWindowPrimitives.PreSelectionHintText;
+    }
+
+    public void FlushPendingEdits()
+    {
+        FlushPendingStepperCommit(forceEmit: true);
+        SyncDefinitionFromControls();
+    }
+
+    public FilletDefinition GetCurrentDefinitionSnapshot()
+    {
+        FlushPendingEdits();
+        return _definition.Clone();
+    }
     private readonly SliderSettleGuard _sliderSettleGuard;
     private readonly UITimer _stepperCommitTimer;
     private bool _stepperTypingActive;
@@ -872,7 +928,7 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
             onUndo: () => UndoRequested?.Invoke(),
             onRedo: () => RedoRequested?.Invoke(),
             onCancel: () => CancelRequested?.Invoke(),
-            onConfirm: () => { FlushPendingStepperCommit(); CommitRequested?.Invoke(); },
+            onConfirm: () => { if (_preSelectionMode) return; FlushPendingStepperCommit(); CommitRequested?.Invoke(); },
             beforeInvoke: () => { _sliderSettleGuard.Stop(); _stepperCommitTimer.Stop(); });
 
         Closed += (_, _) =>

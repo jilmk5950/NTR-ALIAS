@@ -8,6 +8,7 @@ using FreeformBlend.Rhino.Geometry;
 using FreeformBlend.Rhino.Interaction;
 using FreeformBlend.Rhino.Persistence;
 using FreeformBlend.Rhino.Shared;
+using FreeformBlend.Rhino.UI;
 using Rhino;
 using Rhino.Commands;
 using Rhino.Display;
@@ -52,6 +53,83 @@ public sealed class FreeformAlignCommand : Command
         // Cancel any open modeless session before picking so temporary live preview objects are never pickable.
         ActiveSessionManager.CancelActiveSession();
 
+        var draftSurfDef = new AlignDefinition();
+        AlignEditSession.ApplyUserPreferences(draftSurfDef, masterHasSurface: true);
+        if (AlignVectorHelper.TryCaptureActiveViewDirection(doc, out Vec3 initViewDir))
+        {
+            draftSurfDef.Parameters = draftSurfDef.Parameters with
+            {
+                VectorSpec = draftSurfDef.Parameters.VectorSpec with { SavedViewDirection = initViewDir }
+            };
+        }
+
+        bool userEditedPartial = false;
+        var surfDialog = new FreeformAlignDialog(draftSurfDef, isEditMode: false);
+        surfDialog.SetPreSelectionMode(true, "Step 1/2: Select input surface edge or curve end");
+
+        using var host = new PreSelectionHost(doc, surfDialog);
+
+        void OnSurfParamsChanged(AlignDefinition updated)
+        {
+            if (updated.Parameters.Partial != draftSurfDef.Parameters.Partial)
+                userEditedPartial = true;
+            if (updated.Parameters.Continuity != draftSurfDef.Parameters.Continuity)
+                _lastContinuity = updated.Parameters.Continuity;
+            draftSurfDef = updated;
+        }
+        void OnSurfSliderDragging(AlignDefinition updated) => draftSurfDef = updated;
+        void OnSurfRefreshView()
+        {
+            if (AlignVectorHelper.TryCaptureActiveViewDirection(doc, out Vec3 v))
+            {
+                draftSurfDef.Parameters = draftSurfDef.Parameters with
+                {
+                    VectorSpec = draftSurfDef.Parameters.VectorSpec with { SavedViewDirection = v }
+                };
+                surfDialog.SyncFromDefinition(draftSurfDef, null, new Vector3d(v.X, v.Y, v.Z));
+            }
+        }
+        void OnSurfReset()
+        {
+            draftSurfDef = new AlignDefinition();
+            userEditedPartial = false;
+            surfDialog.SyncFromDefinition(draftSurfDef);
+        }
+        void OnCancel() => host.RequestCancel();
+
+        void DetachSurfHandlers()
+        {
+            surfDialog.ParametersChanged -= OnSurfParamsChanged;
+            surfDialog.SliderDragging -= OnSurfSliderDragging;
+            surfDialog.RefreshViewVectorRequested -= OnSurfRefreshView;
+            surfDialog.ResetRequested -= OnSurfReset;
+            surfDialog.RevertRequested -= OnCancel;
+        }
+
+        surfDialog.ParametersChanged += OnSurfParamsChanged;
+        surfDialog.SliderDragging += OnSurfSliderDragging;
+        surfDialog.RefreshViewVectorRequested += OnSurfRefreshView;
+        surfDialog.ResetRequested += OnSurfReset;
+        surfDialog.RevertRequested += OnCancel;
+
+        FreeformCurveAlignDialog? curveDialog = null;
+        CurveAlignDefinition? draftCurveDef = null;
+        Action<CurveAlignDefinition>? onCurveParamsChanged = null;
+        Action<CurveAlignDefinition>? onCurveSliderDragging = null;
+        Action? onCurveRefreshView = null;
+        Action? onCurveReset = null;
+
+        void DetachCurveHandlers()
+        {
+            if (curveDialog is null)
+                return;
+            if (onCurveParamsChanged is not null) curveDialog.ParametersChanged -= onCurveParamsChanged;
+            if (onCurveSliderDragging is not null) curveDialog.SliderDragging -= onCurveSliderDragging;
+            if (onCurveRefreshView is not null) curveDialog.RefreshViewVectorRequested -= onCurveRefreshView;
+            if (onCurveReset is not null) curveDialog.ResetRequested -= onCurveReset;
+            curveDialog.RevertRequested -= OnCancel;
+        }
+
         ObjRef? inputObjRef = null;
         AlignInputSurfaceInfo? validatedSurfaceInput = null;
         CurveAlignInputInfo? validatedCurveInput = null;
@@ -71,15 +149,75 @@ public sealed class FreeformAlignCommand : Command
                         out inputObjRef,
                         out validatedSurfaceInput,
                         out validatedCurveInput,
-                        out continuityChosenOnCommandLine))
+                        out continuityChosenOnCommandLine)
+                    || host.CancelledByDialog)
                 {
                     return Result.Cancel;
                 }
 
                 _continuityChosenLastRun = continuityChosenOnCommandLine;
+                draftSurfDef = surfDialog.GetCurrentDefinitionSnapshot();
 
                 if (validatedCurveInput is not null)
                 {
+                    DetachSurfHandlers();
+
+                    draftCurveDef = new CurveAlignDefinition();
+                    CurveAlignEditSession.ApplyUserPreferences(draftCurveDef);
+                    draftCurveDef.ShowControlPolygon = draftSurfDef.ShowControlPolygon;
+                    draftCurveDef.EnableProxyDisplay = draftSurfDef.EnableProxyDisplay;
+                    draftCurveDef.G2Metric = draftSurfDef.G2Metric;
+                    draftCurveDef.DragUpdate = draftSurfDef.DragUpdate;
+                    draftCurveDef.DragSensitivity = draftSurfDef.DragSensitivity;
+                    draftCurveDef.CreateHistory = draftSurfDef.CreateHistory;
+                    draftCurveDef.Parameters = draftCurveDef.Parameters with
+                    {
+                        Continuity = continuityChosenOnCommandLine ? _lastContinuity : draftSurfDef.Parameters.Continuity,
+                        LockPositionCv = draftSurfDef.Parameters.LockPositionRow,
+                        Blending = draftSurfDef.Parameters.Blending,
+                        ExtraCvs = draftSurfDef.Parameters.ExtraCvRows,
+                        BlendFactor = draftSurfDef.Parameters.BlendFactor,
+                        OppositeEndLock = draftSurfDef.Parameters.OppositeEdgeLock,
+                        ExplicitControl = draftSurfDef.Parameters.ExplicitControl,
+                        ModifyMode = draftSurfDef.Parameters.ModifyMode,
+                        ContinuityCheck = draftSurfDef.Parameters.ContinuityCheck,
+                        MakeNonRational = draftSurfDef.Parameters.MakeNonRational
+                    };
+
+                    curveDialog = new FreeformCurveAlignDialog(draftCurveDef, isEditMode: false);
+                    curveDialog.SetPreSelectionMode(true, "Step 2/2: Select master curve, edge, surface, or Isoparm");
+                    host.SwapDialog(curveDialog, preserveLocation: true);
+
+                    onCurveParamsChanged = updated =>
+                    {
+                        if (updated.Parameters.Continuity != draftCurveDef.Parameters.Continuity)
+                            _lastContinuity = updated.Parameters.Continuity;
+                        draftCurveDef = updated;
+                    };
+                    onCurveSliderDragging = updated => draftCurveDef = updated;
+                    onCurveRefreshView = () =>
+                    {
+                        if (AlignVectorHelper.TryCaptureActiveViewDirection(doc, out Vec3 v))
+                        {
+                            draftCurveDef.Parameters = draftCurveDef.Parameters with
+                            {
+                                VectorSpec = draftCurveDef.Parameters.VectorSpec with { SavedViewDirection = v }
+                            };
+                            curveDialog.SyncFromDefinition(draftCurveDef, new Vector3d(v.X, v.Y, v.Z));
+                        }
+                    };
+                    onCurveReset = () =>
+                    {
+                        draftCurveDef = new CurveAlignDefinition();
+                        curveDialog.SyncFromDefinition(draftCurveDef);
+                    };
+
+                    curveDialog.ParametersChanged += onCurveParamsChanged;
+                    curveDialog.SliderDragging += onCurveSliderDragging;
+                    curveDialog.RefreshViewVectorRequested += onCurveRefreshView;
+                    curveDialog.ResetRequested += onCurveReset;
+                    curveDialog.RevertRequested += OnCancel;
+
                     Point3d activeEndPt = validatedCurveInput.AlignAtEnd
                         ? validatedCurveInput.OriginalNurbs.PointAtEnd
                         : validatedCurveInput.OriginalNurbs.PointAtStart;
@@ -92,7 +230,8 @@ public sealed class FreeformAlignCommand : Command
                             ref _autoCosEnabled,
                             ref _lastIsoDirection,
                             out CurveAlignMasterSpec? curveMasterSpec,
-                            out CurveAlignDefinition? masterDefTemplate))
+                            out CurveAlignDefinition? masterDefTemplate)
+                        || host.CancelledByDialog)
                     {
                         return Result.Cancel;
                     }
@@ -101,12 +240,16 @@ public sealed class FreeformAlignCommand : Command
                     doc.Objects.UnselectAll();
                     doc.Views.Redraw();
 
-                    return LaunchCurveAlignSession(doc, inputObjRef!, curveMasterSpec!, masterDefTemplate!);
+                    draftCurveDef = curveDialog.GetCurrentDefinitionSnapshot();
+                    DetachCurveHandlers();
+                    host.MarkHandedOff();
+                    return LaunchCurveAlignSession(doc, inputObjRef!, curveMasterSpec!, masterDefTemplate!, draftCurveDef, curveDialog);
                 }
 
                 // Surface Align path (P0)
                 previewConduit.SetLockedInput(validatedSurfaceInput!.InputEdgeCurve);
                 doc.Views.Redraw();
+                surfDialog.SetPreSelectionPrompt("Step 2/2: Select master edge, curve, Isoparm, or Project surface");
 
                 if (!TryPickMasterTarget(
                         doc,
@@ -117,7 +260,8 @@ public sealed class FreeformAlignCommand : Command
                         ref _lastIsoDirection,
                         previewConduit,
                         out AlignMasterSpec? masterSpec,
-                        out List<AlignMasterRef> masterRefs))
+                        out List<AlignMasterRef> masterRefs)
+                    || host.CancelledByDialog)
                 {
                     return Result.Cancel;
                 }
@@ -126,7 +270,10 @@ public sealed class FreeformAlignCommand : Command
                 doc.Objects.UnselectAll();
                 doc.Views.Redraw();
 
-                return LaunchSurfaceAlignSession(doc, inputObjRef!, masterSpec!, masterRefs);
+                draftSurfDef = surfDialog.GetCurrentDefinitionSnapshot();
+                DetachSurfHandlers();
+                host.MarkHandedOff();
+                return LaunchSurfaceAlignSession(doc, inputObjRef!, masterSpec!, masterRefs, draftSurfDef, userEditedPartial, surfDialog);
             }
             finally
             {
@@ -137,6 +284,8 @@ public sealed class FreeformAlignCommand : Command
         }
         finally
         {
+            DetachSurfHandlers();
+            DetachCurveHandlers();
             validatedSurfaceInput?.Dispose();
             validatedCurveInput?.Dispose();
             inputObjRef?.Dispose();
@@ -147,7 +296,10 @@ public sealed class FreeformAlignCommand : Command
         RhinoDoc doc,
         ObjRef inputObjRef,
         AlignMasterSpec masterSpec,
-        List<AlignMasterRef> masterRefs)
+        List<AlignMasterRef> masterRefs,
+        AlignDefinition preConfig,
+        bool userEditedPartial,
+        FreeformAlignDialog existingDialog)
     {
         var solveService = new AlignSolveService();
         try
@@ -169,44 +321,35 @@ public sealed class FreeformAlignCommand : Command
             double suggEnd = masterCtx?.SuggestedPartialEnd ?? 1.0;
             bool suggestPartial = !isProjectedMaster && (suggStart > 1e-3 || suggEnd < 1.0 - 1e-3);
 
-            AlignVectorSpec initialVecSpec = new();
-            if (isProjectedMaster && AlignVectorHelper.TryCaptureActiveViewDirection(doc, out Vec3 viewDir))
-                initialVecSpec = new AlignVectorSpec(AlignVectorMode.View, default, false, viewDir);
-
-            var initialParams = new AlignParameters
+            AlignVectorSpec vecSpec = preConfig.Parameters.VectorSpec;
+            if (isProjectedMaster && vecSpec.SavedViewDirection.Length < 1e-6 &&
+                AlignVectorHelper.TryCaptureActiveViewDirection(doc, out Vec3 viewDir))
             {
-                Continuity = hasMasterSurface ? _lastContinuity : ContinuityOrder.G0,
-                AlignmentType = isProjectedMaster ? SurfaceAlignmentType.Project : SurfaceAlignmentType.Edge,
-                VectorSpec = initialVecSpec,
-                NoCos = false,
-                ExtendCos = true,
-                ExplicitControl = false,
-                ExplicitUDegree = null,
-                ExplicitVDegree = null,
-                ExplicitUSpans = null,
-                ExplicitVSpans = null,
-                Partial = suggestPartial,
-                PartialStart = suggStart,
-                PartialEnd = suggEnd
+                vecSpec = vecSpec with { Mode = AlignVectorMode.View, SavedViewDirection = viewDir };
+            }
+
+            var definition = preConfig.Clone();
+            definition.InputObjectId = inputInfo.ObjectId;
+            definition.InputEdgeIndex = inputInfo.EdgeIndex;
+            definition.InputFaceIndex = inputInfo.FaceIndex;
+            definition.InputSide = inputInfo.BoundarySide;
+            definition.MasterSegments = masterRefs;
+            definition.BaseSurfaceSnapshot = AlignDefinition.CloneSurfaceData(baseSrf);
+
+            var p = definition.Parameters;
+            definition.Parameters = p with
+            {
+                Continuity = hasMasterSurface
+                    ? (_continuityChosenLastRun ? _lastContinuity : p.Continuity)
+                    : ContinuityOrder.G0,
+                AlignmentType = isProjectedMaster ? SurfaceAlignmentType.Project : p.AlignmentType,
+                VectorSpec = vecSpec,
+                Partial = userEditedPartial ? p.Partial : suggestPartial,
+                PartialStart = userEditedPartial ? p.PartialStart : suggStart,
+                PartialEnd = userEditedPartial ? p.PartialEnd : suggEnd
             };
 
-            var definition = new AlignDefinition
-            {
-                InputObjectId = inputInfo.ObjectId,
-                InputEdgeIndex = inputInfo.EdgeIndex,
-                InputFaceIndex = inputInfo.FaceIndex,
-                InputSide = inputInfo.BoundarySide,
-                MasterSegments = masterRefs,
-                Parameters = initialParams,
-                BaseSurfaceSnapshot = AlignDefinition.CloneSurfaceData(baseSrf)
-            };
-
-            AlignEditSession.ApplyUserPreferences(definition, hasMasterSurface);
-            // Honor explicit command-line Continuity option if toggled during this invocation.
-            if (hasMasterSurface && _continuityChosenLastRun)
-                definition.Parameters = definition.Parameters with { Continuity = _lastContinuity };
-
-            AlignEditSession.Start(doc, definition, solveService);
+            AlignEditSession.Start(doc, definition, solveService, existingDialog: existingDialog);
             return Result.Success;
         }
         catch (Exception ex)
@@ -221,7 +364,9 @@ public sealed class FreeformAlignCommand : Command
         RhinoDoc doc,
         ObjRef inputObjRef,
         CurveAlignMasterSpec masterSpec,
-        CurveAlignDefinition masterDefTemplate)
+        CurveAlignDefinition masterDefTemplate,
+        CurveAlignDefinition preConfig,
+        FreeformCurveAlignDialog existingDialog)
     {
         var solveService = new CurveAlignSolveService();
         try
@@ -241,22 +386,20 @@ public sealed class FreeformAlignCommand : Command
             definition.AlignAtEnd = inputInfo.AlignAtEnd;
             definition.MasterKind = masterCtx.Kind;
             definition.BaseCurveSnapshot = CurveAlignDefinition.CloneCurveData(inputInfo.CoreCurve);
-            definition.Parameters = new CurveAlignParameters
+            definition.ShowControlPolygon = preConfig.ShowControlPolygon;
+            definition.EnableProxyDisplay = preConfig.EnableProxyDisplay;
+            definition.G2Metric = preConfig.G2Metric;
+            definition.DragUpdate = preConfig.DragUpdate;
+            definition.DragSensitivity = preConfig.DragSensitivity;
+            definition.CreateHistory = preConfig.CreateHistory;
+            definition.Parameters = preConfig.Parameters with
             {
-                Continuity = _lastContinuity,
-                ExplicitControl = false,
-                ExplicitDegree = null,
-                ExplicitSpans = null,
                 AttachPoint = masterCtx.SuggestedAttachPoint,
                 SurfaceAttachU = masterCtx.SuggestedSurfaceU,
                 SurfaceAttachV = masterCtx.SuggestedSurfaceV
             };
 
-            CurveAlignEditSession.ApplyUserPreferences(definition);
-            if (_continuityChosenLastRun)
-                definition.Parameters = definition.Parameters with { Continuity = _lastContinuity };
-
-            CurveAlignEditSession.Start(doc, definition, solveService);
+            CurveAlignEditSession.Start(doc, definition, solveService, existingDialog: existingDialog);
             return Result.Success;
         }
         catch (Exception ex)

@@ -82,7 +82,7 @@ public sealed class BlendEditSession : IInteractiveToolSession, IDisposable
         return false;
     }
 
-    private BlendEditSession(RhinoDoc doc, BlendDefinition initialDefinition, Guid existingBlendId)
+    private BlendEditSession(RhinoDoc doc, BlendDefinition initialDefinition, Guid existingBlendId, FreeformBlendDialog? existingDialog = null)
     {
         _doc = doc;
         _existingBlendId = existingBlendId;
@@ -124,7 +124,16 @@ public sealed class BlendEditSession : IInteractiveToolSession, IDisposable
             () => _activePreTrimParents,
             OnViewportHandleDragStarted);
 
-        _dialog = new FreeformBlendDialog(_definition, isEditMode: existingBlendId != Guid.Empty);
+        if (existingDialog is not null)
+        {
+            _dialog = existingDialog;
+            _dialog.SetPreSelectionMode(false);
+            _dialog.SyncFromDefinition(_definition);
+        }
+        else
+        {
+            _dialog = new FreeformBlendDialog(_definition, isEditMode: existingBlendId != Guid.Empty);
+        }
         _dialog.ParametersChanged += OnDialogParametersChanged;
         _dialog.SliderDragging += OnDialogSliderDragging;
         _dialog.SliderDragCompleted += OnViewportHandleDragEnded;
@@ -147,12 +156,12 @@ public sealed class BlendEditSession : IInteractiveToolSession, IDisposable
     void IInteractiveToolSession.NotifyParentsChanged(uint docSerial, IReadOnlyCollection<Guid> changedIds) =>
         NotifyParentsChanged(docSerial, changedIds);
 
-    public static void Start(RhinoDoc doc, BlendDefinition initialDefinition, Guid existingBlendId = default)
+    public static void Start(RhinoDoc doc, BlendDefinition initialDefinition, Guid existingBlendId = default, FreeformBlendDialog? existingDialog = null)
     {
         ActiveSessionManager.CancelActiveSession();
         _activeSession?.CancelAndClose();
 
-        var session = new BlendEditSession(doc, initialDefinition, existingBlendId);
+        var session = new BlendEditSession(doc, initialDefinition, existingBlendId, existingDialog);
         _activeSession = session;
         ActiveSessionManager.RegisterActive(session);
         session.Begin();
@@ -206,7 +215,8 @@ public sealed class BlendEditSession : IInteractiveToolSession, IDisposable
         RhinoApp.EscapeKeyPressed += OnRhinoEscapeKeyPressed;
         PushHistorySnapshot(_definition);
         Recompute();
-        _dialog.Show();
+        if (!_dialog.Visible)
+            _dialog.Show();
     }
 
     private void OnRhinoEscapeKeyPressed(object? sender, EventArgs e)

@@ -23,8 +23,54 @@ public sealed class FreeformSymmetricModelingDialog : AliasControlFormBase
     private const int BaseClientHeight = 340;
 
     private readonly bool _isEditMode;
-    private readonly bool _hasAnySurface;
+    private bool _hasAnySurface;
     private bool _suppressEvents;
+    private bool _preSelectionMode;
+
+    public bool IsPreSelectionMode => _preSelectionMode;
+
+    public void SetPreSelectionMode(bool active, string? prompt = null)
+    {
+        _preSelectionMode = active;
+        _applyBtn.Enabled = !active;
+        _undoBtn.Enabled = !active && _undoBtn.Enabled;
+        _redoBtn.Enabled = !active && _redoBtn.Enabled;
+        _twoPointsBtn.Enabled = !active;
+        _threePointsBtn.Enabled = !active;
+        _pickPlaneBtn.Enabled = !active;
+
+        if (active)
+        {
+            _statusLabel.TextColor = ControlWindowPrimitives.PreSelectionStatusColor;
+            _statusLabel.Text = prompt ?? "Select open curve(s) or single-face surface(s), Enter to continue";
+            _diagnosticsLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
+            _diagnosticsLabel.Text = ControlWindowPrimitives.PreSelectionHintText;
+        }
+        else
+        {
+            _statusLabel.TextColor = SystemColors.ControlText;
+            _diagnosticsLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
+            _twoPointsBtn.Enabled = true;
+            _threePointsBtn.Enabled = true;
+            _pickPlaneBtn.Enabled = true;
+        }
+    }
+
+    public void SetPreSelectionPrompt(string prompt)
+    {
+        if (!_preSelectionMode)
+            return;
+
+        _statusLabel.TextColor = ControlWindowPrimitives.PreSelectionStatusColor;
+        _statusLabel.Text = prompt;
+        _diagnosticsLabel.Text = ControlWindowPrimitives.PreSelectionHintText;
+    }
+
+    public void UpdateHasAnySurface(bool hasAnySurface)
+    {
+        _hasAnySurface = hasAnySurface;
+        _surfaceAxisRow.Visible = hasAnySurface;
+    }
 
     private readonly DropDown _planeModeDrop = ControlWindowPrimitives.CreateCompactDropDown(
         "World XZ (Y=0)",
@@ -351,7 +397,7 @@ public sealed class FreeformSymmetricModelingDialog : AliasControlFormBase
             onUndo: () => UndoRequested?.Invoke(),
             onRedo: () => RedoRequested?.Invoke(),
             onCancel: () => RevertRequested?.Invoke(),
-            onConfirm: () => ApplyRequested?.Invoke());
+            onConfirm: () => { if (!_preSelectionMode) ApplyRequested?.Invoke(); });
     }
 
     private void EmitOptionsChanged()

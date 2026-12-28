@@ -1,10 +1,13 @@
 using System;
 using System.Collections.Generic;
+using FreeformBlend.Core.Align;
 using FreeformBlend.Core.Draft;
+using FreeformBlend.Core.Math;
 using FreeformBlend.Rhino.Geometry;
 using FreeformBlend.Rhino.Interaction;
 using FreeformBlend.Rhino.Persistence;
 using FreeformBlend.Rhino.Shared;
+using FreeformBlend.Rhino.UI;
 using Rhino;
 using Rhino.Commands;
 using Rhino.DocObjects;
@@ -45,62 +48,128 @@ public sealed class FreeformDraftCommand : Command
 
         ActiveSessionManager.CancelActiveSession();
 
-        List<BoundarySegmentRef> pickedSegments;
-        bool forcePickSupport;
-
-        using (var conduit = new MultiBoundaryPreviewConduit { Enabled = true })
-        {
-            try
-            {
-                if (!TryPickDraftInput(doc, conduit, out pickedSegments, out forcePickSupport))
-                    return Result.Cancel;
-
-                pickedSegments = CosSupportResolver.ResolveCosSupportsInteractive(
-                    doc,
-                    pickedSegments,
-                    "Draft Input",
-                    _autoCos,
-                    forcePickSupport,
-                    out int cosCount);
-
-                if (cosCount > 0)
-                    RhinoApp.WriteLine($"FreeformDraft: Detected {cosCount} Curve-on-Surface (COS) segment(s).");
-            }
-            finally
-            {
-                conduit.Enabled = false;
-                doc.Objects.UnselectAll();
-                doc.Views.Redraw();
-            }
-        }
-
-        if (!DraftChainResolver.TryResolve(doc, pickedSegments, out var resolved, out string? error) || resolved is null)
-        {
-            RhinoApp.WriteLine($"FreeformDraft: {error ?? "Unable to resolve input curve chain."}");
-            return Result.Failure;
-        }
-
-        var definition = new DraftDefinition
+        var draftDef = new DraftDefinition
         {
             GroupFeatureId = Guid.NewGuid(),
-            InputSegments = pickedSegments,
-            IsClosedLoop = resolved.IsClosedLoop,
             Parameters = new DraftParameters
             {
                 Type = DraftType.Draft
             }
         };
+        FreeformBlendPlugin.Instance?.ApplyDraftUserPreferences(draftDef, allHaveSupportSurface: true);
+        if (draftDef.Parameters.PullVector.Mode == AlignVectorMode.View &&
+            AlignVectorHelper.TryCaptureActiveViewDirection(doc, out Vec3 viewDir))
+        {
+            draftDef.Parameters = draftDef.Parameters with
+            {
+                PullVector = draftDef.Parameters.PullVector with { SavedViewDirection = viewDir }
+            };
+        }
 
-        FreeformBlendPlugin.Instance?.ApplyDraftUserPreferences(definition, resolved.AllHaveSupportSurface);
-        if (!resolved.AllHaveSupportSurface && definition.Parameters.Type == DraftType.Normal)
-            definition.Parameters = definition.Parameters with { Type = DraftType.Draft };
+        var dialog = new FreeformDraftDialog(draftDef, allHaveSupportSurface: true, isEditMode: false);
+        dialog.SetPreSelectionMode(true, "Select edge(s) or curve(s) for Multi-Surface Draft");
 
-        DraftEditSession.Start(
-            doc,
-            definition,
-            existingMemberIds: null,
-            allHaveSupportSurface: resolved.AllHaveSupportSurface);
-        return Result.Success;
+        using var host = new PreSelectionHost(doc, dialog);
+
+        void OnParamsChanged(DraftDefinition updated) => draftDef = updated;
+        void OnSliderDragging(DraftDefinition updated) => draftDef = updated;
+        void OnRefreshView()
+        {
+            if (AlignVectorHelper.TryCaptureActiveViewDirection(doc, out Vec3 v))
+            {
+                draftDef.Parameters = draftDef.Parameters with
+                {
+                    PullVector = draftDef.Parameters.PullVector with { SavedViewDirection = v }
+                };
+                dialog.SyncFromDefinition(draftDef, allHaveSupportSurface: true, resolvedPullVector: new Vector3d(v.X, v.Y, v.Z));
+            }
+        }
+        void OnReset()
+        {
+            draftDef = new DraftDefinition { GroupFeatureId = Guid.NewGuid() };
+            dialog.SyncFromDefinition(draftDef, allHaveSupportSurface: true);
+        }
+        void OnCancel() => host.RequestCancel();
+
+        void DetachHandlers()
+        {
+            dialog.ParametersChanged -= OnParamsChanged;
+            dialog.SliderDragging -= OnSliderDragging;
+            dialog.RefreshViewRequested -= OnRefreshView;
+            dialog.ResetRequested -= OnReset;
+            dialog.CancelRequested -= OnCancel;
+        }
+
+        dialog.ParametersChanged += OnParamsChanged;
+        dialog.SliderDragging += OnSliderDragging;
+        dialog.RefreshViewRequested += OnRefreshView;
+        dialog.ResetRequested += OnReset;
+        dialog.CancelRequested += OnCancel;
+
+        try
+        {
+            List<BoundarySegmentRef> pickedSegments;
+            bool forcePickSupport;
+
+            using (var conduit = new MultiBoundaryPreviewConduit { Enabled = true })
+            {
+                try
+                {
+                    if (!TryPickDraftInput(doc, conduit, out pickedSegments, out forcePickSupport)
+                        || host.CancelledByDialog)
+                    {
+                        return Result.Cancel;
+                    }
+
+                    pickedSegments = CosSupportResolver.ResolveCosSupportsInteractive(
+                        doc,
+                        pickedSegments,
+                        "Draft Input",
+                        _autoCos,
+                        forcePickSupport,
+                        out int cosCount);
+
+                    if (host.CancelledByDialog)
+                        return Result.Cancel;
+
+                    if (cosCount > 0)
+                        RhinoApp.WriteLine($"FreeformDraft: Detected {cosCount} Curve-on-Surface (COS) segment(s).");
+                }
+                finally
+                {
+                    conduit.Enabled = false;
+                    doc.Objects.UnselectAll();
+                    doc.Views.Redraw();
+                }
+            }
+
+            if (!DraftChainResolver.TryResolve(doc, pickedSegments, out var resolved, out string? error) || resolved is null)
+            {
+                RhinoApp.WriteLine($"FreeformDraft: {error ?? "Unable to resolve input curve chain."}");
+                return Result.Failure;
+            }
+
+            var definition = dialog.GetCurrentDefinitionSnapshot();
+            definition.GroupFeatureId = Guid.NewGuid();
+            definition.InputSegments = pickedSegments;
+            definition.IsClosedLoop = resolved.IsClosedLoop;
+            if (!resolved.AllHaveSupportSurface && definition.Parameters.Type == DraftType.Normal)
+                definition.Parameters = definition.Parameters with { Type = DraftType.Draft };
+
+            DetachHandlers();
+            host.MarkHandedOff();
+            DraftEditSession.Start(
+                doc,
+                definition,
+                existingMemberIds: null,
+                allHaveSupportSurface: resolved.AllHaveSupportSurface,
+                existingDialog: dialog);
+            return Result.Success;
+        }
+        finally
+        {
+            DetachHandlers();
+        }
     }
 
     private bool TryPickDraftInput(

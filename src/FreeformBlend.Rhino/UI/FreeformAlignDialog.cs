@@ -39,7 +39,60 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
     }
 
     private bool _suppressEvents;
+    private bool _preSelectionMode;
     private bool _masterHasSurface;
+
+    public bool IsPreSelectionMode => _preSelectionMode;
+
+    public void SetPreSelectionMode(bool active, string? prompt = null)
+    {
+        _preSelectionMode = active;
+        _applyBtn.Enabled = !active;
+        _undoBtn.Enabled = !active && _undoBtn.Enabled;
+        _redoBtn.Enabled = !active && _redoBtn.Enabled;
+        _vectorPanel.SetPickEnabled(!active);
+        _customCvCheck.Enabled = !active;
+        _customSmoothBtn.Enabled = !active;
+        _customResetBtn.Enabled = !active;
+
+        if (active)
+        {
+            _masterHasSurface = true;
+            _statusLabel.TextColor = ControlWindowPrimitives.PreSelectionStatusColor;
+            _statusLabel.Text = prompt ?? "Step 1/2: Select input surface edge or curve end";
+            _diagnosticsLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
+            _diagnosticsLabel.Text = ControlWindowPrimitives.PreSelectionHintText;
+        }
+        else
+        {
+            _statusLabel.TextColor = SystemColors.ControlText;
+            _diagnosticsLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
+            _customCvCheck.Enabled = true;
+            _customSmoothBtn.Enabled = true;
+            _customResetBtn.Enabled = true;
+        }
+    }
+
+    public void SetPreSelectionPrompt(string prompt)
+    {
+        if (!_preSelectionMode)
+            return;
+
+        _statusLabel.TextColor = ControlWindowPrimitives.PreSelectionStatusColor;
+        _statusLabel.Text = prompt;
+        _diagnosticsLabel.Text = ControlWindowPrimitives.PreSelectionHintText;
+    }
+
+    public void UpdateMasterHasSurface(bool masterHasSurface)
+    {
+        _masterHasSurface = masterHasSurface;
+    }
+
+    public AlignDefinition GetCurrentDefinitionSnapshot()
+    {
+        SyncDefinitionFromControls();
+        return _definition.Clone();
+    }
     private bool _hasBaseArmLengths;
     private bool _isDraggingScaleSlider;
     private AlignBaseArmLengths _baseArmLengths = new(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0);
@@ -909,7 +962,7 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
             onUndo: () => UndoRequested?.Invoke(),
             onRedo: () => RedoRequested?.Invoke(),
             onCancel: () => RevertRequested?.Invoke(),
-            onConfirm: () => ApplyRequested?.Invoke(),
+            onConfirm: () => { if (!_preSelectionMode) ApplyRequested?.Invoke(); },
             beforeInvoke: () => _sliderSettleGuard.Stop());
 
         Closed += (_, _) => _sliderSettleGuard.Dispose();

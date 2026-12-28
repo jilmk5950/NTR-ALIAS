@@ -286,6 +286,16 @@ public sealed class VectorOptionsPanel : StackLayout
         _suppressEvents = false;
     }
 
+    public void SetPickEnabled(bool enabled)
+    {
+        _pickBtn.Enabled = enabled;
+        _pickBtn.ToolTip = enabled
+            ? "Pick two points in the viewport to define a custom projection vector"
+            : "Pick vector is available after selecting objects";
+        if (_extraActionButton is not null)
+            _extraActionButton.Enabled = enabled;
+    }
+
     public void UpdateResolvedReadout(Vector3d? resolvedDir)
     {
         if (resolvedDir is { IsValid: true } v && v.Length > 1e-6)

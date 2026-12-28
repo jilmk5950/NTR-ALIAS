@@ -102,7 +102,8 @@ public sealed class CurveFilletEditSession : IInteractiveToolSession, IDisposabl
     private CurveFilletEditSession(
         RhinoDoc doc,
         CurveFilletDefinition initialDefinition,
-        Guid existingFilletId)
+        Guid existingFilletId,
+        FreeformCurveFilletDialog? existingDialog = null)
     {
         _doc = doc;
         _existingFilletId = existingFilletId;
@@ -133,7 +134,16 @@ public sealed class CurveFilletEditSession : IInteractiveToolSession, IDisposabl
             () => _doc.Views.Redraw(),
             OnInlineSizeEditRequested);
 
-        _dialog = new FreeformCurveFilletDialog(_definition, isEditMode: existingFilletId != Guid.Empty);
+        if (existingDialog is not null)
+        {
+            _dialog = existingDialog;
+            _dialog.SetPreSelectionMode(false);
+            _dialog.SyncFromDefinition(_definition);
+        }
+        else
+        {
+            _dialog = new FreeformCurveFilletDialog(_definition, isEditMode: existingFilletId != Guid.Empty);
+        }
         _dialog.ParametersChanged += OnDialogParametersChanged;
         _dialog.SliderDragging += OnDialogSliderDragging;
         _dialog.SliderDragCompleted += OnDragCompleted;
@@ -187,14 +197,15 @@ public sealed class CurveFilletEditSession : IInteractiveToolSession, IDisposabl
     public static void Start(
         RhinoDoc doc,
         CurveFilletDefinition initialDefinition,
-        Guid existingFilletId = default)
+        Guid existingFilletId = default,
+        FreeformCurveFilletDialog? existingDialog = null)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(initialDefinition);
 
         ActiveSessionManager.CancelActiveSession();
 
-        var session = new CurveFilletEditSession(doc, initialDefinition, existingFilletId);
+        var session = new CurveFilletEditSession(doc, initialDefinition, existingFilletId, existingDialog);
         ActiveSessionManager.RegisterActive(session);
         CurveFilletHistoryHandler.ActiveEditedFilletId = existingFilletId;
         session.Begin();
@@ -215,7 +226,8 @@ public sealed class CurveFilletEditSession : IInteractiveToolSession, IDisposabl
         _undoStack.Reset(_definition);
         UpdateUndoRedoButtons();
         Recompute(syncLiveDocument: true);
-        _dialog.Show();
+        if (!_dialog.Visible)
+            _dialog.Show();
     }
 
     private void OnRhinoEscapeKeyPressed(object? sender, EventArgs e)

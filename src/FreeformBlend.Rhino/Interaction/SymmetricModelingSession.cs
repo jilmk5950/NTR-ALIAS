@@ -54,7 +54,8 @@ public sealed class SymmetricModelingSession : IInteractiveToolSession, IDisposa
         RhinoDoc doc,
         SymmetricModelingDefinition initialDefinition,
         SymmetricModelingSolveService solveService,
-        bool isEditMode)
+        bool isEditMode,
+        FreeformSymmetricModelingDialog? existingDialog = null)
     {
         _doc = doc;
         _isEditMode = isEditMode;
@@ -81,10 +82,19 @@ public sealed class SymmetricModelingSession : IInteractiveToolSession, IDisposa
             OnFlipMasterSideRequested,
             () => _doc.Views.Redraw());
 
-        _dialog = new FreeformSymmetricModelingDialog(
-            _definition,
-            hasAnySurface: _solveService.HasAnySurface,
-            isEditMode: _isEditMode);
+        if (existingDialog is not null)
+        {
+            _dialog = existingDialog;
+            _dialog.SetPreSelectionMode(false);
+            _dialog.UpdateHasAnySurface(_solveService.HasAnySurface);
+        }
+        else
+        {
+            _dialog = new FreeformSymmetricModelingDialog(
+                _definition,
+                hasAnySurface: _solveService.HasAnySurface,
+                isEditMode: _isEditMode);
+        }
 
         _dialog.OptionsChanged += OnDialogOptionsChanged;
         _dialog.PickTwoPointsRequested += OnPickTwoPointsRequested;
@@ -134,7 +144,8 @@ public sealed class SymmetricModelingSession : IInteractiveToolSession, IDisposa
         RhinoDoc doc,
         SymmetricModelingDefinition initialDefinition,
         SymmetricModelingSolveService solveService,
-        bool isEditMode = false)
+        bool isEditMode = false,
+        FreeformSymmetricModelingDialog? existingDialog = null)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(initialDefinition);
@@ -142,7 +153,7 @@ public sealed class SymmetricModelingSession : IInteractiveToolSession, IDisposa
 
         ActiveSessionManager.CancelActiveSession();
 
-        var session = new SymmetricModelingSession(doc, initialDefinition, solveService, isEditMode);
+        var session = new SymmetricModelingSession(doc, initialDefinition, solveService, isEditMode, existingDialog);
         ActiveSessionManager.RegisterActive(session);
         session.Begin();
     }
@@ -162,7 +173,8 @@ public sealed class SymmetricModelingSession : IInteractiveToolSession, IDisposa
         Recompute();
         PushUndoSnapshot();
         _dialog.SyncFromState(_definition, _currentOutput, _undoStack.CanUndo, _undoStack.CanRedo);
-        _dialog.Show();
+        if (!_dialog.Visible)
+            _dialog.Show();
     }
 
     private void Recompute()

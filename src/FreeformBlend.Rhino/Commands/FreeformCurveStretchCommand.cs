@@ -3,6 +3,7 @@ using FreeformBlend.Core.Stretch;
 using FreeformBlend.Rhino.Geometry;
 using FreeformBlend.Rhino.Interaction;
 using FreeformBlend.Rhino.Shared;
+using FreeformBlend.Rhino.UI;
 using Rhino;
 using Rhino.Commands;
 using Rhino.DocObjects;
@@ -39,36 +40,121 @@ public sealed class FreeformCurveStretchCommand : Command
         // Cancel any open modeless session before picking so temporary live preview objects are never pickable.
         ActiveSessionManager.CancelActiveSession();
 
-        if (!TryPickOpenCurve(doc, out ObjRef? pickedRef) || pickedRef is null)
-            return Result.Cancel;
+        CurveStretchPreferences prefs =
+            FreeformBlendPlugin.Instance?.ReadCurveStretchPreferences()
+            ?? CurveStretchPreferences.Default;
 
-        var solveService = new CurveStretchSolveService();
+        if (TryCollectPreSelectedOpenCurve(doc, out ObjRef? preSelectedRef) && preSelectedRef is not null)
+        {
+            var preSolve = new CurveStretchSolveService();
+            try
+            {
+                if (!preSolve.Initialize(doc, preSelectedRef, out string initErr))
+                {
+                    RhinoApp.WriteLine($"FreeformCurveStretch: {initErr}");
+                    preSolve.Dispose();
+                    return Result.Failure;
+                }
+
+                CurveStretchEditSession.Start(doc, preSolve, prefs);
+                return Result.Success;
+            }
+            catch (Exception ex)
+            {
+                RhinoApp.WriteLine($"FreeformCurveStretch: {ex.Message}");
+                preSolve.Dispose();
+                return Result.Failure;
+            }
+            finally
+            {
+                preSelectedRef.Dispose();
+            }
+        }
+
+        var placeholderState = new CurveStretchState
+        {
+            ParameterMode = prefs.ParameterMode
+        };
+        var dialog = new FreeformCurveStretchDialog(placeholderState, prefs, maxHandles: 2);
+        dialog.SetPreSelectionMode(true, "Select an open curve to stretch");
+
+        using var host = new PreSelectionHost(doc, dialog);
+
+        void OnParamModeChanged(CurveStretchParameterMode m) => prefs = prefs with { ParameterMode = m };
+        void OnDisplayOptionsChanged(CurveStretchPreferences p) => prefs = p;
+        void OnReset()
+        {
+            prefs = CurveStretchPreferences.Default;
+            placeholderState = new CurveStretchState { ParameterMode = prefs.ParameterMode };
+            dialog.SyncState(placeholderState, prefs, maxHandles: 2, output: null, canUndo: false, canRedo: false);
+            dialog.SetPreSelectionPrompt("Select an open curve to stretch");
+        }
+        void OnCancel() => host.RequestCancel();
+
+        void DetachHandlers()
+        {
+            dialog.ParameterModeChanged -= OnParamModeChanged;
+            dialog.DisplayOptionsChanged -= OnDisplayOptionsChanged;
+            dialog.ResetRequested -= OnReset;
+            dialog.CancelRequested -= OnCancel;
+        }
+
+        dialog.ParameterModeChanged += OnParamModeChanged;
+        dialog.DisplayOptionsChanged += OnDisplayOptionsChanged;
+        dialog.ResetRequested += OnReset;
+        dialog.CancelRequested += OnCancel;
+
         try
         {
-            if (!solveService.Initialize(doc, pickedRef, out string initErr))
+            if (!TryPickOpenCurve(doc, out ObjRef? pickedRef) || pickedRef is null || host.CancelledByDialog)
+                return Result.Cancel;
+
+            var solveService = new CurveStretchSolveService();
+            try
             {
-                RhinoApp.WriteLine($"FreeformCurveStretch: {initErr}");
+                if (!solveService.Initialize(doc, pickedRef, out string initErr))
+                {
+                    RhinoApp.WriteLine($"FreeformCurveStretch: {initErr}");
+                    solveService.Dispose();
+                    return Result.Failure;
+                }
+
+                DetachHandlers();
+                host.MarkHandedOff();
+                CurveStretchEditSession.Start(doc, solveService, prefs, existingDialog: dialog);
+                return Result.Success;
+            }
+            catch (Exception ex)
+            {
+                RhinoApp.WriteLine($"FreeformCurveStretch: {ex.Message}");
                 solveService.Dispose();
                 return Result.Failure;
             }
-
-            CurveStretchPreferences prefs =
-                FreeformBlendPlugin.Instance?.ReadCurveStretchPreferences()
-                ?? CurveStretchPreferences.Default;
-
-            CurveStretchEditSession.Start(doc, solveService, prefs);
-            return Result.Success;
-        }
-        catch (Exception ex)
-        {
-            RhinoApp.WriteLine($"FreeformCurveStretch: {ex.Message}");
-            solveService.Dispose();
-            return Result.Failure;
+            finally
+            {
+                pickedRef.Dispose();
+            }
         }
         finally
         {
-            pickedRef.Dispose();
+            DetachHandlers();
         }
+    }
+
+    private static bool TryCollectPreSelectedOpenCurve(RhinoDoc doc, out ObjRef? pickedRef)
+    {
+        pickedRef = null;
+        foreach (var rhObj in doc.Objects.GetSelectedObjects(includeLights: false, includeGrips: false))
+        {
+            if (rhObj?.Geometry is Curve crv && crv.IsValid && !crv.IsClosed && !crv.IsPeriodic && rhObj.Id != Guid.Empty)
+            {
+                pickedRef = new ObjRef(doc, rhObj.Id);
+                doc.Objects.UnselectAll();
+                doc.Views.Redraw();
+                return true;
+            }
+        }
+        return false;
     }
 
     private static bool TryPickOpenCurve(RhinoDoc doc, out ObjRef? pickedRef)

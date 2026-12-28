@@ -23,7 +23,50 @@ public sealed class FreeformExtendDialog : AliasControlFormBase
     private const double StepperMaxPct = 1000.0;
 
     private bool _suppressEvents;
+    private bool _preSelectionMode;
     private bool _isMultiTarget;
+
+    public bool IsPreSelectionMode => _preSelectionMode;
+
+    public void SetPreSelectionMode(bool active, string? prompt = null)
+    {
+        _preSelectionMode = active;
+        _goBtn.Enabled = !active;
+        _undoBtn.Enabled = !active && _undoBtn.Enabled;
+        _redoBtn.Enabled = !active && _redoBtn.Enabled;
+
+        if (active)
+        {
+            _statusLabel.TextColor = ControlWindowPrimitives.PreSelectionStatusColor;
+            _statusLabel.Text = prompt ?? "Select natural untrimmed surface edge to extend";
+            _diagnosticsLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
+            _diagnosticsLabel.Text = ControlWindowPrimitives.PreSelectionHintText;
+            _continuityLabel.Visible = false;
+        }
+        else
+        {
+            _statusLabel.TextColor = SystemColors.ControlText;
+            _diagnosticsLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
+        }
+    }
+
+    public void SetPreSelectionPrompt(string prompt)
+    {
+        if (!_preSelectionMode)
+            return;
+
+        _statusLabel.TextColor = ControlWindowPrimitives.PreSelectionStatusColor;
+        _statusLabel.Text = prompt;
+        _diagnosticsLabel.Text = ControlWindowPrimitives.PreSelectionHintText;
+    }
+
+    public void SetChainSelectSilent(bool enabled)
+    {
+        bool prev = _suppressEvents;
+        _suppressEvents = true;
+        _chainSelectCheck.Checked = enabled;
+        _suppressEvents = prev;
+    }
     private bool _allowOuterCorners;
     private double _characteristicSideLen = 10.0;
     private double _startSideLen = 10.0;
@@ -218,7 +261,7 @@ public sealed class FreeformExtendDialog : AliasControlFormBase
             onUndo: () => UndoRequested?.Invoke(),
             onRedo: () => RedoRequested?.Invoke(),
             onCancel: () => CancelRequested?.Invoke(),
-            onConfirm: () => GoRequested?.Invoke(),
+            onConfirm: () => { if (!_preSelectionMode) GoRequested?.Invoke(); },
             beforeInvoke: () => _sliderSettleGuard.Stop());
 
         Closed += (_, _) => _sliderSettleGuard.Dispose();

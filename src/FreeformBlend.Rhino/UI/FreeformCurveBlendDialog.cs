@@ -29,7 +29,66 @@ public sealed class FreeformCurveBlendDialog : Form
     private bool _suppressEvents;
     private bool _hasShown;
     private bool _windowFocused;
+    private bool _preSelectionMode;
     private bool _side1HasSurface;
+
+    public bool IsPreSelectionMode => _preSelectionMode;
+
+    public void SetPreSelectionMode(bool active, string? prompt = null)
+    {
+        _preSelectionMode = active;
+        _applyBtn.Enabled = !active;
+        _undoBtn.Enabled = !active && _undoBtn.Enabled;
+        _redoBtn.Enabled = !active && _redoBtn.Enabled;
+
+        if (active)
+        {
+            UpdateAnchorCapabilities(side1HasSurface: true, side2HasSurface: true, supportsRebuild: true);
+            _statusLabel.TextColor = FreeformBlend.Rhino.Shared.ControlWindowPrimitives.PreSelectionStatusColor;
+            _statusLabel.Text = prompt ?? "Select Side 1 curve or surface edge";
+            _diagnosticsLabel.TextColor = FreeformBlend.Rhino.Shared.ControlWindowPrimitives.MutedTextColor;
+            _diagnosticsLabel.Text = FreeformBlend.Rhino.Shared.ControlWindowPrimitives.PreSelectionHintText;
+        }
+        else
+        {
+            _statusLabel.TextColor = SystemColors.ControlText;
+            _diagnosticsLabel.TextColor = SystemColors.ControlText;
+        }
+    }
+
+    public void SetPreSelectionPrompt(string prompt)
+    {
+        if (!_preSelectionMode)
+            return;
+
+        _statusLabel.TextColor = FreeformBlend.Rhino.Shared.ControlWindowPrimitives.PreSelectionStatusColor;
+        _statusLabel.Text = prompt;
+        _diagnosticsLabel.Text = FreeformBlend.Rhino.Shared.ControlWindowPrimitives.PreSelectionHintText;
+    }
+
+    public void UpdateAnchorCapabilities(bool side1HasSurface, bool side2HasSurface, bool supportsRebuild)
+    {
+        bool prev = _suppressEvents;
+        _suppressEvents = true;
+        var p = _definition.Parameters;
+        RefreshAlignmentDropDownIfNeeded(_side1Align, ref _side1HasSurface, side1HasSurface);
+        RefreshAlignmentDropDownIfNeeded(_side2Align, ref _side2HasSurface, side2HasSurface);
+        _side1Align.SelectedIndex = AlignmentEnumToIndex(p.Side1Alignment, _side1HasSurface);
+        _side2Align.SelectedIndex = AlignmentEnumToIndex(p.Side2Alignment, _side2HasSurface);
+        _rebuildCheck.Enabled = supportsRebuild;
+        if (!supportsRebuild)
+            _rebuildCheck.Checked = false;
+        _rebuildCheck.ToolTip = supportsRebuild
+            ? "Rebuild trimmed edge / COS / isoparm input curves to degree 5 before differential sampling"
+            : "Available only for trimmed edges, curves-on-surface, or surface isoparms";
+        _suppressEvents = prev;
+    }
+
+    public CurveBlendDefinition GetCurrentDefinitionSnapshot()
+    {
+        SyncDefinitionFromControls();
+        return _definition.Clone();
+    }
     private bool _side2HasSurface;
     private Point? _initialTargetLocation;
     private Point? _lastValidLocation;
@@ -414,6 +473,7 @@ public sealed class FreeformCurveBlendDialog : Form
                 CancelRequested?.Invoke();
             }
             else if (e.Key == Keys.Enter &&
+                     !_preSelectionMode &&
                      !IsAnyNumericStepperFocused() &&
                      !IsAnyButtonFocused() &&
                      !IsAnyDropDownFocused() &&
@@ -424,6 +484,7 @@ public sealed class FreeformCurveBlendDialog : Form
                 ApplyRequested?.Invoke();
             }
             else if (e.Key == Keys.Space &&
+                     !_preSelectionMode &&
                      !IsAnyNumericStepperFocused() &&
                      !IsSpaceConsumingControlFocused() &&
                      !IsAnyButtonFocused() &&

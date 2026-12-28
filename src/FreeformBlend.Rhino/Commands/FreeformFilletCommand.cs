@@ -6,6 +6,7 @@ using FreeformBlend.Rhino.Geometry;
 using FreeformBlend.Rhino.Interaction;
 using FreeformBlend.Rhino.Persistence;
 using FreeformBlend.Rhino.Shared;
+using FreeformBlend.Rhino.UI;
 using Rhino;
 using Rhino.Commands;
 using Rhino.Display;
@@ -49,6 +50,36 @@ public sealed class FreeformFilletCommand : Command
         // Cancel any active modeless session so temporary preview objects are not pickable.
         ActiveSessionManager.CancelActiveSession();
 
+        var draftDef = new FilletDefinition();
+        FreeformBlendPlugin.Instance?.ApplyFilletUserPreferences(draftDef);
+
+        var dialog = new FreeformFilletDialog(draftDef, isEditMode: false);
+        dialog.SetPreSelectionMode(true, "Step 1/3: Select Set 1 (Pink) surface(s)");
+
+        using var host = new PreSelectionHost(doc, dialog);
+
+        void OnParamsChanged(FilletDefinition updated) => draftDef = updated;
+        void OnSliderDragging(FilletDefinition updated) => draftDef = updated;
+        void OnReset()
+        {
+            draftDef = new FilletDefinition();
+            dialog.SyncFromDefinition(draftDef);
+        }
+        void OnCancel() => host.RequestCancel();
+
+        void DetachHandlers()
+        {
+            dialog.ParametersChanged -= OnParamsChanged;
+            dialog.SliderDragging -= OnSliderDragging;
+            dialog.ResetRequested -= OnReset;
+            dialog.CancelRequested -= OnCancel;
+        }
+
+        dialog.ParametersChanged += OnParamsChanged;
+        dialog.SliderDragging += OnSliderDragging;
+        dialog.ResetRequested += OnReset;
+        dialog.CancelRequested += OnCancel;
+
         using var pickConduit = new FilletPickPreviewConduit { Enabled = true };
         try
         {
@@ -58,10 +89,13 @@ public sealed class FreeformFilletCommand : Command
                     excludedFaces: null,
                     pickConduit: pickConduit,
                     isSide1: true,
-                    out var side1Faces))
+                    out var side1Faces)
+                || host.CancelledByDialog)
             {
                 return Result.Cancel;
             }
+
+            dialog.SetPreSelectionPrompt("Step 2/3: Select Set 2 (Yellow) surface(s)");
 
             var excludedSet1 = new HashSet<FilletFaceRef>(side1Faces);
             if (!TryPickFaceSet(
@@ -70,12 +104,15 @@ public sealed class FreeformFilletCommand : Command
                     excludedFaces: excludedSet1,
                     pickConduit: pickConduit,
                     isSide1: false,
-                    out var side2Faces))
+                    out var side2Faces)
+                || host.CancelledByDialog)
             {
                 return Result.Cancel;
             }
 
-            // Step 3 (Alias workflow): Confirm Pink / Yellow fillet direction arrows BEFORE computing preview or opening control panel.
+            dialog.SetPreSelectionPrompt("Step 3/3: Click Pink/Yellow arrows to flip, Enter to preview");
+
+            // Step 3 (Alias workflow): Confirm Pink / Yellow fillet direction arrows BEFORE computing preview.
             var (initialFlip1, initialFlip2) = FilletSurfaceSetResolver.DetectInitialQuadrantFlips(doc, side1Faces, side2Faces);
             if (!TryConfirmFilletDirections(
                     doc,
@@ -85,7 +122,8 @@ public sealed class FreeformFilletCommand : Command
                     initialFlip1,
                     initialFlip2,
                     out bool confirmedFlip1,
-                    out bool confirmedFlip2))
+                    out bool confirmedFlip2)
+                || host.CancelledByDialog)
             {
                 return Result.Cancel;
             }
@@ -93,31 +131,23 @@ public sealed class FreeformFilletCommand : Command
             pickConduit.Enabled = false;
             doc.Views.Redraw();
 
-            var definition = new FilletDefinition
-            {
-                Side1Faces = side1Faces,
-                Side2Faces = side2Faces,
-                Parameters = new FilletParameters
-                {
-                    FlipSide1Normal = confirmedFlip1,
-                    FlipSide2Normal = confirmedFlip2
-                }
-            };
-
-            FreeformBlendPlugin.Instance?.ApplyFilletUserPreferences(definition);
-
-            // Preserve user-confirmed quadrant flips after applying saved preferences.
+            var definition = dialog.GetCurrentDefinitionSnapshot();
+            definition.Side1Faces = side1Faces;
+            definition.Side2Faces = side2Faces;
             definition.Parameters = definition.Parameters with
             {
                 FlipSide1Normal = confirmedFlip1,
                 FlipSide2Normal = confirmedFlip2
             };
 
-            FilletEditSession.Start(doc, definition);
+            DetachHandlers();
+            host.MarkHandedOff();
+            FilletEditSession.Start(doc, definition, existingDialog: dialog);
             return Result.Success;
         }
         finally
         {
+            DetachHandlers();
             pickConduit.Enabled = false;
             doc.Views.Redraw();
         }

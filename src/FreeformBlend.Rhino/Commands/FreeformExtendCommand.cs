@@ -5,6 +5,7 @@ using FreeformBlend.Rhino.Geometry;
 using FreeformBlend.Rhino.Interaction;
 using FreeformBlend.Rhino.Persistence;
 using FreeformBlend.Rhino.Shared;
+using FreeformBlend.Rhino.UI;
 using Rhino;
 using Rhino.Commands;
 using Rhino.Display;
@@ -52,41 +53,110 @@ public sealed class FreeformExtendCommand : Command
             out prefShowHull,
             out prefDragSens);
 
-        if (!TryPickExtendEdges(doc, ref chainSelect, out BoundarySegmentRef seed, out List<BoundarySegmentRef> selectedSegments))
-            return Result.Cancel;
+        var draftParams = new ExtendParameters
+        {
+            Measurement = prefMeasurement,
+            ChainSelect = chainSelect,
+            InterContinuityCheck = prefInterCont,
+            ActiveHandle = ExtendActiveHandle.Middle
+        };
 
-        var solveService = new ExtendSolveService();
+        var dialog = new FreeformExtendDialog(
+            draftParams,
+            prefShowHull,
+            prefDragSens,
+            characteristicSideLen: 10.0,
+            startSideLen: 10.0,
+            endSideLen: 10.0,
+            isMultiTarget: false,
+            allowOuterCorners: false);
+        dialog.SetPreSelectionMode(true, "Select natural untrimmed surface edge to extend");
+
+        using var host = new PreSelectionHost(doc, dialog);
+
+        void OnParamsChanged(ExtendParameters p, bool _) => draftParams = p;
+        void OnChainSelectToggled(bool enabled)
+        {
+            chainSelect = enabled;
+            draftParams = draftParams with { ChainSelect = enabled };
+            GetBaseClass.PostCustomMessage("ChainSelect");
+        }
+        void OnDisplayOptionsChanged(bool showHull, double dragSens)
+        {
+            prefShowHull = showHull;
+            prefDragSens = dragSens;
+        }
+        void OnReset()
+        {
+            draftParams = new ExtendParameters
+            {
+                Measurement = ExtendMeasurementMode.Distance,
+                ChainSelect = chainSelect,
+                InterContinuityCheck = false,
+                ActiveHandle = ExtendActiveHandle.Middle
+            };
+            dialog.SyncState(draftParams, prefShowHull, prefDragSens, 10.0, 10.0, 10.0, false, false);
+            dialog.SetPreSelectionPrompt("Select natural untrimmed surface edge to extend");
+        }
+        void OnCancel() => host.RequestCancel();
+
+        void DetachHandlers()
+        {
+            dialog.ParametersChanged -= OnParamsChanged;
+            dialog.ChainSelectToggled -= OnChainSelectToggled;
+            dialog.DisplayOptionsChanged -= OnDisplayOptionsChanged;
+            dialog.ResetRequested -= OnReset;
+            dialog.CancelRequested -= OnCancel;
+        }
+
+        dialog.ParametersChanged += OnParamsChanged;
+        dialog.ChainSelectToggled += OnChainSelectToggled;
+        dialog.DisplayOptionsChanged += OnDisplayOptionsChanged;
+        dialog.ResetRequested += OnReset;
+        dialog.CancelRequested += OnCancel;
+
         try
         {
-            if (!solveService.Initialize(doc, seed, selectedSegments, out string initErr))
+            if (!TryPickExtendEdges(doc, ref chainSelect, dialog, () => host.CancelledByDialog, out BoundarySegmentRef seed, out List<BoundarySegmentRef> selectedSegments)
+                || host.CancelledByDialog)
             {
-                RhinoApp.WriteLine($"FreeformExtend: {initErr}");
+                return Result.Cancel;
+            }
+
+            var solveService = new ExtendSolveService();
+            try
+            {
+                if (!solveService.Initialize(doc, seed, selectedSegments, out string initErr))
+                {
+                    RhinoApp.WriteLine($"FreeformExtend: {initErr}");
+                    solveService.Dispose();
+                    return Result.Failure;
+                }
+
+                var initialParams = draftParams with { ChainSelect = chainSelect };
+                DetachHandlers();
+                host.MarkHandedOff();
+                ExtendEditSession.Start(doc, solveService, initialParams, prefShowHull, prefDragSens, existingDialog: dialog);
+                return Result.Success;
+            }
+            catch (Exception ex)
+            {
+                RhinoApp.WriteLine($"FreeformExtend: {ex.Message}");
                 solveService.Dispose();
                 return Result.Failure;
             }
-
-            var initialParams = new ExtendParameters
-            {
-                Measurement = prefMeasurement,
-                ChainSelect = chainSelect,
-                InterContinuityCheck = prefInterCont,
-                ActiveHandle = ExtendActiveHandle.Middle
-            };
-
-            ExtendEditSession.Start(doc, solveService, initialParams, prefShowHull, prefDragSens);
-            return Result.Success;
         }
-        catch (Exception ex)
+        finally
         {
-            RhinoApp.WriteLine($"FreeformExtend: {ex.Message}");
-            solveService.Dispose();
-            return Result.Failure;
+            DetachHandlers();
         }
     }
 
     private static bool TryPickExtendEdges(
         RhinoDoc doc,
         ref bool chainSelect,
+        FreeformExtendDialog dialog,
+        Func<bool> isCancelled,
         out BoundarySegmentRef seed,
         out List<BoundarySegmentRef> segments)
     {
@@ -100,6 +170,9 @@ public sealed class FreeformExtendCommand : Command
         {
             while (true)
             {
+                if (isCancelled())
+                    return false;
+
                 using var go = new GetObject();
                 go.SetCommandPrompt(chainSelect
                     ? "Select natural untrimmed surface edge to chain-extend"
@@ -108,14 +181,20 @@ public sealed class FreeformExtendCommand : Command
                 go.SubObjectSelect = true;
                 go.EnablePreSelect(false, true);
                 go.DeselectAllBeforePostSelect = true;
+                go.AcceptCustomMessage(true);
 
                 var optChain = new OptionToggle(chainSelect, "No", "Yes");
                 go.AddOptionToggle("ChainSelect", ref optChain);
 
                 GetResult res = go.Get();
+                if (isCancelled())
+                    return false;
+                if (res == GetResult.CustomMessage)
+                    continue;
                 if (res == GetResult.Option)
                 {
                     chainSelect = optChain.CurrentValue;
+                    dialog.SetChainSelectSilent(chainSelect);
                     continue;
                 }
 
@@ -123,6 +202,7 @@ public sealed class FreeformExtendCommand : Command
                     return false;
 
                 chainSelect = optChain.CurrentValue;
+                dialog.SetChainSelectSilent(chainSelect);
                 using ObjRef pickedRef = go.Object(0);
                 doc.Objects.UnselectAll();
 
@@ -153,6 +233,9 @@ public sealed class FreeformExtendCommand : Command
                 bool restartSeed = false;
                 while (true)
                 {
+                    if (isCancelled())
+                        return false;
+
                     using var goConfirm = new GetObject();
                     goConfirm.SetCommandPrompt($"Press Enter to extend chain ({currentChain.Count} edge(s)), or click adjacent/end edge to add/remove");
                     goConfirm.GeometryFilter = ObjectType.EdgeFilter;
@@ -160,14 +243,25 @@ public sealed class FreeformExtendCommand : Command
                     goConfirm.EnablePreSelect(false, true);
                     goConfirm.DeselectAllBeforePostSelect = true;
                     goConfirm.AcceptNothing(true);
+                    goConfirm.AcceptCustomMessage(true);
 
                     var optConfirmChain = new OptionToggle(chainSelect, "No", "Yes");
                     goConfirm.AddOptionToggle("ChainSelect", ref optConfirmChain);
                     int optClearIdx = goConfirm.AddOption("Clear");
 
                     GetResult cRes = goConfirm.Get();
-                    if (cRes == GetResult.Cancel)
+                    if (isCancelled() || cRes == GetResult.Cancel)
                         return false;
+
+                    if (cRes == GetResult.CustomMessage)
+                    {
+                        if (!chainSelect)
+                        {
+                            segments = [seed];
+                            return true;
+                        }
+                        continue;
+                    }
 
                     if (cRes == GetResult.Nothing)
                     {
@@ -186,6 +280,7 @@ public sealed class FreeformExtendCommand : Command
                         }
 
                         chainSelect = optConfirmChain.CurrentValue;
+                        dialog.SetChainSelectSilent(chainSelect);
                         if (!chainSelect)
                         {
                             // Collapse to seed and immediately enter interactive session.

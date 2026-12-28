@@ -28,7 +28,53 @@ public sealed class FreeformBlendDialog : Form
     private bool _suppressEvents;
     private bool _hasShown;
     private bool _windowFocused;
+    private bool _preSelectionMode;
     private bool? _side1HasSurfaceFromOutput;
+
+    public bool IsPreSelectionMode => _preSelectionMode;
+
+    public void SetPreSelectionMode(bool active, string? prompt = null)
+    {
+        _preSelectionMode = active;
+        _applyBtn.Enabled = !active;
+        _undoBtn.Enabled = !active && _undoBtn.Enabled;
+        _redoBtn.Enabled = !active && _redoBtn.Enabled;
+        _customSmoothBtn.Enabled = !active;
+        _customResetBtn.Enabled = !active;
+
+        if (active)
+        {
+            ApplySideContinuityAvailability(side1HasSurface: true, side2HasSurface: true);
+            _spanStatusLabel.TextColor = FreeformBlend.Rhino.Shared.ControlWindowPrimitives.PreSelectionStatusColor;
+            _spanStatusLabel.Text = prompt ?? "Select Side 1 edge(s) or curve(s)";
+            _cvStatusLabel.Text = string.Empty;
+            _diagnosticsLabel.TextColor = FreeformBlend.Rhino.Shared.ControlWindowPrimitives.MutedTextColor;
+            _diagnosticsLabel.Text = FreeformBlend.Rhino.Shared.ControlWindowPrimitives.PreSelectionHintText;
+        }
+        else
+        {
+            _spanStatusLabel.TextColor = SystemColors.ControlText;
+            _diagnosticsLabel.TextColor = SystemColors.ControlText;
+            _customSmoothBtn.Enabled = true;
+            _customResetBtn.Enabled = true;
+        }
+    }
+
+    public void SetPreSelectionPrompt(string prompt)
+    {
+        if (!_preSelectionMode)
+            return;
+
+        _spanStatusLabel.TextColor = FreeformBlend.Rhino.Shared.ControlWindowPrimitives.PreSelectionStatusColor;
+        _spanStatusLabel.Text = prompt;
+        _diagnosticsLabel.Text = FreeformBlend.Rhino.Shared.ControlWindowPrimitives.PreSelectionHintText;
+    }
+
+    public BlendDefinition GetCurrentDefinitionSnapshot()
+    {
+        SyncDefinitionFromControls();
+        return _definition.Clone();
+    }
     private bool? _side2HasSurfaceFromOutput;
     private Point? _initialTargetLocation;
     private Point? _lastValidLocation;
@@ -1035,6 +1081,7 @@ public sealed class FreeformBlendDialog : Form
                 CancelRequested?.Invoke();
             }
             else if (e.Key == Keys.Enter &&
+                     !_preSelectionMode &&
                      !IsAnyNumericStepperFocused() &&
                      !IsAnyButtonFocused() &&
                      !IsAnyDropDownFocused() &&
@@ -1045,6 +1092,7 @@ public sealed class FreeformBlendDialog : Form
                 ApplyRequested?.Invoke();
             }
             else if (e.Key == Keys.Space &&
+                     !_preSelectionMode &&
                      !IsAnyNumericStepperFocused() &&
                      !IsSpaceConsumingControlFocused() &&
                      !IsAnyButtonFocused() &&

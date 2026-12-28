@@ -71,7 +71,8 @@ public sealed class PlanarizeHullEditSession : IInteractiveToolSession, IDisposa
     private PlanarizeHullEditSession(
         RhinoDoc doc,
         PlanarizeHullSolveService solveService,
-        PlanarizeHullParameters initialParameters)
+        PlanarizeHullParameters initialParameters,
+        FreeformPlanarizeHullDialog? existingDialog = null)
     {
         _doc = doc;
         _solveService = solveService;
@@ -94,7 +95,15 @@ public sealed class PlanarizeHullEditSession : IInteractiveToolSession, IDisposa
             CommitAndClose,
             () => _doc.Views.Redraw());
 
-        _dialog = new FreeformPlanarizeHullDialog(_parameters);
+        if (existingDialog is not null)
+        {
+            _dialog = existingDialog;
+            _dialog.SetPreSelectionMode(false);
+        }
+        else
+        {
+            _dialog = new FreeformPlanarizeHullDialog(_parameters);
+        }
         _dialog.ParametersChanged += OnDialogParametersChanged;
         _dialog.UndoRequested += OnSessionUndoRequested;
         _dialog.RedoRequested += OnSessionRedoRequested;
@@ -127,7 +136,8 @@ public sealed class PlanarizeHullEditSession : IInteractiveToolSession, IDisposa
     public static void Start(
         RhinoDoc doc,
         PlanarizeHullSolveService solveService,
-        PlanarizeHullParameters initialParameters)
+        PlanarizeHullParameters initialParameters,
+        FreeformPlanarizeHullDialog? existingDialog = null)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(solveService);
@@ -135,7 +145,7 @@ public sealed class PlanarizeHullEditSession : IInteractiveToolSession, IDisposa
 
         ActiveSessionManager.CancelActiveSession();
 
-        var session = new PlanarizeHullEditSession(doc, solveService, initialParameters);
+        var session = new PlanarizeHullEditSession(doc, solveService, initialParameters, existingDialog);
         ActiveSessionManager.RegisterActive(session);
         session.Begin();
     }
@@ -152,7 +162,8 @@ public sealed class PlanarizeHullEditSession : IInteractiveToolSession, IDisposa
 
         _undoStack.Reset(CaptureSnapshot());
         Recompute();
-        _dialog.Show();
+        if (!_dialog.Visible)
+            _dialog.Show();
     }
 
     private SessionSnapshot CaptureSnapshot() =>
