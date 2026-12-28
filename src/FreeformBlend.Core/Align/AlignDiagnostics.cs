@@ -23,7 +23,8 @@ public static class AlignDiagnostics
         bool flipMasterDirection = false,
         bool flipMasterNormal = false,
         int sampleCount = 65,
-        bool allowReversedTangent = false)
+        bool allowReversedTangent = false,
+        bool flipTangent = false)
     {
         var canonical = AlignCanonicalizer.ToCanonical(surface, side, out _);
         return EvaluateCanonicalBoundary(
@@ -35,7 +36,8 @@ public static class AlignDiagnostics
             flipMasterNormal,
             stationMasterParams: null,
             sampleCount: sampleCount,
-            allowReversedTangent: allowReversedTangent);
+            allowReversedTangent: allowReversedTangent,
+            flipTangent: flipTangent);
     }
 
     /// <summary>
@@ -54,7 +56,8 @@ public static class AlignDiagnostics
         bool flipMasterNormal = false,
         double[]? stationMasterParams = null,
         int sampleCount = 65,
-        bool allowReversedTangent = false)
+        bool allowReversedTangent = false,
+        bool flipTangent = false)
     {
         ArgumentNullException.ThrowIfNull(canonicalSurface);
         ArgumentNullException.ThrowIfNull(master);
@@ -109,7 +112,7 @@ public static class AlignDiagnostics
                 masterT = RefineClosestMasterParameter(master, p, masterT, t0, t1, flipMasterDirection, flipMasterNormal);
             }
 
-            EdgeSample mSample = master.EvaluateAt(masterT, flipMasterDirection, flipMasterNormal);
+            EdgeSample mSample = master.EvaluateAt(masterT, flipMasterDirection, flipMasterNormal, flipTangent);
 
             Vec3 posErrVec = mSample.Position - p;
             double posErr = posErrVec.Length;

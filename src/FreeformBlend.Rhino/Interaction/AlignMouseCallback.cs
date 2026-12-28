@@ -158,6 +158,22 @@ public sealed class AlignMouseCallback : MouseCallback
             return;
         }
 
+        // Clickable 3D Flip Tangent arrow: toggle 180-degree cross-boundary tangent flip
+        if (hit == AlignHandleId.FlipTangentArrow)
+        {
+            var def = _getDefinition();
+            if (def.HasMasterSurface && def.Parameters.Continuity >= ContinuityOrder.G1)
+            {
+                def.Parameters = def.Parameters with { FlipTangent = !def.Parameters.FlipTangent };
+                _conduit.HoveredHandle = hit;
+                _onDefinitionEdited(def);
+                _onDragCompleted();
+            }
+            e.Cancel = true;
+            _onRedrawRequested();
+            return;
+        }
+
         // Clickable 2D continuity pill: cycle G0 -> G1 -> G2 -> G3 -> G0
         if (hit == AlignHandleId.ContinuityPill)
         {
@@ -875,9 +891,17 @@ public sealed class AlignMouseCallback : MouseCallback
             }
         }
 
-        // Priority 3: Partial blue arrows & Skew protractor rim grips
+        // Priority 3: Partial blue arrows, Flip Tangent arrow & Skew protractor rim grips
         TestPartial(AlignHandleId.PartialStart, isStart: true);
         TestPartial(AlignHandleId.PartialEnd, isStart: false);
+        if (_conduit.TryGetFlipTangentArrowGeometry(viewport, out Point3d flipOrig, out Point3d flipTip, out _))
+        {
+            if (MouseDragPrimitives.TryHitTestSegment(viewport, screenX, screenY, flipOrig, flipTip, System.Math.Min(15.0, bestDist), out double dFlip))
+            {
+                bestDist = dFlip;
+                best = AlignHandleId.FlipTangentArrow;
+            }
+        }
         TestPoint(AlignHandleId.StartSkewGrip, _conduit.GetSkewGripWorldPoint(isStart: true));
         TestPoint(AlignHandleId.EndSkewGrip, _conduit.GetSkewGripWorldPoint(isStart: false));
 

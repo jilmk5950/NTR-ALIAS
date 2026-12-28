@@ -37,7 +37,8 @@ public enum AlignHandleId
     CustomCv = 17,
     CustomCvAxisV = 18,
     CustomCvAxisU = 19,
-    CustomCvAxisN = 20
+    CustomCvAxisN = 20,
+    FlipTangentArrow = 21
 }
 
 /// <summary>
@@ -60,6 +61,7 @@ public sealed class AlignDisplayConduit : DisplayConduit, IDisposable
     private static readonly Color SkewRedColor = Color.FromArgb(230, 50, 50);
     private static readonly Color FailBoundaryColor = Color.FromArgb(235, 65, 50);
     private static readonly Color EdgeAccentColor = Color.FromArgb(65, 195, 255);
+    private static readonly Color FlipTangentArrowColor = Color.FromArgb(245, 100, 175);
 
     private readonly DisplayMaterial _previewMaterial;
     private readonly DisplayMaterial _protractorDiscMaterial;
@@ -140,6 +142,46 @@ public sealed class AlignDisplayConduit : DisplayConduit, IDisposable
         out bool passed)
     {
         return TryComputeContinuityPillLayout(viewport, out rect, out _, out _, out labelText, out passed);
+    }
+
+    /// <summary>
+    /// Computes screen-consistent world geometry for the clickable Flip Tangent arrow at u = 0.25.
+    /// Active when aligning to a surface master with continuity G1–G3.
+    /// </summary>
+    public bool TryGetFlipTangentArrowGeometry(
+        RhinoViewport viewport,
+        out Point3d origin,
+        out Point3d tip,
+        out Vector3d dir)
+    {
+        origin = Point3d.Unset;
+        tip = Point3d.Unset;
+        dir = Vector3d.Unset;
+
+        if (Definition is not { HasMasterSurface: true } def ||
+            def.Parameters.Continuity < ContinuityOrder.G1 ||
+            Output is not { Success: true, HandleAnchors: { } anchors })
+        {
+            return false;
+        }
+
+        if (!anchors.FlipTangentArrowOrigin.IsValid)
+            return false;
+
+        Vector3d d = anchors.FlipTangentArrowDirection;
+        if (!d.IsValid || !d.Unitize())
+            return false;
+
+        double activeLen = System.Math.Max(anchors.ActiveEdgeLength, 1e-3);
+        double worldPerPx = ConduitPrimitives.EstimateWorldUnitsPerPixel(viewport, anchors.FlipTangentArrowOrigin, activeLen);
+        double len = System.Math.Clamp(worldPerPx * 46.0, activeLen * 0.04, activeLen * 0.35);
+        if (len <= 1e-6 || !double.IsFinite(len))
+            len = System.Math.Max(activeLen * 0.12, 1e-3);
+
+        origin = anchors.FlipTangentArrowOrigin;
+        dir = d;
+        tip = origin + dir * len;
+        return tip.IsValid;
     }
 
     public bool TryGetOuterEdgeTagHitRect(
@@ -741,6 +783,7 @@ public sealed class AlignDisplayConduit : DisplayConduit, IDisposable
                     UnionValidPoint(ref bbox, GetSkewGripWorldPoint(isStart: false));
                     if (anchors.ShowVectorGuide && anchors.VectorGuideOrigin.IsValid)
                         bbox.Union(anchors.VectorGuideOrigin);
+                    UnionValidPoint(ref bbox, anchors.FlipTangentArrowOrigin);
                 }
             }
 
@@ -912,6 +955,9 @@ public sealed class AlignDisplayConduit : DisplayConduit, IDisposable
         DrawPartialArrow(display, viewport, isStart: true);
         DrawPartialArrow(display, viewport, isStart: false);
 
+        // 8b. Clickable Flip Tangent arrow matching FreeformBlend style
+        DrawFlipTangentArrow(display, viewport);
+
         // 9. Clickable 2D HUD pills (Continuity cycle pill & Start/End Edge/Skew toggles)
         DrawContinuityPill(display, viewport);
         DrawOuterEdgeTag(display, viewport, isStart: true);
@@ -919,6 +965,31 @@ public sealed class AlignDisplayConduit : DisplayConduit, IDisposable
 
         // 10. Live Rhino Osnap reticle while dragging Partial handles
         CurveDragOsnapHelper.DrawOsnapIndicator(display, ActiveOsnapHit);
+    }
+
+    private void DrawFlipTangentArrow(DisplayPipeline display, RhinoViewport viewport)
+    {
+        if (!TryGetFlipTangentArrowGeometry(viewport, out Point3d origin, out Point3d tip, out Vector3d dir))
+            return;
+
+        bool isHighlighted = HoveredHandle == AlignHandleId.FlipTangentArrow || ActiveHandle == AlignHandleId.FlipTangentArrow;
+        Color arrowColor = isHighlighted ? ConduitPrimitives.HighlightGoldColor : FlipTangentArrowColor;
+        int thickness = isHighlighted ? 4 : 3;
+        double headPx = isHighlighted ? 17.0 : 14.0;
+
+        display.DrawLine(origin, tip, arrowColor, thickness);
+        if (ConduitPrimitives.IsPointInFrontOfNearPlane(viewport, tip))
+            display.DrawArrowHead(tip, dir, arrowColor, headPx, 0.0);
+        if (ConduitPrimitives.IsPointInFrontOfNearPlane(viewport, origin))
+            display.DrawPoint(origin, PointStyle.RoundControlPoint, isHighlighted ? 7 : 5, arrowColor);
+
+        if (isHighlighted)
+        {
+            double len = origin.DistanceTo(tip);
+            Point3d labelPt = tip + dir * (len * 0.22);
+            if (ConduitPrimitives.IsPointInFrontOfNearPlane(viewport, labelPt))
+                display.DrawDot(labelPt, "Flip Tangent", ConduitPrimitives.HighlightGoldColor, Color.Black);
+        }
     }
 
     private void DrawCustomCvPointsAndGizmo(

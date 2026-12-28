@@ -142,6 +142,7 @@ public sealed record AlignParameters
     // Orientation & output options
     public bool FlipMasterDirection { get; init; } = false;
     public bool FlipMasterNormal { get; init; } = false;
+    public bool FlipTangent { get; init; } = false;
     public bool MakeNonRational { get; init; } = false;
     public AlignModifyMode ModifyMode { get; init; } = AlignModifyMode.InPlace;
     public AlignContinuityCheckType ContinuityCheck { get; init; } = AlignContinuityCheckType.ToolDefined;
@@ -208,7 +209,7 @@ public sealed class AlignMasterBoundary
     /// <summary>
     /// Smoothly evaluates master differential geometry at an arbitrary normalized parameter t in [0, 1].
     /// </summary>
-    public EdgeSample EvaluateAt(double t, bool flipDirection = false, bool flipNormal = false)
+    public EdgeSample EvaluateAt(double t, bool flipDirection = false, bool flipNormal = false, bool flipTangent = false)
     {
         if (Samples == null || Samples.Length == 0)
             throw new InvalidOperationException("Master boundary contains no samples.");
@@ -324,24 +325,32 @@ public sealed class AlignMasterBoundary
                 IsoCrossDirection: isoCross);
         }
 
-        Vec3 outEdge = flipDirection ? -sample.EdgeTangent : sample.EdgeTangent;
-        Vec3 outNormal = flipNormal ? -sample.SurfaceNormal : sample.SurfaceNormal;
         double nSign = flipNormal ? -1.0 : 1.0;
         double eSign = flipDirection ? -1.0 : 1.0;
+        double cSign = flipTangent ? -1.0 : 1.0;
 
-        // Flipping EdgeTangent flips KappaEC sign; flipping SurfaceNormal flips all curvatures & rate.
+        Vec3 outEdge = sample.EdgeTangent * eSign;
+        Vec3 outCross = sample.CrossTangent * cSign;
+        Vec3 outNormal = sample.SurfaceNormal * nSign;
+        Vec3? outIsoCross = sample.IsoCrossDirection.HasValue
+            ? sample.IsoCrossDirection.Value * cSign
+            : null;
+
+        // Flipping EdgeTangent flips KappaEC; flipping CrossTangent (FlipTangent) flips KappaEC and
+        // odd-order CrossCurvatureRate while keeping KappaEE and KappaCC invariant.
+        // Flipping SurfaceNormal flips all curvatures and rate.
         return new EdgeSample(
             NormalizedU: t,
             Position: sample.Position,
             EdgeTangent: outEdge,
-            CrossTangent: sample.CrossTangent,
+            CrossTangent: outCross,
             SurfaceNormal: outNormal,
             KappaEE: sample.KappaEE * nSign,
-            KappaEC: sample.KappaEC * nSign * eSign,
+            KappaEC: sample.KappaEC * nSign * eSign * cSign,
             KappaCC: sample.KappaCC * nSign,
             HasSurface: HasSurface && sample.HasSurface,
-            CrossCurvatureRate: sample.CrossCurvatureRate * nSign,
-            IsoCrossDirection: sample.IsoCrossDirection);
+            CrossCurvatureRate: sample.CrossCurvatureRate * nSign * cSign,
+            IsoCrossDirection: outIsoCross);
     }
 
     /// <summary>

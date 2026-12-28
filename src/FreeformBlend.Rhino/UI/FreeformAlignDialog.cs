@@ -102,6 +102,9 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
     // --- Tab 1: Align ---
     // 1. Align Options
     private readonly DropDown _continuity = ControlWindowPrimitives.CreateContinuityDropDown();
+    private readonly CheckBox _flipTangentCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Flip Tan",
+        "Reverse cross-boundary tangent departure direction (180° flip across the aligned edge)");
     private readonly CheckBox _lockPositionRow = ControlWindowPrimitives.CreateCheckBox(
         "Lock Position Row",
         "Keep boundary CV row (Row 0) frozen while adjusting G1/G2/G3 interior rows");
@@ -343,7 +346,7 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         ];
         _allSpaceControls = new Control[]
         {
-            _lockPositionRow, _vectorConstraintCheck, _shrinkToFitCheck, _extendCosCheck, _noCosCheck,
+            _lockPositionRow, _flipTangentCheck, _vectorConstraintCheck, _shrinkToFitCheck, _extendCosCheck, _noCosCheck,
             _tangentBalance, _blendingCheck, _partialCheck, _explicitControlCheck,
             _alignStartEndTogether, _autoScaleG2, _autoScaleG3, _customCvCheck, _customFree3DCheck,
             _flipMasterDir, _flipMasterNormal,
@@ -460,7 +463,17 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         _posInfluencePanel.Content = ControlWindowPrimitives.MakeSliderRow("Pos. Infl.", _posInfluenceSlider, _posInfluenceNum, 56);
 
         stack.Items.Add(ControlWindowPrimitives.MakeSectionHeader("Align Options"));
-        stack.Items.Add(ControlWindowPrimitives.MakeLabeledRow("Continuity", _continuity, 68));
+        stack.Items.Add(new TableLayout
+        {
+            Spacing = new Size(6, 0),
+            Rows =
+            {
+                new TableRow(
+                    new TableCell(ControlWindowPrimitives.MakeLeftLabel("Continuity", 68), false),
+                    new TableCell(_continuity, true),
+                    new TableCell(_flipTangentCheck, false))
+            }
+        });
         stack.Items.Add(ControlWindowPrimitives.MakeCheckPairRow(_lockPositionRow, _tangentBalance));
         stack.Items.Add(new TableLayout
         {
@@ -942,6 +955,7 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
             }
         });
 
+        _flipTangentCheck.CheckedChanged += (_, _) => EmitChanged();
         _flipMasterDir.CheckedChanged += (_, _) => EmitChanged();
         _flipMasterNormal.CheckedChanged += (_, _) => EmitChanged();
 
@@ -1226,6 +1240,7 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         SetSliderAndStepper(_partialEndSlider, _partialEndNum, p.PartialEnd, 1000.0);
         _flipMasterDir.Checked = p.FlipMasterDirection;
         _flipMasterNormal.Checked = p.FlipMasterNormal;
+        _flipTangentCheck.Checked = p.FlipTangent;
 
         _continuityCheck.SelectedIndex = (int)p.ContinuityCheck;
         _showDeviationComb.Checked = _definition.ShowDeviationComb;
@@ -1309,6 +1324,7 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         _endG3Num.Enabled = endScaleEnabled;
 
         _flipMasterNormal.Enabled = _masterHasSurface;
+        _flipTangentCheck.Enabled = _masterHasSurface && g1Plus;
     }
 
     public void UpdateUndoRedoState(bool canUndo, bool canRedo)
@@ -1473,6 +1489,7 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
             PartialEnd = pEnd,
             FlipMasterDirection = _flipMasterDir.Checked == true,
             FlipMasterNormal = _flipMasterNormal.Checked == true,
+            FlipTangent = _flipTangentCheck.Checked == true,
             MakeNonRational = _makeNonRationalCheck.Checked == true,
             ModifyMode = (AlignModifyMode)System.Math.Clamp(_modifyMode.SelectedIndex, 0, 1),
             ContinuityCheck = (AlignContinuityCheckType)System.Math.Clamp(_continuityCheck.SelectedIndex, 0, 4)

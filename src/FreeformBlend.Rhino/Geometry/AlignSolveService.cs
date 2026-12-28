@@ -80,6 +80,9 @@ public sealed class AlignHandleAnchors
     public Vector3d VectorGuideDirection { get; init; }
     public bool ShowVectorGuide { get; init; }
 
+    public Point3d FlipTangentArrowOrigin { get; init; } = Point3d.Unset;
+    public Vector3d FlipTangentArrowDirection { get; init; } = Vector3d.Unset;
+
     public Point3d[] AlignedBoundaryPolyline { get; init; } = Array.Empty<Point3d>();
 }
 
@@ -1070,7 +1073,8 @@ public sealed class AlignSolveService : IDisposable
         bool flipMasterDirection,
         bool flipMasterNormal,
         out double startDeg,
-        out double endDeg)
+        out double endDeg,
+        bool flipTangent = false)
     {
         startDeg = 0.0;
         endDeg = 0.0;
@@ -1082,8 +1086,8 @@ public sealed class AlignSolveService : IDisposable
         if (t1 < t0) (t0, t1) = (t1, t0);
 
         var canonical = AlignCanonicalizer.ToCanonical(solvedSurface, InputInfo.BoundarySide, out _);
-        EdgeSample msStart = MasterContext.MasterBoundary.EvaluateAt(t0, flipMasterDirection, flipMasterNormal);
-        EdgeSample msEnd = MasterContext.MasterBoundary.EvaluateAt(t1, flipMasterDirection, flipMasterNormal);
+        EdgeSample msStart = MasterContext.MasterBoundary.EvaluateAt(t0, flipMasterDirection, flipMasterNormal, flipTangent);
+        EdgeSample msEnd = MasterContext.MasterBoundary.EvaluateAt(t1, flipMasterDirection, flipMasterNormal, flipTangent);
 
         startDeg = MeasureCornerSkewDeg(canonical, 0.0, msStart);
         endDeg = MeasureCornerSkewDeg(canonical, 1.0, msEnd);
@@ -1394,9 +1398,9 @@ public sealed class AlignSolveService : IDisposable
 
         // Compute fixed outward ReferenceAxis in Master tangent plane at u = 0, 0.5, 1 (never depends on scale sign).
         const double maxSkewRad = 75.0 * System.Math.PI / 180.0;
-        EdgeSample msStart = masterCtx.MasterBoundary.EvaluateAt(t0, parameters.FlipMasterDirection, parameters.FlipMasterNormal);
-        EdgeSample msMid = masterCtx.MasterBoundary.EvaluateAt(tMid, parameters.FlipMasterDirection, parameters.FlipMasterNormal);
-        EdgeSample msEnd = masterCtx.MasterBoundary.EvaluateAt(t1, parameters.FlipMasterDirection, parameters.FlipMasterNormal);
+        EdgeSample msStart = masterCtx.MasterBoundary.EvaluateAt(t0, parameters.FlipMasterDirection, parameters.FlipMasterNormal, parameters.FlipTangent);
+        EdgeSample msMid = masterCtx.MasterBoundary.EvaluateAt(tMid, parameters.FlipMasterDirection, parameters.FlipMasterNormal, parameters.FlipTangent);
+        EdgeSample msEnd = masterCtx.MasterBoundary.EvaluateAt(t1, parameters.FlipMasterDirection, parameters.FlipMasterNormal, parameters.FlipTangent);
 
         Vec3? startAdjTan = parameters.FlipMasterDirection
             ? masterCtx.MasterBoundary.AdjacentEndTangent
@@ -1404,6 +1408,11 @@ public sealed class AlignSolveService : IDisposable
         Vec3? endAdjTan = parameters.FlipMasterDirection
             ? masterCtx.MasterBoundary.AdjacentStartTangent
             : masterCtx.MasterBoundary.AdjacentEndTangent;
+        if (parameters.FlipTangent)
+        {
+            if (startAdjTan.HasValue) startAdjTan = -startAdjTan.Value;
+            if (endAdjTan.HasValue) endAdjTan = -endAdjTan.Value;
+        }
         if (parameters.Partial)
         {
             if (t0 > 1e-3) startAdjTan = null;
@@ -1552,6 +1561,16 @@ public sealed class AlignSolveService : IDisposable
             }
         }
 
+        // Flip Tangent clickable arrow anchored at u = 0.25 (clear of Start Skew/Partial, Mid Pill/Scale, and End handles).
+        double tQuarter = t0 + 0.25 * (t1 - t0);
+        EdgeSample msQuarter = masterCtx.MasterBoundary.EvaluateAt(tQuarter, parameters.FlipMasterDirection, parameters.FlipMasterNormal, parameters.FlipTangent);
+        BSplineBasis.EvaluateSurfaceRational(canonical, 0.25, 0.0, out Vec3 qPt, out _, out Vec3 svQuarter, out _, out _, out _);
+        Point3d flipTanOrigin = RhinoEdgeSampler.ToPoint3d(qPt);
+        Vector3d flipTanDir = RhinoEdgeSampler.ToVector3d(svQuarter.ProjectOntoPlane(msQuarter.SurfaceNormal));
+        if (!flipTanDir.Unitize())
+            flipTanDir = RhinoEdgeSampler.ToVector3d(msQuarter.CrossTangent.UnitizeOrDefault(Vec3.YAxis));
+        flipTanDir.Unitize();
+
         Point3d pillPoint = RhinoEdgeSampler.ToPoint3d(midPt);
 
         return new AlignHandleAnchors
@@ -1584,6 +1603,9 @@ public sealed class AlignSolveService : IDisposable
             VectorGuideOrigin = pillPoint,
             VectorGuideDirection = vectorGuideDir,
             ShowVectorGuide = showVectorGuide,
+
+            FlipTangentArrowOrigin = flipTanOrigin,
+            FlipTangentArrowDirection = flipTanDir,
 
             AlignedBoundaryPolyline = poly
         };

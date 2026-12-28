@@ -647,6 +647,7 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
 
         BSplineSurfaceData? prevSolvedSurface = _currentOutput.CoreResult.Surface;
         Vec3? prevMidNormal = TryGetMidpointNormal(_solveService.MasterContext);
+        Vec3? prevMidCross = TryGetMidpointCross(_solveService.MasterContext, _definition.Parameters.FlipTangent);
         if (!_solveService.SwitchMasterSpec(_doc, newMasterSpec, out string err))
         {
             DeleteSessionTempCos();
@@ -671,6 +672,10 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
             ? !_definition.Parameters.FlipMasterNormal
             : _definition.Parameters.FlipMasterNormal;
 
+        Vec3? newMidCross = TryGetMidpointCross(_solveService.MasterContext, flipTangent: false);
+        bool nextFlipTangent = prevMidCross.HasValue && newMidCross.HasValue &&
+            Vec3.Dot(prevMidCross.Value, newMidCross.Value) < 0.0;
+
         bool usePartial = pStart > 1e-3 || pEnd < 1.0 - 1e-3;
         double effectiveStart = usePartial ? pStart : 0.0;
         double effectiveEnd = usePartial ? pEnd : 1.0;
@@ -686,7 +691,8 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
             _definition.Parameters.FlipMasterDirection,
             nextFlipMasterNormal,
             out startSkewDeg,
-            out endSkewDeg);
+            out endSkewDeg,
+            flipTangent: nextFlipTangent);
 
         _definition.MasterSegments = [masterRef];
         _conduit.ClearSelectedCvs();
@@ -700,6 +706,7 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
             StartSkewAngleDeg = startSkewDeg,
             EndSkewAngleDeg = endSkewDeg,
             FlipMasterNormal = nextFlipMasterNormal,
+            FlipTangent = nextFlipTangent,
             Partial = usePartial,
             PartialStart = effectiveStart,
             PartialEnd = effectiveEnd,
@@ -716,6 +723,19 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
         _dialog.SyncFromDefinition(_definition, _currentOutput?.BaseArmLengths, ResolveProjectionVectorForDisplay());
         Recompute(syncLiveDocument: true);
         RhinoApp.WriteLine("FreeformAlign: Switched to Edge (COS) mode with full Edge/Skew/Position Influence controls.");
+    }
+
+    private static Vec3? TryGetMidpointCross(AlignMasterContext? ctx, bool flipTangent)
+    {
+        var samples = ctx?.MasterBoundary.Samples;
+        if (samples is null || samples.Length == 0)
+            return null;
+
+        var mid = samples[samples.Length / 2];
+        if (!mid.HasSurface || mid.CrossTangent.Length <= 1e-9)
+            return null;
+
+        return flipTangent ? -mid.CrossTangent : mid.CrossTangent;
     }
 
     private static Vec3? TryGetMidpointNormal(AlignMasterContext? ctx)
@@ -946,6 +966,7 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
             PartialEnd = masterCtx?.SuggestedPartialEnd ?? 1.0,
             FlipMasterDirection = false,
             FlipMasterNormal = false,
+            FlipTangent = false,
             ModifyMode = _initialDefinition.Parameters.ModifyMode
         };
 

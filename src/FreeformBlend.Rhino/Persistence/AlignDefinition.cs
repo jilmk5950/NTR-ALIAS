@@ -258,6 +258,7 @@ public sealed class AlignDefinition
 
         d.Set("FlipMasterDirection", p.FlipMasterDirection);
         d.Set("FlipMasterNormal", p.FlipMasterNormal);
+        d.Set("FlipTangent", p.FlipTangent);
         d.Set("MakeNonRational", p.MakeNonRational);
         d.Set("ModifyMode", (int)p.ModifyMode);
         d.Set("ContinuityCheck", (int)p.ContinuityCheck);
@@ -381,6 +382,7 @@ public sealed class AlignDefinition
                 PartialEnd = pEnd,
                 FlipMasterDirection = d.GetBool("FlipMasterDirection", false),
                 FlipMasterNormal = d.GetBool("FlipMasterNormal", false),
+                FlipTangent = d.GetBool("FlipTangent", false),
                 MakeNonRational = d.GetBool("MakeNonRational", false),
                 ModifyMode = (AlignModifyMode)System.Math.Clamp(d.GetInteger("ModifyMode", 0), 0, 1),
                 ContinuityCheck = (AlignContinuityCheckType)System.Math.Clamp(d.GetInteger("ContinuityCheck", 0), 0, 4),

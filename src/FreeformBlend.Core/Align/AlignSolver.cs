@@ -295,7 +295,8 @@ public static class AlignSolver
             parameters.FlipMasterNormal,
             stationMasterParams: diagMasterParams,
             sampleCount: diagMasterParams?.Length ?? 65,
-            allowReversedTangent: allowReversedTangent);
+            allowReversedTangent: allowReversedTangent,
+            flipTangent: parameters.FlipTangent);
 
         // Restore original (U, V) orientation and original knot domains.
         var restored = AlignCanonicalizer.FromCanonical(solvedCanonical, mapping);
@@ -437,7 +438,8 @@ public static class AlignSolver
         for (int i = 0; i < nU; i++)
             newCps[i, 0] = q0[i];
 
-        double crossSign = strip.FlipCrossDirection ? -1.0 : 1.0;
+        double baseCrossSign = strip.FlipCrossDirection ? -1.0 : 1.0;
+        double flipTanSign = parameters.FlipTangent ? -1.0 : 1.0;
         double s1 = GuardG1Scale(parameters.StartTangentScale);
         double s2Raw = double.IsFinite(parameters.StartCurvatureScale) ? parameters.StartCurvatureScale : 1.0;
         double s3Raw = double.IsFinite(parameters.StartG3Scale) ? parameters.StartG3Scale : 1.0;
@@ -450,15 +452,15 @@ public static class AlignSolver
         double alpha0 = 1.0;
         double gamma0 = 0.0;
 
-        // Row 1 (Exact G1, supporting signed s1 < 0)
+        // Row 1 (Exact G1, supporting signed s1 < 0 and FlipTangent)
         if (effectiveK >= 1 && q1 != null && c11M > 1e-12 && c11S > 1e-12)
         {
             double num = 0.0, den = 0.0, sumOrig = 0.0, sumMaster = 0.0;
             for (int i = 0; i < nU; i++)
             {
-                Vec3 dm1 = (q1[i] - q0[i]) * crossSign;
+                Vec3 dm1 = (q1[i] - q0[i]) * baseCrossSign;
                 Vec3 origLeg = origCps[i, 1] - origCps[i, 0];
-                Vec3 outwardM = -dm1;
+                Vec3 outwardM = -dm1 * flipTanSign;
                 num += Vec3.Dot(origLeg, outwardM);
                 den += dm1.LengthSquared;
                 sumOrig += origLeg.Length;
@@ -469,17 +471,17 @@ public static class AlignSolver
                 ? (sumMaster > 1e-12 ? sumOrig / sumMaster : 1.0)
                 : (den > 1e-12 && num > 1e-12 ? num / den : (sumMaster > 1e-12 ? sumOrig / sumMaster : 1.0));
             ratio = System.Math.Max(ratio, 1e-3);
-            alpha0 = ratio * (c11S / c11M) * s1;
+            alpha0 = ratio * (c11S / c11M) * s1 * flipTanSign;
 
             double scale1 = alpha0 * (c11M / c11S);
             for (int i = 0; i < nU; i++)
             {
-                Vec3 dm1 = (q1[i] - q0[i]) * crossSign;
+                Vec3 dm1 = (q1[i] - q0[i]) * baseCrossSign;
                 newCps[i, 1] = newCps[i, 0] - dm1 * scale1;
             }
         }
 
-        // Row 2 (Exact G2 anchored relative to solved Row 1 along fixed outward direction -dm1)
+        // Row 2 (Exact G2 anchored relative to solved Row 1 along fixed outward direction -dm1 * flipTanSign)
         if (effectiveK >= 2 && q1 != null && q2 != null && c22S > 1e-12)
         {
             var b2 = new Vec3[nU];
@@ -490,11 +492,11 @@ public static class AlignSolver
 
             for (int i = 0; i < nU; i++)
             {
-                Vec3 dm1 = (q1[i] - q0[i]) * crossSign;
-                Vec3 dm2 = (q2[i] - q0[i]) * crossSign;
+                Vec3 dm1 = (q1[i] - q0[i]) * baseCrossSign;
+                Vec3 dm2 = (q2[i] - q0[i]) * baseCrossSign;
                 b2[i] = (dm2 * m2Coeff + dm1 * m1Coeff) / c22S;
 
-                Vec3 outwardUnit = (-dm1).UnitizeOrDefault(Vec3.YAxis);
+                Vec3 outwardUnit = (-dm1 * flipTanSign).UnitizeOrDefault(Vec3.YAxis);
                 Vec3 origArm12 = origCps[i, 2] - origCps[i, 1];
                 double origArm12OutwardLen = System.Math.Max(
                     Vec3.Dot(origArm12, outwardUnit),
@@ -512,13 +514,13 @@ public static class AlignSolver
 
             for (int i = 0; i < nU; i++)
             {
-                Vec3 dm1 = (q1[i] - q0[i]) * crossSign;
+                Vec3 dm1 = (q1[i] - q0[i]) * baseCrossSign;
                 newCps[i, 2] = newCps[i, 0] + b2[i] + dm1 * (gamma0 * dirCoeff);
             }
         }
 
         // Row 3 (Exact G3 via Faa di Bruno: S_vvv = -alpha^3 M_www - 3 alpha gamma M_ww + delta M_w,
-        // anchored relative to solved Row 2 along fixed outward direction -dm1)
+        // anchored relative to solved Row 2 along fixed outward direction -dm1 * flipTanSign)
         if (effectiveK >= 3 && q1 != null && q2 != null && q3 != null && c33S > 1e-12)
         {
             var b3 = new Vec3[nU];
@@ -528,9 +530,9 @@ public static class AlignSolver
 
             for (int i = 0; i < nU; i++)
             {
-                Vec3 dm1 = (q1[i] - q0[i]) * crossSign;
-                Vec3 dm2 = (q2[i] - q0[i]) * crossSign;
-                Vec3 dm3 = (q3[i] - q0[i]) * crossSign;
+                Vec3 dm1 = (q1[i] - q0[i]) * baseCrossSign;
+                Vec3 dm2 = (q2[i] - q0[i]) * baseCrossSign;
+                Vec3 dm3 = (q3[i] - q0[i]) * baseCrossSign;
 
                 Vec3 mww = dm1 * c21M + dm2 * c22M;
                 Vec3 mwww = dm1 * c31M + dm2 * c32M + dm3 * c33M;
@@ -540,7 +542,7 @@ public static class AlignSolver
 
                 b3[i] = (-mwww * a3 - mww * (3.0 * alpha0 * gamma0) - ds1 * c31S - ds2 * c32S) / c33S;
 
-                Vec3 outwardUnit = (-dm1).UnitizeOrDefault(Vec3.YAxis);
+                Vec3 outwardUnit = (-dm1 * flipTanSign).UnitizeOrDefault(Vec3.YAxis);
                 Vec3 origArm23 = origCps[i, 3] - origCps[i, 2];
                 double origArm23OutwardLen = System.Math.Max(
                     Vec3.Dot(origArm23, outwardUnit),
@@ -556,7 +558,7 @@ public static class AlignSolver
 
             for (int i = 0; i < nU; i++)
             {
-                Vec3 dm1 = (q1[i] - q0[i]) * crossSign;
+                Vec3 dm1 = (q1[i] - q0[i]) * baseCrossSign;
                 newCps[i, 3] = newCps[i, 0] + b3[i] + dm1 * (delta0 * dirCoeff);
             }
         }
@@ -619,7 +621,7 @@ public static class AlignSolver
         // Evaluate master samples at every collocation station.
         var masterSamples = new EdgeSample[kCount];
         for (int s = 0; s < kCount; s++)
-            masterSamples[s] = master.EvaluateAt(stationMasterT[s], parameters.FlipMasterDirection, parameters.FlipMasterNormal);
+            masterSamples[s] = master.EvaluateAt(stationMasterT[s], parameters.FlipMasterDirection, parameters.FlipMasterNormal, parameters.FlipTangent);
 
         // Precompute rational weight sums w_r(u_s) and effective rational row basis N~_{i,r}(u_s).
         int maxRow = System.Math.Min(3, nV - 1);
@@ -688,7 +690,7 @@ public static class AlignSolver
         {
             double tG = InterpolateMonotoneTable(stationsU, stationMasterT, System.Math.Clamp(grevilleU[i], 0.0, 1.0));
             canonicalColumnMasterTOut[i] = tG;
-            grevilleNormals[i] = master.EvaluateAt(tG, parameters.FlipMasterDirection, parameters.FlipMasterNormal)
+            grevilleNormals[i] = master.EvaluateAt(tG, parameters.FlipMasterDirection, parameters.FlipMasterNormal, parameters.FlipTangent)
                 .SurfaceNormal.UnitizeOrDefault(Vec3.ZAxis);
         }
         stationsUOut = stationsU;
@@ -838,6 +840,11 @@ public static class AlignSolver
             // and ignore master endpoint adjacent tangents when Partial places that end in the master interior.
             Vec3? startAdjTan = parameters.FlipMasterDirection ? master.AdjacentEndTangent : master.AdjacentStartTangent;
             Vec3? endAdjTan = parameters.FlipMasterDirection ? master.AdjacentStartTangent : master.AdjacentEndTangent;
+            if (parameters.FlipTangent)
+            {
+                if (startAdjTan.HasValue) startAdjTan = -startAdjTan.Value;
+                if (endAdjTan.HasValue) endAdjTan = -endAdjTan.Value;
+            }
             if (parameters.Partial || isProjectMode)
             {
                 if (isProjectMode || t0 > 1e-3) startAdjTan = null;
@@ -1017,7 +1024,8 @@ public static class AlignSolver
         {
             EvaluateMasterStripOutwardDerivatives(
                 master.UntrimmedStrip, stationMasterT, parameters.FlipMasterDirection,
-                out masterMwOut, out masterMwwOut, out masterMwwwOut);
+                out masterMwOut, out masterMwwOut, out masterMwwwOut,
+                flipTangent: parameters.FlipTangent);
         }
 
         var evalSvv = new Vec3[kCount];
@@ -2135,7 +2143,7 @@ public static class AlignSolver
         {
             double frac = (double)m / (polyN - 1);
             double tm = t0 + frac * (t1 - t0);
-            masterPts[m] = master.EvaluateAt(tm, parameters.FlipMasterDirection, parameters.FlipMasterNormal).Position;
+            masterPts[m] = master.EvaluateAt(tm, parameters.FlipMasterDirection, parameters.FlipMasterNormal, parameters.FlipTangent).Position;
             masterArc[m] = m == 0 ? 0.0 : masterArc[m - 1] + Vec3.Distance(masterPts[m - 1], masterPts[m]);
         }
         double totalMasterArc = masterArc[polyN - 1];
@@ -2308,7 +2316,8 @@ public static class AlignSolver
         bool flipMasterDirection,
         out Vec3[] mwOut,
         out Vec3[]? mwwOut,
-        out Vec3[]? mwwwOut)
+        out Vec3[]? mwwwOut,
+        bool flipTangent = false)
     {
         int n = strip.Row0.Length;
         int deg = strip.AlongDegree;
@@ -2321,7 +2330,8 @@ public static class AlignSolver
         mwwOut = strip.Row2 != null ? new Vec3[kCount] : null;
         mwwwOut = (strip.Row2 != null && strip.Row3 != null) ? new Vec3[kCount] : null;
 
-        double crossSign = strip.FlipCrossDirection ? -1.0 : 1.0;
+        double baseCrossSign = strip.FlipCrossDirection ? -1.0 : 1.0;
+        double flipTanSign = flipTangent ? -1.0 : 1.0;
         int stride = deg + 1;
         Span<double> basis = stride <= 32 ? stackalloc double[stride] : new double[stride];
 
@@ -2342,18 +2352,19 @@ public static class AlignSolver
                 if (strip.Row3 != null) q3 += strip.Row3[start + j] * b;
             }
 
-            Vec3 dm1 = (q1 - q0) * crossSign;
-            mwOut[s] = -dm1 * strip.CrossC11;
+            // Flipping tangent reverses odd-order outward derivatives (Mw, Mwww) while keeping Mww invariant.
+            Vec3 dm1 = (q1 - q0) * baseCrossSign;
+            mwOut[s] = -dm1 * (strip.CrossC11 * flipTanSign);
 
             if (mwwOut != null)
             {
-                Vec3 dm2 = (q2 - q0) * crossSign;
+                Vec3 dm2 = (q2 - q0) * baseCrossSign;
                 mwwOut[s] = dm1 * strip.CrossC21 + dm2 * strip.CrossC22;
 
                 if (mwwwOut != null)
                 {
-                    Vec3 dm3 = (q3 - q0) * crossSign;
-                    mwwwOut[s] = -(dm1 * strip.CrossC31 + dm2 * strip.CrossC32 + dm3 * strip.CrossC33);
+                    Vec3 dm3 = (q3 - q0) * baseCrossSign;
+                    mwwwOut[s] = -(dm1 * strip.CrossC31 + dm2 * strip.CrossC32 + dm3 * strip.CrossC33) * flipTanSign;
                 }
             }
         }
@@ -2851,7 +2862,7 @@ public static class AlignSolver
             tG = t0 + frac * (t1 - t0);
         }
 
-        EdgeSample ms = master.EvaluateAt(tG, parameters.FlipMasterDirection, parameters.FlipMasterNormal);
+        EdgeSample ms = master.EvaluateAt(tG, parameters.FlipMasterDirection, parameters.FlipMasterNormal, parameters.FlipTangent);
 
         if (ms.HasSurface)
         {
@@ -3121,7 +3132,7 @@ public static class AlignSolver
             GetCvLocalFrame(i, 1, nU, nV, master, parameters, canonicalColumnMasterT,
                 out colCross[i], out colEdge[i], out colNorm[i]);
             colSamples[i] = master.EvaluateAt(
-                canonicalColumnMasterT[i], parameters.FlipMasterDirection, parameters.FlipMasterNormal);
+                canonicalColumnMasterT[i], parameters.FlipMasterDirection, parameters.FlipMasterNormal, parameters.FlipTangent);
         }
 
         bool touchedRow1 = false;
@@ -3215,7 +3226,7 @@ public static class AlignSolver
         var basisU = EvaluateBasisTable(stationsU, nU, uDeg, canonical.UKnots);
         var masterSamples = new EdgeSample[kCount];
         for (int s = 0; s < kCount; s++)
-            masterSamples[s] = master.EvaluateAt(stationMasterT[s], parameters.FlipMasterDirection, parameters.FlipMasterNormal);
+            masterSamples[s] = master.EvaluateAt(stationMasterT[s], parameters.FlipMasterDirection, parameters.FlipMasterNormal, parameters.FlipTangent);
 
         int maxRow = System.Math.Min(3, nV - 1);
         var wRow = new double[maxRow + 1, kCount];
