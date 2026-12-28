@@ -3,7 +3,7 @@
     Generates FreeformBlend.rui (Rhino 8/9 SVG-native toolbar file) from the standalone SVG icons.
 .DESCRIPTION
     Builds a deterministic RhinoUI v5.0 XML toolbar container with:
-    - 1 Toolbar Group + 1 Toolbar ("FreeformBlend")
+    - 1 Toolbar Group + 1 Toolbar ("NTR Alias")
     - 13 buttons organized by workflow (Surface Creation -> Surface Edit & Align -> Curve Tools)
     - 22 bilingual (English + Simplified Chinese) macros (9 buttons map Query Edit to Right-Click)
     - 13 embedded Light/Dark SVG icon entries
@@ -248,13 +248,13 @@ $ruiContent = @"
   <tool_bar_groups>
     <tool_bar_group guid="$groupGuid" dock_bar_guid="$dockBarGuid" dock_bar_guid64="$dockBarGuid64" active_tool_bar_group="$groupItemGuid" single_file="False" hide_single_tab="False" point_floating="200,200">
       <text>
-        <locale_1033>FreeformBlend</locale_1033>
-        <locale_2052>FreeformBlend</locale_2052>
+        <locale_1033>NTR Alias</locale_1033>
+        <locale_2052>NTR Alias</locale_2052>
       </text>
       <tool_bar_group_item guid="$groupItemGuid" major_version="1" minor_version="1">
         <text>
-          <locale_1033>FreeformBlend</locale_1033>
-          <locale_2052>FreeformBlend</locale_2052>
+          <locale_1033>NTR Alias</locale_1033>
+          <locale_2052>NTR Alias</locale_2052>
         </text>
         <tool_bar_id>$toolbarGuid</tool_bar_id>
       </tool_bar_group_item>
@@ -263,8 +263,8 @@ $ruiContent = @"
   <tool_bars>
     <tool_bar guid="$toolbarGuid" item_display_style="bitmap_only">
       <text>
-        <locale_1033>FreeformBlend</locale_1033>
-        <locale_2052>FreeformBlend</locale_2052>
+        <locale_1033>NTR Alias</locale_1033>
+        <locale_2052>NTR Alias</locale_2052>
       </text>
 $($toolbarItemsXml.ToString().TrimEnd())
     </tool_bar>

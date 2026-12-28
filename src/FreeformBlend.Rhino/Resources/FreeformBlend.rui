@@ -5,13 +5,13 @@
   <tool_bar_groups>
     <tool_bar_group guid="aefe7c3b-7c77-b73c-5e38-028b00162372" dock_bar_guid="1700e5d7-4439-c1cc-eb30-6915c231e949" dock_bar_guid64="622adf50-37ea-8915-2f13-9a6351eb1e39" active_tool_bar_group="139a88f3-7a31-afd2-fa75-8a1b6e07ec1c" single_file="False" hide_single_tab="False" point_floating="200,200">
       <text>
-        <locale_1033>FreeformBlend</locale_1033>
-        <locale_2052>FreeformBlend</locale_2052>
+        <locale_1033>NTR Alias</locale_1033>
+        <locale_2052>NTR Alias</locale_2052>
       </text>
       <tool_bar_group_item guid="139a88f3-7a31-afd2-fa75-8a1b6e07ec1c" major_version="1" minor_version="1">
         <text>
-          <locale_1033>FreeformBlend</locale_1033>
-          <locale_2052>FreeformBlend</locale_2052>
+          <locale_1033>NTR Alias</locale_1033>
+          <locale_2052>NTR Alias</locale_2052>
         </text>
         <tool_bar_id>964f3a3a-18c8-d32f-9a04-b7ccb766b1fa</tool_bar_id>
       </tool_bar_group_item>
@@ -20,8 +20,8 @@
   <tool_bars>
     <tool_bar guid="964f3a3a-18c8-d32f-9a04-b7ccb766b1fa" item_display_style="bitmap_only">
       <text>
-        <locale_1033>FreeformBlend</locale_1033>
-        <locale_2052>FreeformBlend</locale_2052>
+        <locale_1033>NTR Alias</locale_1033>
+        <locale_2052>NTR Alias</locale_2052>
       </text>
       <tool_bar_item guid="7335fd33-40b9-723a-75d7-99c46b0536f2">
         <left_macro_id>4416f90b-2feb-dcde-2ca2-307177b10c4e</left_macro_id>

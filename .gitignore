@@ -16,3 +16,6 @@ TestResults/
 *.yak
 *.3dmbak
 *.bak
+
+# Generated local workbench (auto-updated by .githooks)
+docs/workbench.html

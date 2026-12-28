@@ -16,7 +16,7 @@ using FreeformBlend.Rhino.Persistence;
 using FreeformBlend.Rhino.Shared;
 using Rhino.PlugIns;
 
-[assembly: PlugInDescription(DescriptionType.Organization, "FreeformBlend")]
+[assembly: PlugInDescription(DescriptionType.Organization, "NTR Alias")]
 [assembly: PlugInDescription(DescriptionType.WebSite, "")]
 [assembly: Guid("9C4F7A12-3E8B-4D19-A2E6-5B8C1F0E4A91")]
 

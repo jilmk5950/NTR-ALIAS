@@ -1,0 +1,448 @@
+{
+  "project": {
+    "name": "NTR Alias",
+    "subtitle": "Rhino 9 · Alias-Style Class-A Surfacing & Curve Modeling Command Workbench",
+    "targetFramework": "net8.0",
+    "rhinoVersion": "Rhino 9",
+    "toolbarRui": "src/FreeformBlend.Rhino/Resources/FreeformBlend.rui"
+  },
+  "statuses": [
+    { "id": "stable", "label": "已稳定", "color": "#10B981" },
+    { "id": "polishing", "label": "精修打磨", "color": "#38BDF8" },
+    { "id": "phase1_done", "label": "Phase 1 已交付", "color": "#818CF8" },
+    { "id": "in_progress", "label": "开发中", "color": "#F59E0B" },
+    { "id": "known_issue", "label": "含已知问题", "color": "#F43F5E" },
+    { "id": "discovered", "label": "待登记新命令", "color": "#94A3B8" }
+  ],
+  "groups": [
+    { "id": "surface-create", "label": "曲面创建", "subtitle": "Surface Creation" },
+    { "id": "surface-edit", "label": "曲面编辑与对齐", "subtitle": "Surface Edit & Align" },
+    { "id": "curve-tools", "label": "曲线工具", "subtitle": "Curve Tools" }
+  ],
+  "commands": [
+    {
+      "id": "FreeformBlend",
+      "shortText": "Blend",
+      "zhName": "自由曲面混接",
+      "group": "surface-create",
+      "editCommand": "FreeformBlendEdit",
+      "icon": "FreeformBlend",
+      "aliasRef": "Alias 2026 — Surfaces > Freeform Blend",
+      "status": "stable",
+      "phase": "Phase 2 已稳定",
+      "progress": 95,
+      "summary": "面向 A 级曲面建模的双边自由混接核心命令，支持显式单跨 Bézier 阶数/跨数锁定、统一 Flow Control 边界对齐、VSR 风格手工 CV 精修与完整 History 重放。",
+      "completed": [
+        "显式单跨 Bézier 控制（U/V 阶数 1–9，默认 1×1 单跨）与实时 G0/G1/G2 连续性偏差评估",
+        "统一 Flow Control（Default / Edge Align / Connect / Extend / Perpendicular）与严格平面 Connect 约束",
+        "S1/S2 深色 HUD 连续性药丸与 Start/End Flow 可点击边缘徽章（与 Surface Fillet 视觉规范统一）",
+        "3D 视口 Form Factor 拖拽箭头、Shift 对称缩放、Modify Range 端点拖拽（接入共享 CurveDragOsnapHelper）",
+        "完整 UserDictionary 持久化、原生 ReplayHistory 自动重放与 FreeformBlendEdit Query Edit",
+        "支持先弹浮动面板再拾取物件的 Alias 风格预选工作流（PreSelectionHost）"
+      ],
+      "backlog": [
+        "持续跟进复杂修剪多面边界在 Extreme Flow Control 下的极简分面回归验证"
+      ],
+      "knownIssues": [],
+      "docs": [
+        { "label": "README.md", "path": "README.md" }
+      ],
+      "filePatterns": [
+        "^src/FreeformBlend\\.Core/Models/BlendModels\\.cs$",
+        "^src/FreeformBlend\\.Core/Solver/(SingleSpanBlendSolver|MultiSurfaceBlendSolver|EdgeAligner|CvOffsetRemapper)\\.cs$",
+        "^src/FreeformBlend\\.Core/Analysis/ContinuityAnalyzer\\.cs$",
+        "^src/FreeformBlend\\.Rhino/Commands/FreeformBlend(Edit)?Command\\.cs$",
+        "^src/FreeformBlend\\.Rhino/Geometry/(BlendSolveService|FlowControlResolver|BoundaryChainSampler|CosSupportResolver)\\.cs$",
+        "^src/FreeformBlend\\.Rhino/Interaction/Blend(DisplayConduit|EditSession|MouseCallback)\\.cs$",
+        "^src/FreeformBlend\\.Rhino/Persistence/BlendDefinition\\.cs$",
+        "^src/FreeformBlend\\.Rhino/UI/FreeformBlendDialog\\.cs$",
+        "^tests/FreeformBlend\\.Core\\.Tests/SingleSpanBlendSolverTests\\.cs$"
+      ]
+    },
+    {
+      "id": "FreeformFillet",
+      "shortText": "Fillet",
+      "zhName": "曲面圆角",
+      "group": "surface-create",
+      "editCommand": "FreeformFilletEdit",
+      "icon": "FreeformFillet",
+      "aliasRef": "Alias 2026 — Surfaces > Surface Fillet",
+      "status": "polishing",
+      "phase": "Phase 2 (S1-S3 已验收)",
+      "progress": 88,
+      "summary": "两面组 A 级自由倒角命令，全断面统一为纯非有理多项式 B 样条，已完成 S1 非对称 Bias/Lead、S2 3-span G2 Curvature/Arc + Specify Both、S3 闭合循环与多面局部 Auto Trim。",
+      "completed": [
+        "Phase 1 完整闭环：Radius / Arc Chord / Existing Theoretical 三构造类型与 G0–G3 全非有理断面",
+        "S1 非对称控制：Bias 接触线比例（全构造模式）与 Lead 肩部切矢比例（含对称对数滑块）",
+        "S2 3-span 非有理 G2 Curvature/Arc 圆弧核心 + Specify = Both 双目标反求",
+        "S3 闭合循环 U 向周期 C2 倒角、可变半径连续 U 拖拽、Curvature Comb MinR 极值高亮与 Polysurface 局部面 Auto Trim",
+        "多面可变半径手柄同步与无碰撞 2D HUD 药丸（f6ecfb8）",
+        "X-Ray 双层 CV 控制网渲染与 3 层防递归 COS/Auto-Trim History 保护"
+      ],
+      "backlog": [
+        "多面默认 Output Type 自动判定为 Multiple Surfaces（独立小改动）",
+        "极端交错多面（如 CP8555#3）在 Arc/Chord 与 Extend 下的长悬挑延伸优化",
+        "多面倒角 Path B 按父面接缝分治的极简 Bezier 分面打磨（对标 Alias 2–3 块）",
+        "S4（可选/暂缓）：VSR 风格 Custom 手动 CV 精修与 Live Global G1/G2 Re-Match"
+      ],
+      "knownIssues": [
+        {
+          "title": "多面倒角碎面过多与极端悬挑截断（待持续排查）",
+          "detail": "部分复杂交错多面（如 CP8555#3 / Pink CP13206）在 Path A 下仍会产出过多 Bezier 碎面或在 Arc/Chord Extend 下截断；详情与已踩坑记录见 Known Issues 文档。",
+          "doc": "docs/FreeformFillet-Known-Issues.md"
+        }
+      ],
+      "docs": [
+        { "label": "Phase 2 路线图", "path": "docs/FreeformFillet-Phase2-Roadmap.md" },
+        { "label": "已知问题与排查记录", "path": "docs/FreeformFillet-Known-Issues.md" },
+        { "label": "测试场景 (3dm)", "path": "docs/FreeformFillet-TestScene.3dm" },
+        { "label": "手工测试计划 v2", "path": "docs/FreeformFillet-Phase1-Manual-Test-Plan-v2.docx" }
+      ],
+      "filePatterns": [
+        "^src/FreeformBlend\\.Core/Fillet/Fillet.*\\.cs$",
+        "^src/FreeformBlend\\.Rhino/Commands/FreeformFillet(Edit)?Command\\.cs$",
+        "^src/FreeformBlend\\.Rhino/Geometry/Fillet.*\\.cs$",
+        "^src/FreeformBlend\\.Rhino/Interaction/Fillet.*\\.cs$",
+        "^src/FreeformBlend\\.Rhino/Persistence/Fillet.*\\.cs$",
+        "^src/FreeformBlend\\.Rhino/UI/FreeformFilletDialog\\.cs$",
+        "^tests/FreeformBlend\\.Core\\.Tests/FilletSolverTests\\.cs$"
+      ]
+    },
+    {
+      "id": "FreeformSquare",
+      "shortText": "Square",
+      "zhName": "四边面",
+      "group": "surface-create",
+      "editCommand": "FreeformSquareEdit",
+      "icon": "FreeformSquare",
+      "aliasRef": "Alias 2026 — Surfaces > Boundary Surfaces > Square",
+      "status": "phase1_done",
+      "phase": "Phase 1 已交付",
+      "progress": 75,
+      "summary": "Alias 风格四边边界曲面命令，采用四边耦合 SPD + Damped Gauss-Newton 求解器，支持逐边 Free/G0/G1/G2 连续性、Collinear、Rebuild、Linear/Cubic 混合及 Auto 单节点插点。",
+      "completed": [
+        "四边耦合求解器：逐边 Free / G0 / G1 / G2、角点兼容 Collinear、Rebuild 均布弦长平滑",
+        "1-3 / 2-4 Blend、Linear / Cubic（Coons-Hermite）与第 3 排及更深 CV 的 Cubic Influence",
+        "Fairing 光顺、Explicit Control 与 Auto 逐次单节点插点（Max New Spans + Midpoint）",
+        "支持 BoundaryPickerHelper（ChainEdges / AutoCOS / PickSupport）与表头一键切换 UI",
+        "完整 History 持久化、FreeformSquareEdit 二次编辑与先弹面板预选工作流"
+      ],
+      "backlog": [
+        "[P1] Implied Tangent / Implied Curvature（对称面隐含连续性）",
+        "[P1] 逐边视口切矢缩放手柄（Per-Edge Viewport Tangent Scale Arrows）",
+        "[P1] 局部范围端点拖拽（Partial / Sub-Range Boundary Trimming）",
+        "[P2] 三边退化曲面（3-Sided / Degenerate Square）",
+        "[P2] Custom（VSR 风格）手动 CV 拖拽编辑模式",
+        "复杂扭曲修剪边 G2 收敛强化与 3dm 回归测试场景库"
+      ],
+      "knownIssues": [],
+      "docs": [
+        { "label": "Phase 2 路线图与待办", "path": "docs/FreeformSquare-Phase2-Roadmap.md" }
+      ],
+      "filePatterns": [
+        "Square"
+      ]
+    },
+    {
+      "id": "FreeformDraft",
+      "shortText": "Draft",
+      "zhName": "多曲面拔模 / 翻边",
+      "group": "surface-create",
+      "editCommand": "FreeformDraftEdit",
+      "icon": "FreeformDraft",
+      "aliasRef": "Alias 2026 — Surfaces > Draft Surfaces > Multi-Surface Draft",
+      "status": "in_progress",
+      "phase": "Phase 1 MVP 已落地",
+      "progress": 55,
+      "summary": "多面拔模与法兰延展命令，采用独立纯非有理曲面 + 自动 Rhino Group 输出，默认 True Mold Draft 真实模具脱模角并内置 G0 尖角链 Intersect Flanges 自动求交裁剪。",
+      "completed": [
+        "纯非有理 B 样条 Core 拔模求解器（DraftFrameBuilder / DraftSurfaceSolver）与 13 项单测",
+        "双模式一键切换：True Mold Draft（默认，防倒扣真实脱模角）与 Vector Tilt（矢量倾角）",
+        "G0 尖角链拓扑识别（DraftChainResolver）与 3-Pass 角点求交裁剪（DraftCornerIntersector）",
+        "MultiLivePreviewHelper 零 Undo 污染多面实时预览与 Zebra/EMap 继承（20ms 节流）",
+        "共享 GroupFeatureId + MemberObjectIds 序列化、Create History 与 FreeformDraftEdit",
+        "SVG 图标、RUI 工具栏接入与先弹面板预选工作流"
+      ],
+      "backlog": [
+        "Phase 1 验收：在 Rhino 9 完成手工测试计划全项回归（True Mold / G0 Intersect / Group / History）",
+        "Phase 2：Crown（拱度控制，保持纯非有理表达）",
+        "Phase 2：Trim Convert（裁剪转换干净四边自然曲面）",
+        "Phase 2：Shift+Click 可变多站手柄（PCHIP 保形插值变角度拔模）",
+        "Phase 3：批量非连通链、Modify Range 起止范围裁剪与拔模角诊断覆盖层"
+      ],
+      "knownIssues": [],
+      "docs": [
+        { "label": "需求与演进路线图", "path": "docs/FreeformDraft-Roadmap.md" },
+        { "label": "Phase 1 手工测试计划", "path": "docs/FreeformDraft-Phase1-Manual-Test-Plan.docx" }
+      ],
+      "filePatterns": [
+        "Draft",
+        "MultiLivePreviewHelper\\.cs$"
+      ]
+    },
+    {
+      "id": "FreeformAlign",
+      "shortText": "Align",
+      "zhName": "曲面 / 曲线对齐",
+      "group": "surface-edit",
+      "editCommand": "FreeformAlignEdit",
+      "icon": "FreeformAlign",
+      "aliasRef": "Alias 2026 — Object Edit > Align (Surface & Curve)",
+      "status": "stable",
+      "phase": "Phase 2 已稳定",
+      "progress": 95,
+      "summary": "统一曲面与曲线对齐命令，覆盖 G0–G3 连续性、Project / Vector / Use-COS 工作流、VSR 风格 Custom CV 手工编辑、实时 In-Place 重对齐与最新 Flip Tan 视口箭头。",
+      "completed": [
+        "统一曲面 Align 与曲线 Curve Align 工作流（自动识别拾取对象并在原坐标平滑切换面板）",
+        "Project / Vector（含 Normal 模式）/ Use-COS 多种投影对齐方向与参数解耦",
+        "VSR 风格 Custom CV 手动控制点精修模式与实时重匹配",
+        "最新：新增 Flip Tan 选项与可点击视口切向翻转箭头（62d1666）",
+        "支持 Move / PointsOn / Rebuild 触发的实时 In-Place History 重对齐与断链统一处理",
+        "支持先弹浮动面板再拾取物件的预选工作流（PreSelectionHost）"
+      ],
+      "backlog": [
+        "持续收集复杂多边修剪 COS 对齐场景下的边界精度回归案例"
+      ],
+      "knownIssues": [],
+      "docs": [],
+      "filePatterns": [
+        "^src/FreeformBlend\\.Core/Align/(Align|CurveAlign).*\\.cs$",
+        "^src/FreeformBlend\\.Rhino/Commands/FreeformAlign(Edit)?Command\\.cs$",
+        "^src/FreeformBlend\\.Rhino/Geometry/(Align|CurveAlign).*\\.cs$",
+        "^src/FreeformBlend\\.Rhino/Interaction/(Align|CurveAlign).*\\.cs$",
+        "^src/FreeformBlend\\.Rhino/Persistence/(Align|CurveAlign).*\\.cs$",
+        "^src/FreeformBlend\\.Rhino/UI/Freeform(Curve)?AlignDialog\\.cs$",
+        "^src/FreeformBlend\\.Rhino/Shared/AlignVectorHelper\\.cs$",
+        "^tests/FreeformBlend\\.Core\\.Tests/(Align|CurveAlign).*Tests\\.cs$"
+      ]
+    },
+    {
+      "id": "FreeformSymmetryAlign",
+      "shortText": "SymAlign",
+      "zhName": "对称平面对齐",
+      "group": "surface-edit",
+      "editCommand": "FreeformSymmetryAlignEdit",
+      "icon": "FreeformSymmetryAlign",
+      "aliasRef": "Alias 2026 — Object Edit > Align > Symmetry Plane Align",
+      "status": "stable",
+      "phase": "Phase 1 已交付",
+      "progress": 92,
+      "summary": "面向汽车/产品中线建模的曲面与曲线对称平面对齐命令，约束边界位置与跨向切矢/曲率严格满足镜像平面连续性。",
+      "completed": [
+        "同时支持曲面边界与曲线端点相对对称平面的 G0 / G1 / G2 对齐",
+        "完整 History 持久化与 FreeformSymmetryAlignEdit 查询编辑",
+        "独立 3D 显示导管、鼠标交互手柄与 Core 数学求解单元测试覆盖",
+        "SVG 图标、RUI 工具栏集成与先弹面板预选工作流"
+      ],
+      "backlog": [
+        "后续按需与 FreeformSquare Phase 2 的 Implied Tangent / Implied Curvature 共享对称面模型"
+      ],
+      "knownIssues": [],
+      "docs": [],
+      "filePatterns": [
+        "SymmetryAlign"
+      ]
+    },
+    {
+      "id": "FreeformSymmetricModeling",
+      "shortText": "SymModel",
+      "zhName": "对称建模",
+      "group": "surface-edit",
+      "editCommand": "FreeformSymmetricModelingEdit",
+      "icon": "FreeformSymmetricModeling",
+      "aliasRef": "Alias 2026 — Object Edit > Symmetric Modeling",
+      "status": "known_issue",
+      "phase": "Phase 1 已交付 (含已知问题)",
+      "progress": 82,
+      "summary": "支持双向实时 CV 镜像的曲线与单面曲面对称建模命令，内置多种自定义对称面定义与刚体跟随（Plane Follows Object）。",
+      "completed": [
+        "World XZ/YZ/XY、CPlane、2 Points、3 Points、Pick Plane（带历史联动）多种对称平面模式",
+        "双向实时 CV 镜像（Phase 0 Idle diff 同步，保留 GripsOn 与 Zebra/EMap）",
+        "Plane Follows Object 整物体刚体平移/旋转/等比缩放同步跟随",
+        "节点向量与有理权重对称化、单面裁剪边界保留（ChangeSurface + RebuildEdges）",
+        "FreeformSymmetricModelingEdit 支持修改平面、翻转主侧与 Remove Sym"
+      ],
+      "backlog": [
+        "探索 Rhino 原生 CustomObjectGrips 或 Transform 事务内同步以解决 AutoGumball 消失",
+        "排查延迟写回 UserDictionary（避免 ModifyAttributes）仅用单次 GripUpdate 是否可保活 Gumball",
+        "评估可选的 Alias 风格独立 CV 雕塑拖拽命令（与原生点编辑互补）"
+      ],
+      "knownIssues": [
+        {
+          "title": "拖拽镜像控制点后 Rhino 原生 AutoGumball 消失",
+          "detail": "Idle Phase 0 二次 Replace/GripUpdate + ModifyAttributes 触发 OnReplaceObject 导致 AutoGumball 隐藏；另一侧镜像几何更新正常，需重新点选控制点唤出。已记录 3 种已验证回退方案避免重复踩坑。",
+          "doc": "docs/FreeformSymmetricModeling-Known-Issues.md"
+        }
+      ],
+      "docs": [
+        { "label": "已知问题与排查记录", "path": "docs/FreeformSymmetricModeling-Known-Issues.md" }
+      ],
+      "filePatterns": [
+        "SymmetricModeling"
+      ]
+    },
+    {
+      "id": "FreeformExtend",
+      "shortText": "Extend",
+      "zhName": "沿边延伸",
+      "group": "surface-edit",
+      "editCommand": null,
+      "icon": "FreeformExtend",
+      "aliasRef": "Alias 2026 — Object Edit > Extend (Along Edge)",
+      "status": "stable",
+      "phase": "Phase 1 已验收",
+      "progress": 95,
+      "summary": "原地 In-Place 单面自然边沿边延伸/缩短命令，支持异号自由正延负缩、Mid 平移保倾角、G1 链选与 Inter Continuity Check，具备 60fps 三层拖拽优化。",
+      "completed": [
+        "单跨 de Casteljau / 多跨多项式外推 / Boehm 裁切精确 1D 算子（支持有理 NURBS）",
+        "两端角点独立自由正延负缩（-95% 安全下限），Distance 与 Percentage 双模式",
+        "Mid 手柄公共增量平移确保调斜倾角严格保持、跨零零跳动",
+        "60fps 三层拖拽优化：Core 预计算伪逆矩阵 + 16×16 轻量网格预览 + SyncDragValuesOnly",
+        "Chain Select G1 链选与多面 Inter Continuity Check（G0/G1/G2 徽章）"
+      ],
+      "backlog": [
+        "可选扩展：自由曲线（Curve）端点 Along Edge 延展/缩短",
+        "可选扩展：视口捕捉吸附至控制点 / 参考曲线 / 网格"
+      ],
+      "knownIssues": [],
+      "docs": [
+        { "label": "交付总结与架构记录", "path": "docs/FreeformExtend-Summary.md" }
+      ],
+      "filePatterns": [
+        "Extend"
+      ]
+    },
+    {
+      "id": "FreeformPlanarizeHull",
+      "shortText": "PlanHull",
+      "zhName": "控制点行平面化",
+      "group": "surface-edit",
+      "editCommand": null,
+      "icon": "FreeformPlanarizeHull",
+      "aliasRef": "Alias 2026 — Surface Edit > Planarize Hull",
+      "status": "stable",
+      "phase": "Phase 1 已交付",
+      "progress": 95,
+      "summary": "原地修改（In-Place）控制点行平面化命令，支持单面未裁剪/裁剪曲面、View based（默认）与 Best fit 闭式解、直接视口 Hull 线拾取与 Shift 跨面多选。",
+      "completed": [
+        "单行 Best fit 2D 子空间协方差闭式解（O(n) 且首尾 CV 零漂移，闭合行回退 3D PCA）",
+        "Adaptive / Closest boundary / Closest point 三种投影方向与防飞点夹角保护",
+        "屏幕空间 Hull 线直接 Hit-Test、悬停金线高亮与 Shift+左键跨面多选（各自独立计算平面）",
+        "单面裁剪曲面通过 ChangeSurface + RebuildEdges 尽量保留 Trim 边界",
+        "先弹浮动面板预选工作流与原子单步 Undo 提交"
+      ],
+      "backlog": [],
+      "knownIssues": [],
+      "docs": [],
+      "filePatterns": [
+        "PlanarizeHull"
+      ]
+    },
+    {
+      "id": "FreeformCurveBlend",
+      "shortText": "CrvBlend",
+      "zhName": "曲线混接",
+      "group": "curve-tools",
+      "editCommand": "FreeformCurveBlendEdit",
+      "icon": "FreeformCurveBlend",
+      "aliasRef": "Alias 2026 — Curves > Blend Curve",
+      "status": "stable",
+      "phase": "Phase 1 已稳定",
+      "progress": 95,
+      "summary": "Alias 风格实时自由曲线混接命令，默认使用 Curve Flow 对齐，内置共享 OSnap 沿线滑点锚点、统一橙黄 CV 控制网渲染与 Scheme A Create History。",
+      "completed": [
+        "实时更新混接求解（支持 G0–G3 连续性与显式阶数/跨数控制）",
+        "默认 Curve Flow 对齐与共享 CurveDragOsnapHelper 沿曲线锚点捕捉（Alt 临时屏蔽）",
+        "统一橙色控制多边形 + 暖黄方形 CV 渲染风格与错位防遮挡手柄",
+        "Scheme A Create History 与 FreeformCurveBlendEdit 查询编辑",
+        "先弹浮动面板预选工作流与 RUI 工具栏接入"
+      ],
+      "backlog": [],
+      "knownIssues": [],
+      "docs": [],
+      "filePatterns": [
+        "CurveBlend",
+        "CurveContinuityAnalyzer\\.cs$"
+      ]
+    },
+    {
+      "id": "FreeformCurveFillet",
+      "shortText": "CrvFillet",
+      "zhName": "曲线圆角",
+      "group": "curve-tools",
+      "editCommand": "FreeformCurveFilletEdit",
+      "icon": "FreeformCurveFillet",
+      "aliasRef": "Alias 2026 — Curves > Fillet Curves",
+      "status": "stable",
+      "phase": "Phase 2 已同步",
+      "progress": 95,
+      "summary": "与 Surface Fillet Phase 2 完整同步的曲线圆角命令，支持非对称 Bias/Lead、G2 Curvature/Arc、MinR 曲率极值评估与 FreeformCurveFilletEdit 持久化编辑。",
+      "completed": [
+        "完整同步 Surface Fillet Phase 2 能力：Bias / Lead 非对称控制",
+        "支持 G0 / G1 Circular / G1 Tangent / G2 Curvature / G2 Curvature/Arc / G3 断面形态",
+        "实测最小曲率半径（MinR）分析与自动最小半径保护",
+        "完整 History 重放与 FreeformCurveFilletEdit 二次编辑",
+        "先弹浮动面板预选工作流与防抖编辑提交 FlushPendingEdits"
+      ],
+      "backlog": [],
+      "knownIssues": [],
+      "docs": [],
+      "filePatterns": [
+        "CurveFillet"
+      ]
+    },
+    {
+      "id": "FreeformCurvePlanarize",
+      "shortText": "CrvPlanar",
+      "zhName": "曲线平面化",
+      "group": "curve-tools",
+      "editCommand": null,
+      "icon": "FreeformCurvePlanarize",
+      "aliasRef": "Alias 2026 — Curve Edit > Curve Planarize",
+      "status": "stable",
+      "phase": "Phase 1 已交付",
+      "progress": 95,
+      "summary": "精简高效的曲线平面化命令，支持 Best / View / CPlane 三种平面模式，多选各自独立投影，严格保留曲线阶数、节点向量、跨数与有理权重。",
+      "completed": [
+        "Best / View / CPlane 三种投影平面模式（复用 PlanarizeHullSolver 闭式解与 PCA）",
+        "多选曲线/曲面边各自独立计算目标平面；曲面边始终输出独立新曲线",
+        "严格保持 Degree / Knots / Span 数 / Rational Weights 与精确 Check Deviation 评估",
+        "Keep Originals 开关、原子单步 Undo 与先弹浮动面板预选工作流"
+      ],
+      "backlog": [],
+      "knownIssues": [],
+      "docs": [],
+      "filePatterns": [
+        "CurvePlanarize",
+        "PlanarizeCurve"
+      ]
+    },
+    {
+      "id": "FreeformCurveStretch",
+      "shortText": "CrvStretch",
+      "zhName": "曲线拉伸",
+      "group": "curve-tools",
+      "editCommand": null,
+      "icon": "FreeformCurveStretch",
+      "aliasRef": "Alias 2026 — Curve Edit > Stretch",
+      "status": "stable",
+      "phase": "Phase 1 已对齐 Alias 标准",
+      "progress": 95,
+      "summary": "按 Alias 实录标准深度打磨的开放曲线拉伸/光顺命令，采用阶次自适应最低阶变分能量、增量活曲线基准、Rhino 风格 Gumball 与 3D 切矢操纵器。",
+      "completed": [
+        "增量活曲线基准（CurrentCurve + 64 步 SessionUndoStack），零残差增减句柄与滑动三角",
+        "阶次自适应最低多项式阶变分能量矩阵（OrderEnergyMatrices）消除高阶曲线拐折与曲率反转",
+        "Floating 参数优化分离目标与自适应切矢缩放",
+        "Tangent Off 下 Rhino 风格 X/Y/Z 轴与 XY/YZ/XZ 平面 Gumball + 场景 OSnap",
+        "Tangent On 下 Alias 风格 3D 切矢旋转圆弧操纵器、实时曲率梳与 Keep Originals"
+      ],
+      "backlog": [],
+      "knownIssues": [],
+      "docs": [],
+      "filePatterns": [
+        "CurveStretch",
+        "/Stretch/"
+      ]
+    }
+  ]
+}

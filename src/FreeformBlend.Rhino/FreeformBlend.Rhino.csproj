@@ -4,8 +4,10 @@
     <RootNamespace>FreeformBlend.Rhino</RootNamespace>
     <AssemblyName>FreeformBlend</AssemblyName>
     <TargetExt>.rhp</TargetExt>
-    <Title>FreeformBlend</Title>
-    <Description>Alias-style Freeform Blend surfacing plugin for Rhino 9 with explicit single-span control, Edge Align, viewport manipulators, and history re-edit.</Description>
+    <Title>NTR Alias</Title>
+    <Product>NTR Alias</Product>
+    <Company>NTR Alias</Company>
+    <Description>NTR Alias — Alias-style Class-A surfacing and curve modeling plugin for Rhino 9.</Description>
     <Version>0.1.0</Version>
     <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
   </PropertyGroup>

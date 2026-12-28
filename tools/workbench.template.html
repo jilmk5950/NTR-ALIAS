@@ -1,0 +1,1585 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NTR Alias 命令开发工作台</title>
+  <style>
+    :root {
+      --bg: #0b111b;
+      --bg-elevated: #101826;
+      --surface: #121a27;
+      --card: #172132;
+      --card-hover: #1d2a40;
+      --border: #253349;
+      --border-strong: #334663;
+      --text: #e6edf7;
+      --text-secondary: #9cb0c9;
+      --text-muted: #6f84a0;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --success: #10b981;
+      --warning: #f59e0b;
+      --danger: #f43f5e;
+      --indigo: #818cf8;
+      --shadow: 0 18px 45px rgba(0, 0, 0, 0.45);
+      --grid-line: rgba(56, 189, 248, 0.045);
+      --code-bg: rgba(8, 13, 21, 0.72);
+    }
+
+    html[data-theme="light"] {
+      --bg: #f3f6fb;
+      --bg-elevated: #ffffff;
+      --surface: #ffffff;
+      --card: #ffffff;
+      --card-hover: #f8fbff;
+      --border: #d9e2ef;
+      --border-strong: #b9c8dc;
+      --text: #122033;
+      --text-secondary: #425670;
+      --text-muted: #6c809a;
+      --accent: #0284c7;
+      --accent-soft: rgba(2, 132, 199, 0.1);
+      --shadow: 0 16px 40px rgba(15, 23, 42, 0.12);
+      --grid-line: rgba(2, 132, 199, 0.055);
+      --code-bg: #eef3f9;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
+
+    .mono {
+      font-family: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      border-bottom: 1px solid var(--border);
+      background-color: var(--bg-elevated);
+      background-image:
+        linear-gradient(var(--grid-line) 1px, transparent 1px),
+        linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+      background-size: 28px 28px;
+      backdrop-filter: blur(10px);
+    }
+
+    .topbar-inner {
+      max-width: 1480px;
+      margin: 0 auto;
+      padding: 14px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .brand-mark {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.2), rgba(16, 185, 129, 0.18));
+      border: 1px solid var(--border-strong);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .brand-mark svg { width: 24px; height: 24px; }
+
+    .brand-title {
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .brand-pill {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+    }
+
+    .brand-sub {
+      color: var(--text-muted);
+      font-size: 12px;
+      margin-top: 1px;
+    }
+
+    .git-pulse {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 12px;
+      border-radius: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--text-secondary);
+      max-width: 100%;
+    }
+
+    .pulse-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--success);
+      box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.18);
+      flex-shrink: 0;
+    }
+
+    .pulse-dot.dirty {
+      background: var(--warning);
+      box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.18);
+    }
+
+    .git-subject {
+      max-width: 280px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--text);
+    }
+
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .segmented {
+      display: inline-flex;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 3px;
+      gap: 2px;
+    }
+
+    .seg-btn, .icon-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      padding: 6px 11px;
+      border-radius: 7px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    }
+
+    .seg-btn:hover, .icon-btn:hover { color: var(--text); background: var(--card-hover); }
+    .seg-btn.active { background: var(--accent-soft); color: var(--accent); }
+
+    .icon-btn {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      padding: 7px 10px;
+    }
+
+    .container {
+      max-width: 1480px;
+      margin: 0 auto;
+      padding: 20px 24px 48px;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      min-width: 0;
+    }
+
+    .kpi-label {
+      font-size: 12px;
+      color: var(--text-muted);
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .kpi-value {
+      font-size: 26px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin: 6px 0 4px;
+      line-height: 1.15;
+    }
+
+    .kpi-sub {
+      font-size: 12px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .status-strip {
+      display: flex;
+      height: 7px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: var(--bg);
+      margin-top: 8px;
+      gap: 1px;
+    }
+
+    .status-strip-seg { height: 100%; }
+
+    .toolbar {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      margin-bottom: 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px 14px;
+    }
+
+    .search-wrap {
+      position: relative;
+      flex: 1 1 250px;
+      min-width: 210px;
+    }
+
+    .search-input {
+      width: 100%;
+      padding: 8px 12px 8px 34px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+      outline: none;
+    }
+
+    .search-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+    .search-icon {
+      position: absolute;
+      left: 11px;
+      top: 50%;
+      transform: translateY(-50%);
+      color: var(--text-muted);
+      pointer-events: none;
+      font-size: 13px;
+    }
+
+    .filter-group {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .pill-btn {
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text-secondary);
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: all 0.14s ease;
+    }
+
+    .pill-btn:hover { border-color: var(--border-strong); color: var(--text); }
+    .pill-btn.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .pill-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+    }
+
+    .sort-select {
+      padding: 6px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+
+    .group-section { margin-bottom: 26px; }
+
+    .group-header {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      margin: 0 0 12px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .group-title { font-size: 15px; font-weight: 700; margin: 0; }
+    .group-sub { font-size: 12px; color: var(--text-muted); }
+    .group-count {
+      margin-left: auto;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .card-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(335px, 1fr));
+      gap: 14px;
+    }
+
+    .cmd-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 13px;
+      padding: 15px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+      cursor: pointer;
+      transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+    }
+
+    .cmd-card:hover {
+      transform: translateY(-2px);
+      background: var(--card-hover);
+      border-color: var(--border-strong);
+    }
+
+    .cmd-card.has-issue { border-left: 3px solid var(--danger); }
+    .cmd-card.is-polishing { border-left: 3px solid var(--accent); }
+    .cmd-card.is-progress { border-left: 3px solid var(--warning); }
+
+    .card-head {
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+    }
+
+    .cmd-icon {
+      width: 42px;
+      height: 42px;
+      border-radius: 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      padding: 5px;
+    }
+
+    .cmd-icon svg { width: 30px; height: 30px; }
+
+    .card-title-wrap { flex: 1; min-width: 0; }
+
+    .card-name-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .card-name {
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .edit-tag {
+      font-size: 10.5px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: rgba(129, 140, 248, 0.14);
+      color: var(--indigo);
+      border: 1px solid rgba(129, 140, 248, 0.3);
+      font-weight: 600;
+    }
+
+    .card-zh {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      margin-top: 2px;
+    }
+
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 999px;
+      white-space: nowrap;
+      border: 1px solid transparent;
+    }
+
+    .card-summary {
+      color: var(--text-secondary);
+      font-size: 12.5px;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      min-height: 36px;
+    }
+
+    .prog-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 12px;
+    }
+
+    .prog-track {
+      flex: 1;
+      height: 7px;
+      background: var(--bg);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+
+    .prog-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+
+    .prog-phase {
+      color: var(--text-muted);
+      font-size: 11.5px;
+      white-space: nowrap;
+    }
+
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .micro-badge {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+
+    .micro-badge.on {
+      color: var(--text);
+      border-color: rgba(16, 185, 129, 0.35);
+      background: rgba(16, 185, 129, 0.1);
+    }
+
+    .micro-badge.test {
+      color: var(--accent);
+      border-color: rgba(56, 189, 248, 0.3);
+      background: var(--accent-soft);
+    }
+
+    .micro-badge.warn {
+      color: var(--danger);
+      border-color: rgba(244, 63, 94, 0.35);
+      background: rgba(244, 63, 94, 0.12);
+    }
+
+    .issue-strip {
+      padding: 7px 9px;
+      border-radius: 8px;
+      background: rgba(244, 63, 94, 0.1);
+      border: 1px solid rgba(244, 63, 94, 0.28);
+      color: #fda4af;
+      font-size: 11.5px;
+      line-height: 1.4;
+    }
+
+    html[data-theme="light"] .issue-strip { color: #be123c; }
+
+    .card-foot {
+      margin-top: auto;
+      padding-top: 9px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .card-commit {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+    }
+
+    /* Matrix View */
+    .table-wrap {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+      min-width: 1040px;
+    }
+
+    thead th {
+      text-align: left;
+      padding: 11px 12px;
+      border-bottom: 1px solid var(--border);
+      color: var(--text-muted);
+      font-weight: 700;
+      background: var(--bg-elevated);
+      cursor: pointer;
+      user-select: none;
+      white-space: nowrap;
+    }
+
+    thead th:hover { color: var(--text); }
+
+    tbody tr {
+      border-bottom: 1px solid var(--border);
+      cursor: pointer;
+      transition: background 0.12s ease;
+    }
+
+    tbody tr:last-child { border-bottom: none; }
+    tbody tr:hover { background: var(--card-hover); }
+
+    tbody td {
+      padding: 10px 12px;
+      vertical-align: middle;
+    }
+
+    .cell-cmd {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+    }
+
+    .cell-icon { width: 24px; height: 24px; flex-shrink: 0; }
+    .cell-icon svg { width: 24px; height: 24px; }
+
+    .check-yes { color: var(--success); font-weight: 700; }
+    .check-no { color: var(--text-muted); }
+
+    /* Timeline View */
+    .chart-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      margin-bottom: 16px;
+    }
+
+    .chart-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .chart-title { font-size: 14px; font-weight: 700; margin: 0; }
+
+    .bar-chart {
+      display: flex;
+      align-items: flex-end;
+      gap: 8px;
+      height: 110px;
+      padding-top: 10px;
+    }
+
+    .bar-col {
+      flex: 1;
+      min-width: 24px;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 4px;
+    }
+
+    .bar-val { font-size: 11px; color: var(--text-secondary); }
+    .bar-rect {
+      width: 100%;
+      max-width: 38px;
+      border-radius: 5px 5px 2px 2px;
+      background: linear-gradient(180deg, var(--accent), rgba(56, 189, 248, 0.35));
+      min-height: 4px;
+    }
+
+    .bar-date { font-size: 10.5px; color: var(--text-muted); white-space: nowrap; }
+
+    .timeline-list {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+
+    .commit-row {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      display: grid;
+      grid-template-columns: 78px 92px 1fr auto;
+      gap: 12px;
+      align-items: center;
+    }
+
+    .commit-row:last-child { border-bottom: none; }
+    .commit-row:hover { background: var(--card-hover); }
+
+    .commit-hash {
+      color: var(--accent);
+      font-weight: 700;
+      font-size: 12px;
+    }
+
+    .commit-date { color: var(--text-muted); font-size: 12px; }
+    .commit-msg { color: var(--text); font-size: 13px; min-width: 0; }
+    .commit-meta { color: var(--text-muted); font-size: 11.5px; margin-top: 2px; }
+
+    .commit-chips {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 5px;
+      max-width: 320px;
+    }
+
+    .cmd-chip {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg);
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+
+    .cmd-chip:hover { border-color: var(--accent); color: var(--accent); }
+
+    /* Drawer */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 14, 0.62);
+      z-index: 60;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease;
+    }
+
+    .drawer-backdrop.open { opacity: 1; pointer-events: auto; }
+
+    .drawer {
+      position: fixed;
+      top: 0;
+      right: 0;
+      width: min(620px, 95vw);
+      height: 100vh;
+      background: var(--bg-elevated);
+      border-left: 1px solid var(--border-strong);
+      box-shadow: var(--shadow);
+      z-index: 70;
+      transform: translateX(100%);
+      transition: transform 0.22s ease;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .drawer.open { transform: translateX(0); }
+
+    .drawer-head {
+      padding: 18px 22px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: flex-start;
+      gap: 14px;
+    }
+
+    .drawer-close {
+      margin-left: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 16px;
+    }
+
+    .drawer-close:hover { color: var(--text); border-color: var(--border-strong); }
+
+    .drawer-body {
+      padding: 18px 22px 32px;
+      overflow-y: auto;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .section-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px 15px;
+    }
+
+    .section-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      margin: 0 0 9px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .bullet-list {
+      margin: 0;
+      padding-left: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    .bullet-list li::marker { color: var(--accent); }
+    .bullet-list.done li::marker { color: var(--success); }
+    .bullet-list.todo li::marker { color: var(--warning); }
+
+    .file-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 5px 8px;
+      border-radius: 6px;
+      background: var(--code-bg);
+      font-size: 11.5px;
+      margin-bottom: 5px;
+    }
+
+    .file-row:last-child { margin-bottom: 0; }
+    .file-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
+    .file-loc { color: var(--text-muted); white-space: nowrap; }
+
+    .doc-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 7px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--accent);
+      text-decoration: none;
+      font-size: 12px;
+      font-weight: 600;
+      margin-right: 6px;
+      margin-bottom: 6px;
+    }
+
+    .doc-link:hover { border-color: var(--accent); }
+
+    .cap-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      font-size: 12.5px;
+    }
+
+    .cap-item {
+      padding: 7px 10px;
+      border-radius: 7px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .empty-state {
+      padding: 48px 20px;
+      text-align: center;
+      color: var(--text-muted);
+      background: var(--surface);
+      border: 1px dashed var(--border-strong);
+      border-radius: 12px;
+    }
+
+    @media (max-width: 1180px) {
+      .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+
+    @media (max-width: 780px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .commit-row { grid-template-columns: 72px 1fr; }
+      .commit-date { display: none; }
+      .commit-chips { grid-column: 1 / -1; justify-content: flex-start; max-width: none; }
+    }
+
+    @media (max-width: 520px) {
+      .kpi-grid { grid-template-columns: 1fr; }
+      .topbar-inner, .container { padding-left: 14px; padding-right: 14px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none">
+            <path d="M4 22 C10 10, 22 10, 28 22" stroke="#38BDF8" stroke-width="2.4" stroke-linecap="round"/>
+            <path d="M4 16 C10 6, 22 6, 28 16" stroke="#10B981" stroke-width="2.2" stroke-linecap="round"/>
+            <circle cx="4" cy="16" r="2.2" fill="#E6EDF7"/>
+            <circle cx="28" cy="16" r="2.2" fill="#E6EDF7"/>
+            <circle cx="16" cy="8.5" r="2.2" fill="#F59E0B"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">
+            <span id="projectName">NTR Alias</span>
+            <span class="brand-pill" id="targetPill">net8.0</span>
+          </div>
+          <div class="brand-sub" id="projectSubtitle">Alias 风格自由曲面与曲线命令开发工作台</div>
+        </div>
+      </div>
+
+      <div class="git-pulse" id="gitPulse">
+        <span class="pulse-dot" id="dirtyDot"></span>
+        <span class="mono" id="gitBranch">main</span>
+        <span>·</span>
+        <span class="mono" id="gitHead">-------</span>
+        <span>·</span>
+        <span class="git-subject" id="gitSubject">加载中…</span>
+      </div>
+
+      <div class="top-actions">
+        <div class="segmented" role="tablist" aria-label="视图切换">
+          <button class="seg-btn active" data-view="cards">卡片视图</button>
+          <button class="seg-btn" data-view="matrix">能力矩阵</button>
+          <button class="seg-btn" data-view="timeline">Git 时间线</button>
+        </div>
+        <button class="icon-btn" id="themeToggle" title="切换深浅色主题">深 / 浅</button>
+        <button class="icon-btn" id="refreshBtn" title="重新加载文件以查看最新 Git 状态">刷新</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="kpi-grid" id="kpiGrid"></section>
+
+    <section class="toolbar" id="filterToolbar">
+      <div class="search-wrap">
+        <span class="search-icon">⌕</span>
+        <input type="text" class="search-input" id="searchInput" placeholder="搜索命令名、中文名、Alias 参考、功能点、文件或提交记录…" />
+      </div>
+      <div class="filter-group" id="groupFilters"></div>
+      <div class="filter-group" id="statusFilters"></div>
+      <select class="sort-select" id="sortSelect" aria-label="排序方式">
+        <option value="order">排序：工具栏顺序</option>
+        <option value="recent">排序：最近提交优先</option>
+        <option value="progress_asc">排序：进度升序</option>
+        <option value="commits_desc">排序：提交数降序</option>
+      </select>
+    </section>
+
+    <section id="viewContainer"></section>
+  </main>
+
+  <div class="drawer-backdrop" id="drawerBackdrop"></div>
+  <aside class="drawer" id="detailDrawer" aria-hidden="true">
+    <div class="drawer-head" id="drawerHead"></div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+  <script>
+    const WORKBENCH_DATA = /*__WORKBENCH_DATA_JSON__*/;
+
+    const asArray = v => (Array.isArray(v) ? v : (v ? [v] : []));
+    const escapeHtml = s => String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+
+    const state = {
+      view: "cards",
+      query: "",
+      group: "all",
+      status: "all",
+      sort: "order",
+      matrixSortKey: "order",
+      matrixSortDir: 1,
+      timelineCmd: "all",
+      selectedCmdId: null
+    };
+
+    const statuses = asArray(WORKBENCH_DATA.statuses);
+    const statusMap = Object.fromEntries(statuses.map(s => [s.id, s]));
+    const groups = asArray(WORKBENCH_DATA.groups);
+    const groupMap = Object.fromEntries(groups.map(g => [g.id, g]));
+    const commands = asArray(WORKBENCH_DATA.commands).map((c, idx) => ({
+      ...c,
+      _order: idx,
+      completed: asArray(c.completed),
+      backlog: asArray(c.backlog),
+      knownIssues: asArray(c.knownIssues),
+      docs: asArray(c.docs),
+      files: asArray(c.files),
+      gitStats: c.gitStats || { commitCount: 0, lastHash: "", lastDate: "", lastSubject: "", recentCommits: [] },
+      capabilities: c.capabilities || {}
+    }));
+    const commits = asArray(WORKBENCH_DATA.commits);
+    const activityByDate = asArray(WORKBENCH_DATA.activityByDate);
+
+    function applyTheme(theme) {
+      document.documentElement.setAttribute("data-theme", theme);
+      try { localStorage.setItem("fb-workbench-theme", theme); } catch {}
+    }
+
+    try {
+      const saved = localStorage.getItem("fb-workbench-theme");
+      if (saved === "light" || saved === "dark") applyTheme(saved);
+    } catch {}
+
+    function renderHeader() {
+      const proj = WORKBENCH_DATA.project || {};
+      const git = WORKBENCH_DATA.git || {};
+      document.title = `${proj.name || "NTR Alias"} 命令开发工作台`;
+      document.getElementById("projectName").textContent = proj.name || "NTR Alias";
+      document.getElementById("targetPill").textContent = proj.targetFramework || "net8.0";
+      document.getElementById("projectSubtitle").textContent =
+        `自动生成于 ${WORKBENCH_DATA.generatedAt || "-"} · 已通过 Git Hook 自动同步`;
+
+      document.getElementById("gitBranch").textContent = git.branch || "HEAD";
+      document.getElementById("gitHead").textContent = `${git.shortHead || "-------"} (${git.headDate || "-"})`;
+      document.getElementById("gitSubject").textContent = git.headSubject || "无提交记录";
+      document.getElementById("gitSubject").title = git.headSubject || "";
+
+      const dirtyDot = document.getElementById("dirtyDot");
+      if ((git.dirtyCount || 0) > 0) {
+        dirtyDot.classList.add("dirty");
+        dirtyDot.title = `工作区有 ${git.dirtyCount} 个未提交变更`;
+      } else {
+        dirtyDot.classList.remove("dirty");
+        dirtyDot.title = "工作区干净";
+      }
+    }
+
+    function renderKPIs() {
+      const s = WORKBENCH_DATA.summary || {};
+      const statusCounts = s.statusCounts || {};
+      const totalCmds = s.totalMainCommands || commands.length;
+      const stripHtml = statuses.map(st => {
+        const cnt = statusCounts[st.id] || 0;
+        if (!cnt) return "";
+        const pct = Math.max(4, (cnt / Math.max(1, totalCmds)) * 100);
+        return `<div class="status-strip-seg" style="width:${pct}%;background:${st.color}" title="${escapeHtml(st.label)}: ${cnt}"></div>`;
+      }).join("");
+
+      const editCnt = s.editCommandCount || 0;
+      const histCnt = s.historyCommandCount || 0;
+      const preCnt = s.preSelectionCommandCount || 0;
+      const iconCnt = s.iconCommandCount || 0;
+
+      document.getElementById("kpiGrid").innerHTML = `
+        <div class="kpi-card">
+          <div class="kpi-label"><span>命令总数</span><span class="mono">${totalCmds} 主命令</span></div>
+          <div class="kpi-value mono">${s.totalRhinoCommands || totalCmds}</div>
+          <div class="kpi-sub">含 ${editCnt} 个 *Edit 查询编辑命令</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span>综合开发进度</span><span class="mono">${s.stableCount || 0}/${totalCmds} 已稳定</span></div>
+          <div class="kpi-value mono">${s.averageProgress ?? 0}%</div>
+          <div class="status-strip">${stripHtml}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span>核心架构覆盖</span><span>自动扫描</span></div>
+          <div class="kpi-value mono">${preCnt}/${totalCmds}</div>
+          <div class="kpi-sub">预选 ${preCnt} · History ${histCnt} · Edit ${editCnt} · SVG ${iconCnt}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span>单元测试与代码规模</span><span class="mono">${s.totalFiles || 0} 文件</span></div>
+          <div class="kpi-value mono">${(s.totalTestCases || 0).toLocaleString()}</div>
+          <div class="kpi-sub">条用例 · 共 ${(s.totalLines || 0).toLocaleString()} 行 C# 代码</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span>待办与已知问题</span><span class="mono">${(WORKBENCH_DATA.git || {}).totalCommits || commits.length} Commits</span></div>
+          <div class="kpi-value mono" style="color:${(s.totalKnownIssues || 0) > 0 ? 'var(--danger)' : 'var(--success)'}">${s.totalKnownIssues || 0}</div>
+          <div class="kpi-sub">个已知问题 · ${s.totalBacklogItems || 0} 项路线图待办</div>
+        </div>
+      `;
+    }
+
+    function renderFilters() {
+      const groupWrap = document.getElementById("groupFilters");
+      groupWrap.innerHTML = [
+        `<button class="pill-btn ${state.group === 'all' ? 'active' : ''}" data-group="all">全部 (${commands.length})</button>`,
+        ...groups.map(g => {
+          const cnt = commands.filter(c => c.group === g.id).length;
+          return `<button class="pill-btn ${state.group === g.id ? 'active' : ''}" data-group="${escapeHtml(g.id)}">${escapeHtml(g.label)} (${cnt})</button>`;
+        })
+      ].join("");
+
+      const statusWrap = document.getElementById("statusFilters");
+      statusWrap.innerHTML = statuses.map(st => {
+        const cnt = commands.filter(c => c.status === st.id).length;
+        if (cnt === 0 && st.id === "discovered") return "";
+        return `<button class="pill-btn ${state.status === st.id ? 'active' : ''}" data-status="${escapeHtml(st.id)}">
+          <span class="pill-dot" style="background:${st.color}"></span>${escapeHtml(st.label)} (${cnt})
+        </button>`;
+      }).join("");
+    }
+
+    function getFilteredCommands() {
+      const q = state.query.trim().toLowerCase();
+      let list = commands.filter(c => {
+        if (state.group !== "all" && c.group !== state.group) return false;
+        if (state.status !== "all" && c.status !== state.status) return false;
+        if (!q) return true;
+        const hay = [
+          c.id, c.zhName, c.shortText, c.editCommand, c.aliasRef, c.phase, c.summary,
+          ...c.completed,
+          ...c.backlog,
+          ...c.knownIssues.map(i => `${i.title} ${i.detail}`),
+          ...c.files.map(f => f.path),
+          c.gitStats.lastSubject,
+          c.gitStats.lastHash
+        ].join(" ").toLowerCase();
+        return hay.includes(q);
+      });
+
+      const sorter = state.sort;
+      list = [...list];
+      if (sorter === "recent") {
+        list.sort((a, b) => (b.gitStats.lastDate || "").localeCompare(a.gitStats.lastDate || "") || b.gitStats.commitCount - a.gitStats.commitCount);
+      } else if (sorter === "progress_asc") {
+        list.sort((a, b) => (a.progress ?? 0) - (b.progress ?? 0) || a._order - b._order);
+      } else if (sorter === "commits_desc") {
+        list.sort((a, b) => (b.gitStats.commitCount || 0) - (a.gitStats.commitCount || 0) || a._order - b._order);
+      } else {
+        list.sort((a, b) => a._order - b._order);
+      }
+      return list;
+    }
+
+    function statusBadgeHtml(statusId) {
+      const st = statusMap[statusId] || { label: statusId, color: "#94A3B8" };
+      return `<span class="status-badge" style="color:${st.color};background:${st.color}1F;border-color:${st.color}4A">
+        <span class="pill-dot" style="background:${st.color}"></span>${escapeHtml(st.label)}
+      </span>`;
+    }
+
+    function iconHtml(cmd, cls = "cmd-icon") {
+      if (cmd.iconSvg) return `<div class="${cls}">${cmd.iconSvg}</div>`;
+      const initials = (cmd.shortText || cmd.id || "?").slice(0, 3);
+      return `<div class="${cls} mono" style="font-size:10px;color:var(--text-muted)">${escapeHtml(initials)}</div>`;
+    }
+
+    function renderCardsView() {
+      const list = getFilteredCommands();
+      const container = document.getElementById("viewContainer");
+      if (!list.length) {
+        container.innerHTML = `<div class="empty-state">没有匹配的命令，请清空搜索或切换筛选条件。</div>`;
+        return;
+      }
+
+      const grouped = state.sort === "order";
+      if (!grouped) {
+        container.innerHTML = `<div class="card-grid">${list.map(renderCard).join("")}</div>`;
+        return;
+      }
+
+      const html = groups.map(g => {
+        const items = list.filter(c => c.group === g.id);
+        if (!items.length) return "";
+        return `
+          <section class="group-section">
+            <div class="group-header">
+              <h2 class="group-title">${escapeHtml(g.label)}</h2>
+              <span class="group-sub">${escapeHtml(g.subtitle)}</span>
+              <span class="group-count mono">${items.length} 条命令</span>
+            </div>
+            <div class="card-grid">${items.map(renderCard).join("")}</div>
+          </section>`;
+      }).join("");
+
+      const orphans = list.filter(c => !groupMap[c.group]);
+      const orphanHtml = orphans.length ? `
+        <section class="group-section">
+          <div class="group-header">
+            <h2 class="group-title">待归类 / 自动发现</h2>
+            <span class="group-sub">Auto-Discovered Commands</span>
+            <span class="group-count mono">${orphans.length} 条命令</span>
+          </div>
+          <div class="card-grid">${orphans.map(renderCard).join("")}</div>
+        </section>` : "";
+
+      container.innerHTML = html + orphanHtml;
+    }
+
+    function renderCard(c) {
+      const st = statusMap[c.status] || { color: "#94A3B8" };
+      const cap = c.capabilities || {};
+      const cls = [
+        "cmd-card",
+        c.knownIssues.length ? "has-issue" : (c.status === "polishing" ? "is-polishing" : (c.status === "in_progress" ? "is-progress" : ""))
+      ].filter(Boolean).join(" ");
+
+      const issueStrip = c.knownIssues.length
+        ? `<div class="issue-strip">⚠ ${escapeHtml(c.knownIssues[0].title)}</div>`
+        : "";
+
+      const lastText = c.gitStats.lastHash
+        ? `<span class="mono" style="color:var(--accent)">${escapeHtml(c.gitStats.lastHash)}</span> · ${escapeHtml(c.gitStats.lastDate)} · ${escapeHtml(c.gitStats.lastSubject)}`
+        : "暂无匹配提交记录";
+
+      return `
+        <article class="${cls}" data-cmd-id="${escapeHtml(c.id)}">
+          <div class="card-head">
+            ${iconHtml(c)}
+            <div class="card-title-wrap">
+              <div class="card-name-row">
+                <span class="card-name mono">${escapeHtml(c.id)}</span>
+                ${cap.hasEditCommand ? `<span class="edit-tag">+Edit</span>` : ""}
+              </div>
+              <div class="card-zh">${escapeHtml(c.zhName || c.shortText || "")}</div>
+            </div>
+            ${statusBadgeHtml(c.status)}
+          </div>
+
+          <div class="card-summary">${escapeHtml(c.summary || "")}</div>
+
+          <div>
+            <div class="prog-row">
+              <div class="prog-track"><div class="prog-fill" style="width:${c.progress ?? 0}%;background:${st.color}"></div></div>
+              <span class="mono" style="font-weight:700">${c.progress ?? 0}%</span>
+            </div>
+            <div class="prog-phase" style="margin-top:4px">${escapeHtml(c.phase || "")}</div>
+          </div>
+
+          <div class="badge-row">
+            <span class="micro-badge ${cap.hasHistory ? 'on' : ''}">${cap.hasHistory ? '✓' : '—'} History</span>
+            <span class="micro-badge ${cap.hasPreSelection ? 'on' : ''}">${cap.hasPreSelection ? '✓' : '—'} 预选面板</span>
+            <span class="micro-badge test mono">${c.testCaseCount || 0} 用例</span>
+            ${c.backlog.length ? `<span class="micro-badge">待办 ${c.backlog.length}</span>` : ""}
+            ${c.knownIssues.length ? `<span class="micro-badge warn">问题 ${c.knownIssues.length}</span>` : ""}
+          </div>
+
+          ${issueStrip}
+
+          <div class="card-foot">
+            <span class="card-commit" title="${escapeHtml(c.gitStats.lastSubject || '')}">${lastText}</span>
+            <span class="mono">${c.gitStats.commitCount || 0} commits</span>
+          </div>
+        </article>`;
+    }
+
+    function renderMatrixView() {
+      let list = getFilteredCommands();
+      const key = state.matrixSortKey;
+      const dir = state.matrixSortDir;
+      list = [...list].sort((a, b) => {
+        const val = x => {
+          if (key === "id") return x.id;
+          if (key === "group") return x.group;
+          if (key === "status") return x.status;
+          if (key === "progress") return x.progress ?? 0;
+          if (key === "tests") return x.testCaseCount || 0;
+          if (key === "loc") return x.totalLines || 0;
+          if (key === "commits") return x.gitStats.commitCount || 0;
+          if (key === "lastDate") return x.gitStats.lastDate || "";
+          return x._order;
+        };
+        const av = val(a), bv = val(b);
+        if (typeof av === "number" && typeof bv === "number") return (av - bv) * dir;
+        return String(av).localeCompare(String(bv)) * dir;
+      });
+
+      const arrow = k => state.matrixSortKey === k ? (state.matrixSortDir === 1 ? " ↑" : " ↓") : "";
+      const rows = list.map(c => {
+        const cap = c.capabilities || {};
+        const st = statusMap[c.status] || { color: "#94A3B8" };
+        const gLabel = (groupMap[c.group] || {}).label || c.group;
+        return `
+          <tr data-cmd-id="${escapeHtml(c.id)}">
+            <td>
+              <div class="cell-cmd">
+                ${iconHtml(c, "cell-icon")}
+                <div>
+                  <div class="mono" style="font-weight:700">${escapeHtml(c.id)}</div>
+                  <div style="font-size:11.5px;color:var(--text-muted)">${escapeHtml(c.zhName || "")}</div>
+                </div>
+              </div>
+            </td>
+            <td>${escapeHtml(gLabel)}</td>
+            <td>${statusBadgeHtml(c.status)}<div style="font-size:11px;color:var(--text-muted);margin-top:2px">${escapeHtml(c.phase || "")}</div></td>
+            <td style="min-width:120px">
+              <div class="prog-row">
+                <div class="prog-track"><div class="prog-fill" style="width:${c.progress ?? 0}%;background:${st.color}"></div></div>
+                <span class="mono">${c.progress ?? 0}%</span>
+              </div>
+            </td>
+            <td class="mono">${cap.hasEditCommand ? '<span class="check-yes">✓</span>' : '<span class="check-no">—</span>'}</td>
+            <td class="mono">${cap.hasHistory ? '<span class="check-yes">✓</span>' : '<span class="check-no">—</span>'}</td>
+            <td class="mono">${cap.hasPreSelection ? '<span class="check-yes">✓</span>' : '<span class="check-no">—</span>'}</td>
+            <td class="mono">${c.testCaseCount || 0}</td>
+            <td class="mono">${c.files.length} / ${(c.totalLines || 0).toLocaleString()}</td>
+            <td class="mono">${c.gitStats.lastDate || "-"}<div style="font-size:11px;color:var(--text-muted)">${c.gitStats.lastHash || ""} (${c.gitStats.commitCount || 0})</div></td>
+            <td class="mono">${c.knownIssues.length ? `<span style="color:var(--danger)">⚠ ${c.knownIssues.length}</span>` : "0"} / ${c.backlog.length}</td>
+          </tr>`;
+      }).join("");
+
+      document.getElementById("viewContainer").innerHTML = `
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th data-sort="id">命令${arrow("id")}</th>
+                <th data-sort="group">分组${arrow("group")}</th>
+                <th data-sort="status">状态 / 阶段${arrow("status")}</th>
+                <th data-sort="progress">进度${arrow("progress")}</th>
+                <th>Edit</th>
+                <th>History</th>
+                <th>预选</th>
+                <th data-sort="tests">用例${arrow("tests")}</th>
+                <th data-sort="loc">文件 / 行数${arrow("loc")}</th>
+                <th data-sort="lastDate">最近提交${arrow("lastDate")}</th>
+                <th>问题 / 待办</th>
+              </tr>
+            </thead>
+            <tbody>${rows || `<tr><td colspan="11" style="text-align:center;padding:30px;color:var(--text-muted)">没有匹配命令</td></tr>`}</tbody>
+          </table>
+        </div>`;
+    }
+
+    function renderTimelineView() {
+      const q = state.query.trim().toLowerCase();
+      const maxCount = Math.max(1, ...activityByDate.map(d => d.count || 0));
+      const chartBars = activityByDate.map(d => {
+        const h = Math.max(6, Math.round(((d.count || 0) / maxCount) * 76));
+        return `<div class="bar-col" title="${escapeHtml(d.date)}: ${d.count} commits">
+          <div class="bar-val mono">${d.count}</div>
+          <div class="bar-rect" style="height:${h}px"></div>
+          <div class="bar-date mono">${escapeHtml((d.date || "").slice(5))}</div>
+        </div>`;
+      }).join("");
+
+      const filteredCommits = commits.filter(cm => {
+        const cmCmds = asArray(cm.commands);
+        if (state.timelineCmd !== "all" && !cmCmds.includes(state.timelineCmd)) return false;
+        if (!q) return true;
+        return `${cm.shortHash} ${cm.date} ${cm.author} ${cm.subject} ${cmCmds.join(" ")}`.toLowerCase().includes(q);
+      });
+
+      const cmdOptions = [
+        `<option value="all">全部命令</option>`,
+        ...commands.map(c => `<option value="${escapeHtml(c.id)}" ${state.timelineCmd === c.id ? 'selected' : ''}>${escapeHtml(c.id)} (${escapeHtml(c.zhName || '')})</option>`)
+      ].join("");
+
+      const commitRows = filteredCommits.map(cm => {
+        const chips = asArray(cm.commands).map(id =>
+          `<button class="cmd-chip mono" data-open-cmd="${escapeHtml(id)}">${escapeHtml(id.replace(/^Freeform/, ""))}</button>`
+        ).join("");
+        return `
+          <div class="commit-row">
+            <div class="commit-hash mono">${escapeHtml(cm.shortHash)}</div>
+            <div class="commit-date mono">${escapeHtml(cm.date)}</div>
+            <div class="commit-msg">
+              <div>${escapeHtml(cm.subject)}</div>
+              <div class="commit-meta">${escapeHtml(cm.author || "")} · 修改 ${cm.filesCount || 0} 个文件</div>
+            </div>
+            <div class="commit-chips">${chips || `<span style="font-size:11px;color:var(--text-muted)">通用 / 文档</span>`}</div>
+          </div>`;
+      }).join("");
+
+      document.getElementById("viewContainer").innerHTML = `
+        <div class="chart-card">
+          <div class="chart-header">
+            <h2 class="chart-title">提交活跃度（按日期统计 · 共 ${commits.length} 次提交）</h2>
+            <select class="sort-select" id="timelineCmdSelect" aria-label="按命令筛选提交">${cmdOptions}</select>
+          </div>
+          <div class="bar-chart">${chartBars}</div>
+        </div>
+        <div class="timeline-list">
+          ${commitRows || `<div class="empty-state" style="border:none">没有匹配的提交记录。</div>`}
+        </div>`;
+    }
+
+    function openDrawer(cmdId) {
+      const c = commands.find(x => x.id === cmdId);
+      if (!c) return;
+      state.selectedCmdId = cmdId;
+      const cap = c.capabilities || {};
+      const st = statusMap[c.status] || { color: "#94A3B8" };
+
+      document.getElementById("drawerHead").innerHTML = `
+        ${iconHtml(c)}
+        <div style="min-width:0">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="mono" style="font-size:18px;font-weight:700">${escapeHtml(c.id)}</span>
+            ${statusBadgeHtml(c.status)}
+          </div>
+          <div style="color:var(--text-secondary);font-size:13px;margin-top:2px">
+            ${escapeHtml(c.zhName || "")} ${c.editCommand ? `· Edit: <span class="mono">${escapeHtml(c.editCommand)}</span>` : "· 无独立 Edit（In-Place）"}
+          </div>
+          <div style="color:var(--text-muted);font-size:12px;margin-top:2px">${escapeHtml(c.aliasRef || "")}</div>
+        </div>
+        <button class="drawer-close" id="drawerClose" aria-label="关闭">×</button>
+      `;
+
+      const docsHtml = c.docs.length ? `
+        <div class="section-box">
+          <div class="section-title">关联文档</div>
+          <div>${c.docs.map(d => `<a class="doc-link" href="../${encodeURI(d.path)}" target="_blank" rel="noopener">📄 ${escapeHtml(d.label)}</a>`).join("")}</div>
+        </div>` : "";
+
+      const issuesHtml = c.knownIssues.length ? `
+        <div class="section-box" style="border-color:rgba(244,63,94,0.4)">
+          <div class="section-title" style="color:var(--danger)">已知问题 (${c.knownIssues.length})</div>
+          ${c.knownIssues.map(i => `
+            <div style="margin-bottom:8px;font-size:13px">
+              <div style="font-weight:700;color:var(--text)">${escapeHtml(i.title)}</div>
+              <div style="color:var(--text-secondary);margin-top:2px">${escapeHtml(i.detail)}</div>
+              ${i.doc ? `<div style="margin-top:4px"><a class="doc-link" href="../${encodeURI(i.doc)}" target="_blank" rel="noopener">查看排查记录</a></div>` : ""}
+            </div>`).join("")}
+        </div>` : "";
+
+      const backlogHtml = c.backlog.length ? `
+        <div class="section-box">
+          <div class="section-title">待办与路线图 (${c.backlog.length})</div>
+          <ul class="bullet-list todo">${c.backlog.map(b => `<li>${escapeHtml(b)}</li>`).join("")}</ul>
+        </div>` : "";
+
+      const completedHtml = c.completed.length ? `
+        <div class="section-box">
+          <div class="section-title">已完成核心能力 (${c.completed.length})</div>
+          <ul class="bullet-list done">${c.completed.map(b => `<li>${escapeHtml(b)}</li>`).join("")}</ul>
+        </div>` : "";
+
+      const filesHtml = c.files.map(f => `
+        <div class="file-row">
+          <span class="file-path mono" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</span>
+          <span class="file-loc mono">${f.lines || 0} 行${f.testCases ? ` · ${f.testCases} 用例` : ""}</span>
+        </div>`).join("");
+
+      const recentCommits = asArray(c.gitStats.recentCommits);
+      const commitsHtml = recentCommits.map(cm => `
+        <div class="file-row">
+          <span class="file-path"><span class="mono" style="color:var(--accent)">${escapeHtml(cm.shortHash)}</span> · ${escapeHtml(cm.subject)}</span>
+          <span class="file-loc mono">${escapeHtml(cm.date)}</span>
+        </div>`).join("");
+
+      document.getElementById("drawerBody").innerHTML = `
+        <div class="section-box">
+          <div class="section-title"><span>当前进度</span><span class="mono">${c.progress ?? 0}% · ${escapeHtml(c.phase || "")}</span></div>
+          <div class="prog-track" style="height:10px;margin-bottom:10px">
+            <div class="prog-fill" style="width:${c.progress ?? 0}%;background:${st.color}"></div>
+          </div>
+          <div style="color:var(--text-secondary);font-size:13px">${escapeHtml(c.summary || "")}</div>
+        </div>
+
+        <div class="section-box">
+          <div class="section-title">工程能力自动检测</div>
+          <div class="cap-grid">
+            <div class="cap-item"><span>Query Edit 命令</span><span class="${cap.hasEditCommand ? 'check-yes' : 'check-no'}">${cap.hasEditCommand ? '✓ 已实现' : '— In-Place'}</span></div>
+            <div class="cap-item"><span>构造 History</span><span class="${cap.hasHistory ? 'check-yes' : 'check-no'}">${cap.hasHistory ? '✓ 已接入' : '— 无'}</span></div>
+            <div class="cap-item"><span>先弹面板预选</span><span class="${cap.hasPreSelection ? 'check-yes' : 'check-no'}">${cap.hasPreSelection ? '✓ 已统一' : '— 未检测'}</span></div>
+            <div class="cap-item"><span>SVG 工具栏图标</span><span class="${cap.hasIcon ? 'check-yes' : 'check-no'}">${cap.hasIcon ? '✓ 已嵌入' : '— 缺失'}</span></div>
+            <div class="cap-item"><span>单元测试用例</span><span class="mono">${c.testCaseCount || 0} 条</span></div>
+            <div class="cap-item"><span>源码文件 / 行数</span><span class="mono">${c.files.length} / ${(c.totalLines || 0).toLocaleString()}</span></div>
+          </div>
+        </div>
+
+        ${issuesHtml}
+        ${completedHtml}
+        ${backlogHtml}
+        ${docsHtml}
+
+        <div class="section-box">
+          <div class="section-title"><span>最近关联提交</span><span class="mono">${c.gitStats.commitCount || 0} commits</span></div>
+          ${commitsHtml || `<div style="color:var(--text-muted);font-size:12.5px">暂无关联提交</div>`}
+        </div>
+
+        <div class="section-box">
+          <div class="section-title"><span>关联源码与测试文件</span><span class="mono">${c.files.length} files</span></div>
+          ${filesHtml || `<div style="color:var(--text-muted);font-size:12.5px">未匹配到文件</div>`}
+        </div>
+      `;
+
+      document.getElementById("drawerBackdrop").classList.add("open");
+      document.getElementById("detailDrawer").classList.add("open");
+      document.getElementById("detailDrawer").setAttribute("aria-hidden", "false");
+    }
+
+    function closeDrawer() {
+      state.selectedCmdId = null;
+      document.getElementById("drawerBackdrop").classList.remove("open");
+      document.getElementById("detailDrawer").classList.remove("open");
+      document.getElementById("detailDrawer").setAttribute("aria-hidden", "true");
+    }
+
+    function render() {
+      document.querySelectorAll(".seg-btn").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.view === state.view);
+      });
+      renderFilters();
+      if (state.view === "cards") renderCardsView();
+      else if (state.view === "matrix") renderMatrixView();
+      else renderTimelineView();
+    }
+
+    // Event bindings
+    document.querySelectorAll(".seg-btn").forEach(btn => {
+      btn.addEventListener("click", () => { state.view = btn.dataset.view; render(); });
+    });
+
+    document.getElementById("themeToggle").addEventListener("click", () => {
+      const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      applyTheme(next);
+    });
+
+    document.getElementById("refreshBtn").addEventListener("click", () => location.reload());
+
+    document.getElementById("searchInput").addEventListener("input", e => {
+      state.query = e.target.value;
+      render();
+    });
+
+    document.getElementById("sortSelect").addEventListener("change", e => {
+      state.sort = e.target.value;
+      render();
+    });
+
+    document.getElementById("groupFilters").addEventListener("click", e => {
+      const btn = e.target.closest("[data-group]");
+      if (!btn) return;
+      state.group = btn.dataset.group;
+      render();
+    });
+
+    document.getElementById("statusFilters").addEventListener("click", e => {
+      const btn = e.target.closest("[data-status]");
+      if (!btn) return;
+      const s = btn.dataset.status;
+      state.status = state.status === s ? "all" : s;
+      render();
+    });
+
+    document.getElementById("viewContainer").addEventListener("click", e => {
+      const chip = e.target.closest("[data-open-cmd]");
+      if (chip) {
+        e.stopPropagation();
+        openDrawer(chip.dataset.openCmd);
+        return;
+      }
+      const th = e.target.closest("th[data-sort]");
+      if (th) {
+        const k = th.dataset.sort;
+        if (state.matrixSortKey === k) state.matrixSortDir *= -1;
+        else { state.matrixSortKey = k; state.matrixSortDir = (k === "id" || k === "group" || k === "status") ? 1 : -1; }
+        renderMatrixView();
+        return;
+      }
+      const target = e.target.closest("[data-cmd-id]");
+      if (target) openDrawer(target.dataset.cmdId);
+    });
+
+    document.getElementById("viewContainer").addEventListener("change", e => {
+      if (e.target && e.target.id === "timelineCmdSelect") {
+        state.timelineCmd = e.target.value;
+        renderTimelineView();
+      }
+    });
+
+    document.getElementById("drawerBackdrop").addEventListener("click", closeDrawer);
+    document.getElementById("drawerHead").addEventListener("click", e => {
+      if (e.target.closest("#drawerClose")) closeDrawer();
+    });
+    document.addEventListener("keydown", e => {
+      if (e.key === "Escape") closeDrawer();
+    });
+
+    // Initial render
+    renderHeader();
+    renderKPIs();
+    render();
+  </script>
+</body>
+</html>

@@ -1,0 +1,22 @@
+#!/bin/sh
+# Auto-refresh docs/workbench.html after switching branches or commits.
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+SCRIPT="$REPO_ROOT/tools/Update-Workbench.ps1"
+
+if [ ! -f "$SCRIPT" ]; then
+  exit 0
+fi
+
+if command -v pwsh >/dev/null 2>&1; then
+  PS_BIN="pwsh"
+elif command -v powershell.exe >/dev/null 2>&1; then
+  PS_BIN="powershell.exe"
+elif [ -x "/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" ]; then
+  PS_BIN="/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+else
+  echo "[workbench] Warning: PowerShell not found; skipped refreshing docs/workbench.html"
+  exit 0
+fi
+
+"$PS_BIN" -NoProfile -ExecutionPolicy Bypass -File "$SCRIPT" -Quiet || echo "[workbench] Warning: failed to refresh docs/workbench.html"
+exit 0
