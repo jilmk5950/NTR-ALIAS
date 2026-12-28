@@ -1004,4 +1004,158 @@ public class DraftSolverTests
         Assert.True(res.Surface.IsSingleSpan);
         Assert.InRange(res.MaxDeviation, 0.0, 1e-2);
     }
+
+    [Fact]
+    public void VariableDraft_PchipMonotone_NoOvershootAndExactStationInterpolation()
+    {
+        var pts = new (double U, double Value)[]
+        {
+            (0.0, 5.0),
+            (0.35, 10.0),
+            (0.7, 20.0),
+            (1.0, 20.0)
+        };
+
+        // Exact interpolation at every station knot
+        foreach (var (u, val) in pts)
+            Assert.InRange(System.Math.Abs(DraftVariableEvaluator.EvaluateScalarPchip(pts, 0.0, u) - val), 0.0, 1e-12);
+
+        // Strictly non-decreasing and zero overshoot beyond [5.0, 20.0]
+        double prev = 5.0;
+        for (int i = 0; i <= 100; i++)
+        {
+            double val = DraftVariableEvaluator.EvaluateScalarPchip(pts, 0.0, i * 0.01);
+            Assert.InRange(val, 5.0 - 1e-9, 20.0 + 1e-9);
+            Assert.True(val >= prev - 1e-9);
+            prev = val;
+        }
+    }
+
+    [Fact]
+    public void VariableDraft_StraightLineBase_ElevatesUAndCapturesCurvedVariableTopEdge()
+    {
+        var samples = CreateLineSamples(Vec3.Zero, new Vec3(30.0, 0.0, 0.0), Vec3.ZAxis, count: 65);
+        var input = new DraftSubChainInput
+        {
+            Samples = samples,
+            ExactDraftCurve = new DraftExactCurve
+            {
+                Degree = 1,
+                Knots = new[] { 0.0, 0.0, 1.0, 1.0 },
+                ControlPoints = new[] { Vec3.Zero, new Vec3(30.0, 0.0, 0.0) }
+            },
+            SubChainIndex = 0
+        };
+
+        var stations = new[]
+        {
+            new VariableDraftStation(0.0, 6.0, 0.0),
+            new VariableDraftStation(0.5, 18.0, 15.0),
+            new VariableDraftStation(1.0, 8.0, 5.0)
+        };
+
+        var res = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            VariableDraft = true,
+            VariableStations = stations,
+            ExplicitControl = false
+        }, positionTolerance: 1e-3);
+
+        AssertAllNonRational(res);
+        Assert.InRange(res.MaxBaseG0Error, 0.0, 1e-3);
+        var surf = res.Patches[0].Surface;
+        Assert.True(surf.UDegree >= 3);
+
+        // Verify mid-station height matches Length=18.0 within tolerance
+        BSplineBasis.EvaluateSurface(surf, 0.5, 0.0, out Vec3 pBase, out _, out _, out _, out _, out _);
+        BSplineBasis.EvaluateSurface(surf, 0.5, 1.0, out Vec3 pTop, out _, out _, out _, out _, out _);
+        Assert.InRange(System.Math.Abs(Vec3.Distance(pBase, pTop) - 18.0), 0.0, 0.05);
+    }
+
+    [Fact]
+    public void VariableDraft_WithDoubleSidedSingleSurfaceAndCrown_RemainsNonRationalAndAccurate()
+    {
+        var samples = CreateLineSamples(Vec3.Zero, new Vec3(24.0, 0.0, 0.0), Vec3.ZAxis, count: 65);
+        var input = new DraftSubChainInput { Samples = samples, SubChainIndex = 0 };
+
+        var res = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            VariableDraft = true,
+            VariableStations = new[]
+            {
+                new VariableDraftStation(0.0, 8.0, 4.0),
+                new VariableDraftStation(1.0, 16.0, 12.0)
+            },
+            DoubleSided = true,
+            DoubleSidedSingleSurface = true,
+            CrownMode = CrownMode.Proportional,
+            Crown = 0.15
+        });
+
+        AssertAllNonRational(res);
+        Assert.Single(res.Patches);
+        Assert.Equal(2, res.Patches[0].Surface.VDegree);
+        Assert.InRange(res.MaxBaseG0Error, 0.0, 1e-3);
+    }
+
+    [Fact]
+    public void VariableDraft_MultiSubChainGlobalUMapping_InterpolatesContinuouslyAcrossCorner()
+    {
+        var sc0 = new DraftSubChainInput
+        {
+            Samples = CreateLineSamples(Vec3.Zero, new Vec3(10.0, 0.0, 0.0), Vec3.ZAxis, count: 33),
+            SubChainIndex = 0,
+            GlobalUStart = 0.0,
+            GlobalUEnd = 0.5
+        };
+        var sc1 = new DraftSubChainInput
+        {
+            Samples = CreateLineSamples(new Vec3(10.0, 0.0, 0.0), new Vec3(10.0, 10.0, 0.0), Vec3.ZAxis, count: 33),
+            SubChainIndex = 1,
+            GlobalUStart = 0.5,
+            GlobalUEnd = 1.0
+        };
+
+        var res = DraftSurfaceSolver.Solve(new[] { sc0, sc1 }, new DraftParameters
+        {
+            VariableDraft = true,
+            VariableStations = new[]
+            {
+                new VariableDraftStation(0.0, 5.0, 0.0),
+                new VariableDraftStation(1.0, 15.0, 0.0)
+            }
+        });
+
+        AssertAllNonRational(res);
+        Assert.Equal(2, res.Patches.Count);
+
+        BSplineBasis.EvaluateSurface(res.Patches[0].Surface, 1.0, 1.0, out Vec3 topA, out _, out _, out _, out _, out _);
+        BSplineBasis.EvaluateSurface(res.Patches[1].Surface, 0.0, 1.0, out Vec3 topB, out _, out _, out _, out _, out _);
+        Assert.InRange(Vec3.Distance(topA, topB), 0.0, 1e-3);
+        Assert.InRange(System.Math.Abs(topA.Z - 10.0), 0.0, 0.05);
+    }
+
+    [Fact]
+    public void VariableDraft_Disabled_MatchesConstantPhase1Output()
+    {
+        var samples = CreateLineSamples(Vec3.Zero, new Vec3(20.0, 0.0, 0.0), Vec3.ZAxis, count: 17);
+        var input = new DraftSubChainInput { Samples = samples, SubChainIndex = 0 };
+
+        var resOff = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            Length = 10.0,
+            AngleDegrees = 6.0,
+            VariableDraft = false,
+            VariableStations = new[]
+            {
+                new VariableDraftStation(0.0, 2.0, 20.0),
+                new VariableDraftStation(1.0, 30.0, 45.0)
+            }
+        });
+
+        AssertAllNonRational(resOff);
+        BSplineBasis.EvaluateSurface(resOff.Patches[0].Surface, 0.0, 0.0, out Vec3 b0, out _, out _, out _, out _, out _);
+        BSplineBasis.EvaluateSurface(resOff.Patches[0].Surface, 0.0, 1.0, out Vec3 t0, out _, out _, out _, out _, out _);
+        Assert.InRange(System.Math.Abs(Vec3.Distance(b0, t0) - 10.0), 0.0, 1e-9);
+    }
 }

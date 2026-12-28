@@ -12,6 +12,19 @@ using Rhino.Geometry;
 namespace FreeformBlend.Rhino.Geometry;
 
 /// <summary>
+/// Viewport anchor and local direction frame for one variable draft station.
+/// </summary>
+public readonly record struct DraftStationAnchor(
+    int StationIndex,
+    double ParamU,
+    double Length,
+    double AngleDegrees,
+    Point3d Origin,
+    Vector3d Tangent,
+    Vector3d FlangeDir,
+    Vector3d TiltAxis);
+
+/// <summary>
 /// Disposable Rhino-level solve output for Multi-Surface Draft.
 /// </summary>
 public sealed class RhinoDraftOutput : IDisposable
@@ -19,6 +32,8 @@ public sealed class RhinoDraftOutput : IDisposable
     public required List<Brep> Breps { get; init; }
     public required DraftSolveResult CoreResult { get; init; }
     public required IReadOnlyList<BSplineSurfaceData> DisplaySurfaces { get; init; }
+    public IReadOnlyList<DraftStationAnchor> StationAnchors { get; init; } = Array.Empty<DraftStationAnchor>();
+    public Curve? SpineCurve { get; init; }
     public Vector3d ResolvedPullVector { get; init; }
     public bool IsClosedLoop { get; init; }
     public bool AllHaveSupportSurface { get; init; }
@@ -34,6 +49,7 @@ public sealed class RhinoDraftOutput : IDisposable
         foreach (Brep? brep in Breps)
             brep?.Dispose();
         Breps.Clear();
+        SpineCurve?.Dispose();
     }
 }
 
@@ -170,11 +186,16 @@ public static class DraftSolveService
                 warnings.Add($"{convertFallback} Trim Convert surface(s) kept as trimmed Breps.");
             string? warning = warnings.Count > 0 ? string.Join(" ", warnings) : null;
 
+            DraftChainResolver.BuildGlobalSpineCurve(doc, def.InputSegments, out Curve? spineCurve);
+            var stationAnchors = BuildStationAnchors(chain, effectiveParams, pullDir);
+
             output = new RhinoDraftOutput
             {
                 Breps = breps,
                 CoreResult = coreResult,
                 DisplaySurfaces = displaySurfaces,
+                StationAnchors = stationAnchors,
+                SpineCurve = spineCurve,
                 ResolvedPullVector = pullDir,
                 IsClosedLoop = chain.IsClosedLoop,
                 AllHaveSupportSurface = chain.AllHaveSupportSurface,
@@ -209,6 +230,91 @@ public static class DraftSolveService
             AddSidePairs(patches, junctions, secondSide: true, pairs);
 
         return pairs;
+    }
+
+    private static List<DraftStationAnchor> BuildStationAnchors(
+        ResolvedDraftChain chain,
+        DraftParameters parameters,
+        Vector3d pullDir)
+    {
+        if (!parameters.VariableDraft)
+            return new List<DraftStationAnchor>();
+
+        var stations = DraftVariableEvaluator.EnsureDefaultStations(parameters);
+        var anchors = new List<DraftStationAnchor>(stations.Count);
+        var pullVec = new Vec3(pullDir.X, pullDir.Y, pullDir.Z);
+
+        for (int i = 0; i < stations.Count; i++)
+        {
+            var st = stations[i];
+            DraftSubChainInput target = chain.SubChains[0];
+            for (int c = 0; c < chain.SubChains.Count; c++)
+            {
+                var sc = chain.SubChains[c];
+                if (st.ParamU >= sc.GlobalUStart - 1e-6 && st.ParamU <= sc.GlobalUEnd + 1e-6)
+                {
+                    target = sc;
+                    break;
+                }
+            }
+
+            double gSpan = System.Math.Max(target.GlobalUEnd - target.GlobalUStart, 1e-9);
+            double localU = System.Math.Clamp((st.ParamU - target.GlobalUStart) / gSpan, 0.0, 1.0);
+            EdgeSample sample = InterpolateSampleAtLocalU(target.Samples, localU);
+
+            Vec3[] dirArr = DraftFrameBuilder.ComputeDirections(
+                new[] { sample }, parameters, pullVec, secondSide: false, new[] { st.AngleDegrees }, out _);
+            Vec3 dVec = dirArr[0];
+
+            var origin = new Point3d(sample.Position.X, sample.Position.Y, sample.Position.Z);
+            var tangent = new Vector3d(sample.EdgeTangent.X, sample.EdgeTangent.Y, sample.EdgeTangent.Z);
+            if (!tangent.Unitize()) tangent = Vector3d.XAxis;
+            var flangeDir = new Vector3d(dVec.X, dVec.Y, dVec.Z);
+            if (!flangeDir.Unitize()) flangeDir = Vector3d.ZAxis;
+            var tiltAxis = Vector3d.CrossProduct(flangeDir, tangent);
+            if (!tiltAxis.Unitize()) tiltAxis = Vector3d.YAxis;
+
+            anchors.Add(new DraftStationAnchor(
+                StationIndex: i,
+                ParamU: st.ParamU,
+                Length: st.Length,
+                AngleDegrees: st.AngleDegrees,
+                Origin: origin,
+                Tangent: tangent,
+                FlangeDir: flangeDir,
+                TiltAxis: tiltAxis));
+        }
+
+        return anchors;
+    }
+
+    private static EdgeSample InterpolateSampleAtLocalU(EdgeSample[] samples, double localU)
+    {
+        if (samples.Length == 1)
+            return samples[0];
+
+        double u = System.Math.Clamp(localU, 0.0, 1.0);
+        int idx = samples.Length - 2;
+        for (int i = 0; i < samples.Length - 1; i++)
+        {
+            if (u <= samples[i + 1].NormalizedU)
+            {
+                idx = i;
+                break;
+            }
+        }
+
+        EdgeSample a = samples[idx];
+        EdgeSample b = samples[idx + 1];
+        double denom = System.Math.Max(b.NormalizedU - a.NormalizedU, 1e-12);
+        double t = System.Math.Clamp((u - a.NormalizedU) / denom, 0.0, 1.0);
+
+        Vec3 pos = a.Position * (1.0 - t) + b.Position * t;
+        Vec3 tan = (a.EdgeTangent * (1.0 - t) + b.EdgeTangent * t).UnitizeOrDefault(a.EdgeTangent);
+        Vec3 cross = (a.CrossTangent * (1.0 - t) + b.CrossTangent * t).UnitizeOrDefault(a.CrossTangent);
+        Vec3 nrm = (a.SurfaceNormal * (1.0 - t) + b.SurfaceNormal * t).UnitizeOrDefault(a.SurfaceNormal);
+
+        return new EdgeSample(u, pos, tan, cross, nrm, 0.0, 0.0, 0.0, a.HasSurface && b.HasSurface);
     }
 
     private static void AddSidePairs(

@@ -47,6 +47,20 @@ public static class DraftFrameBuilder
         bool secondSide,
         out bool hasSteepSlopeWarning)
     {
+        return ComputeDirections(samples, parameters, resolvedPullVector, secondSide, null, out hasSteepSlopeWarning);
+    }
+
+    /// <summary>
+    /// Computes unit ruling directions d_i with optional per-sample angle overrides (degrees) for variable draft.
+    /// </summary>
+    public static Vec3[] ComputeDirections(
+        IReadOnlyList<EdgeSample> samples,
+        DraftParameters parameters,
+        Vec3 resolvedPullVector,
+        bool secondSide,
+        IReadOnlyList<double>? perSampleAngleDegrees,
+        out bool hasSteepSlopeWarning)
+    {
         ArgumentNullException.ThrowIfNull(samples);
         ArgumentNullException.ThrowIfNull(parameters);
 
@@ -57,15 +71,16 @@ public static class DraftFrameBuilder
             return directions;
 
         Vec3 unitPull = resolvedPullVector.UnitizeOrDefault(Vec3.ZAxis);
-        double thetaRad = parameters.EffectiveAngleDegrees * DegToRad;
+        double defaultThetaRad = parameters.EffectiveAngleDegrees * DegToRad;
+        double maxDeg = parameters.MaxAngleDegrees;
 
         if (parameters.Type == DraftType.Normal)
         {
-            ComputeNormalDirections(samples, parameters, unitPull, thetaRad, directions);
+            ComputeNormalDirections(samples, parameters, unitPull, defaultThetaRad, maxDeg, perSampleAngleDegrees, directions);
         }
         else
         {
-            ComputeDraftDirections(samples, parameters, unitPull, thetaRad, directions, out hasSteepSlopeWarning);
+            ComputeDraftDirections(samples, parameters, unitPull, defaultThetaRad, maxDeg, perSampleAngleDegrees, directions, out hasSteepSlopeWarning);
         }
 
         // Double-sided flanges extend strictly collinearly in the opposite direction (-d) so both sides
@@ -83,11 +98,11 @@ public static class DraftFrameBuilder
         IReadOnlyList<EdgeSample> samples,
         DraftParameters parameters,
         Vec3 fallbackNormal,
-        double thetaRad,
+        double defaultThetaRad,
+        double maxDeg,
+        IReadOnlyList<double>? perSampleAngleDegrees,
         Vec3[] directions)
     {
-        double cosTheta = System.Math.Cos(thetaRad);
-        double sinTheta = System.Math.Sin(thetaRad);
         double angleSign = parameters.FlipAngle ? -1.0 : 1.0;
 
         Vec3 prevNormal = fallbackNormal;
@@ -96,6 +111,12 @@ public static class DraftFrameBuilder
 
         for (int i = 0; i < samples.Count; i++)
         {
+            double thetaRad = (perSampleAngleDegrees is not null && i < perSampleAngleDegrees.Count)
+                ? System.Math.Clamp(perSampleAngleDegrees[i], -maxDeg, maxDeg) * DegToRad
+                : defaultThetaRad;
+            double cosTheta = System.Math.Cos(thetaRad);
+            double sinTheta = System.Math.Sin(thetaRad);
+
             EdgeSample s = samples[i];
             Vec3 nBase;
             if (s.HasSurface && s.SurfaceNormal.TryUnitize(out var sn))
@@ -138,7 +159,9 @@ public static class DraftFrameBuilder
         IReadOnlyList<EdgeSample> samples,
         DraftParameters parameters,
         Vec3 unitPull,
-        double thetaRad,
+        double defaultThetaRad,
+        double maxDeg,
+        IReadOnlyList<double>? perSampleAngleDegrees,
         Vec3[] directions,
         out bool hasSteepSlopeWarning)
     {
@@ -146,18 +169,22 @@ public static class DraftFrameBuilder
 
         Vec3 pBase = parameters.FlipDirection ? -unitPull : unitPull;
         double angleSign = parameters.FlipAngle ? -1.0 : 1.0;
-        double signedTheta = thetaRad * angleSign;
-        double absTheta = System.Math.Abs(signedTheta);
-        double sideSign = signedTheta >= 0.0 ? 1.0 : -1.0;
-        double cosAbs = System.Math.Cos(absTheta);
-        double sinAbs = System.Math.Sin(absTheta);
-        double tanAbs = absTheta < 89.999 * DegToRad ? System.Math.Tan(absTheta) : double.PositiveInfinity;
 
         Vec3 prevE2 = Vec3.Zero;
         bool hasPrevE2 = false;
 
         for (int i = 0; i < samples.Count; i++)
         {
+            double thetaRad = (perSampleAngleDegrees is not null && i < perSampleAngleDegrees.Count)
+                ? System.Math.Clamp(perSampleAngleDegrees[i], -maxDeg, maxDeg) * DegToRad
+                : defaultThetaRad;
+            double signedTheta = thetaRad * angleSign;
+            double absTheta = System.Math.Abs(signedTheta);
+            double sideSign = signedTheta >= 0.0 ? 1.0 : -1.0;
+            double cosAbs = System.Math.Cos(absTheta);
+            double sinAbs = System.Math.Sin(absTheta);
+            double tanAbs = absTheta < 89.999 * DegToRad ? System.Math.Tan(absTheta) : double.PositiveInfinity;
+
             if (absTheta < 1e-12)
             {
                 directions[i] = pBase;

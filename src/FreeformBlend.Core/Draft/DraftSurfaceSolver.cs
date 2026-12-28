@@ -152,12 +152,29 @@ public static class DraftSurfaceSolver
             basePts[i] = samples[i].Position;
         }
 
+        double[]? sampleLengths = null;
+        double[]? sampleAngles = null;
+        if (parameters.HasActiveVariableStations)
+        {
+            sampleLengths = new double[nSamples];
+            sampleAngles = new double[nSamples];
+            double gSpan = subChain.GlobalUEnd - subChain.GlobalUStart;
+            for (int i = 0; i < nSamples; i++)
+            {
+                double globalU = subChain.GlobalUStart + samples[i].NormalizedU * gSpan;
+                DraftVariableEvaluator.EvaluateAtGlobalU(parameters, globalU, out sampleLengths[i], out sampleAngles[i]);
+            }
+        }
+
         Vec3[] dirsPos = DraftFrameBuilder.ComputeDirections(
-            samples, parameters, pull, secondSide: false, out bool hasSteepWarning);
+            samples, parameters, pull, secondSide: false, sampleAngles, out bool hasSteepWarning);
 
         var topPos = new Vec3[nSamples];
         for (int i = 0; i < nSamples; i++)
-            topPos[i] = basePts[i] + dirsPos[i] * length;
+        {
+            double localLen = sampleLengths is not null ? sampleLengths[i] : length;
+            topPos[i] = basePts[i] + dirsPos[i] * localLen;
+        }
 
         // Determine U-direction structure and fit base + offset rows.
         ResolveUStructureAndFit(
@@ -186,14 +203,16 @@ public static class DraftSurfaceSolver
         if (parameters.HasActiveCrown)
         {
             Vec3[] crownNormals = DraftFrameBuilder.ComputeCrownNormals(samples, dirsPos, parameters.FlipCrown);
-            double chordSpan = (parameters.DoubleSided && parameters.DoubleSidedSingleSurface) ? (2.0 * length) : length;
-            double crownHeight = parameters.CrownMode == CrownMode.Proportional
-                ? parameters.EffectiveCrown * chordSpan
-                : parameters.EffectiveCrown;
-
             var crownOffsets = new Vec3[nSamples];
             for (int i = 0; i < nSamples; i++)
+            {
+                double localLen = sampleLengths is not null ? sampleLengths[i] : length;
+                double chordSpan = (parameters.DoubleSided && parameters.DoubleSidedSingleSurface) ? (2.0 * localLen) : localLen;
+                double crownHeight = parameters.CrownMode == CrownMode.Proportional
+                    ? parameters.EffectiveCrown * chordSpan
+                    : parameters.EffectiveCrown;
                 crownOffsets[i] = crownNormals[i] * crownHeight;
+            }
 
             bool useClosedC2 = subChain.IsClosedLoop && subChain.IsC2ContinuousAtSeam;
             rowCrown = (uDegree == 1 && rowBase.Length == 2)
@@ -287,6 +306,9 @@ public static class DraftSurfaceSolver
         out Vec3[] rowBase,
         out Vec3[] rowTopPos)
     {
+        double targetTol = System.Math.Max(positionTolerance, 1e-4);
+        bool isVariable = parameters.HasActiveVariableStations;
+
         // Case A: Exact non-rational NURBS curve with full normalized knots (machine-zero G0 base lock).
         if (!parameters.ExplicitControl &&
             subChain.ExactDraftCurve is { } exactDraft &&
@@ -295,13 +317,23 @@ public static class DraftSurfaceSolver
             exactDraft.ControlPoints.Length > exactDraft.Degree &&
             exactDraft.Knots.Length == exactDraft.ControlPoints.Length + exactDraft.Degree + 1)
         {
-            uDegree = exactDraft.Degree;
-            uKnots = (double[])exactDraft.Knots.Clone();
-            rowBase = (Vec3[])exactDraft.ControlPoints.Clone();
-            rowTopPos = (uDegree == 1 && rowBase.Length == 2)
+            int candDeg = exactDraft.Degree;
+            double[] candKnots = (double[])exactDraft.Knots.Clone();
+            Vec3[] candBase = (Vec3[])exactDraft.ControlPoints.Clone();
+            Vec3[] candTop = (candDeg == 1 && candBase.Length == 2)
                 ? new[] { topPos[0], topPos[^1] }
-                : BSplineBasis.FitCurvePinnedEnds(uParams, topPos, uDegree, uKnots);
-            return;
+                : BSplineBasis.FitCurvePinnedEnds(uParams, topPos, candDeg, candKnots);
+
+            // When Variable Draft bends the top edge away from a low-degree base (e.g., straight line),
+            // fall through to adaptive fitting so the variable top curve is captured accurately.
+            if (!isVariable || MeasureCurveError(candDeg, candKnots, candTop, uParams, topPos) <= targetTol)
+            {
+                uDegree = candDeg;
+                uKnots = candKnots;
+                rowBase = candBase;
+                rowTopPos = candTop;
+                return;
+            }
         }
 
         bool useClosedC2 = subChain.IsClosedLoop && subChain.IsC2ContinuousAtSeam;
@@ -312,19 +344,34 @@ public static class DraftSurfaceSolver
             exact.ControlPoints.Length > exact.Degree &&
             exact.Degree >= 1)
         {
-            uDegree = exact.Degree;
+            int candDeg = exact.Degree;
             int nCtrl = exact.ControlPoints.Length;
-            int uSpans = System.Math.Max(1, nCtrl - uDegree);
-            uKnots = BSplineBasis.CreateClampedUniformKnots(uDegree, uSpans);
-            rowBase = (Vec3[])exact.ControlPoints.Clone();
-            rowTopPos = (uDegree == 1 && rowBase.Length == 2)
+            int uSpans = System.Math.Max(1, nCtrl - candDeg);
+            double[] candKnots = BSplineBasis.CreateClampedUniformKnots(candDeg, uSpans);
+            Vec3[] candBase = (Vec3[])exact.ControlPoints.Clone();
+            Vec3[] candTop = (candDeg == 1 && candBase.Length == 2)
                 ? new[] { topPos[0], topPos[^1] }
-                : FitRow(uParams, topPos, uDegree, uKnots, useClosedC2);
-            return;
+                : FitRow(uParams, topPos, candDeg, candKnots, useClosedC2);
+
+            if (!isVariable || MeasureCurveError(candDeg, candKnots, candTop, uParams, topPos) <= targetTol)
+            {
+                uDegree = candDeg;
+                uKnots = candKnots;
+                rowBase = candBase;
+                rowTopPos = candTop;
+                return;
+            }
         }
 
         int nSamples = uParams.Length;
-        double targetTol = System.Math.Max(positionTolerance, 1e-4);
+
+        double EvalCombinedErr(int deg, double[] knots, Vec3[] bRow, Vec3[] tRow)
+        {
+            double bErr = MeasureCurveError(deg, knots, bRow, uParams, basePts);
+            if (!isVariable) return bErr;
+            double tErr = MeasureCurveError(deg, knots, tRow, uParams, topPos);
+            return System.Math.Max(bErr, tErr);
+        }
 
         if (parameters.ExplicitControl)
         {
@@ -339,27 +386,28 @@ public static class DraftSurfaceSolver
             // Treat MaxSpans as a true upper bound (Alias "Max. Spans" semantics): stop at the fewest spans meeting tolerance.
             uKnots = BSplineBasis.CreateClampedUniformKnots(uDegree, startSpans);
             rowBase = FitRow(uParams, basePts, uDegree, uKnots, useClosedC2);
-            double bestExplicitErr = MeasureCurveError(uDegree, uKnots, rowBase, uParams, basePts);
+            rowTopPos = FitRow(uParams, topPos, uDegree, uKnots, useClosedC2);
+            double bestExplicitErr = EvalCombinedErr(uDegree, uKnots, rowBase, rowTopPos);
 
             for (int spans = startSpans + 1; spans <= maxSpans && bestExplicitErr > targetTol; spans++)
             {
                 double[] trialKnots = BSplineBasis.CreateClampedUniformKnots(uDegree, spans);
                 Vec3[] trialBase = FitRow(uParams, basePts, uDegree, trialKnots, useClosedC2);
-                double trialErr = MeasureCurveError(uDegree, trialKnots, trialBase, uParams, basePts);
+                Vec3[] trialTop = FitRow(uParams, topPos, uDegree, trialKnots, useClosedC2);
+                double trialErr = EvalCombinedErr(uDegree, trialKnots, trialBase, trialTop);
                 if (trialErr < bestExplicitErr)
                 {
                     uKnots = trialKnots;
                     rowBase = trialBase;
+                    rowTopPos = trialTop;
                     bestExplicitErr = trialErr;
                 }
             }
-
-            rowTopPos = FitRow(uParams, topPos, uDegree, uKnots, useClosedC2);
             return;
         }
 
         // Case C: Adaptive tolerance-driven non-rational fitting (rational circles/arcs, closed loops,
-        // or multi-segment G1 chains merged into Single Surface).
+        // variable multi-station drafts, or multi-segment G1 chains merged into Single Surface).
         // For open rational arcs, prefer single-span cubic or quintic Bezier before introducing interior knots.
         if (!subChain.IsClosedLoop && nSamples >= 12)
         {
@@ -369,12 +417,13 @@ public static class DraftSurfaceSolver
                     continue;
                 double[] singleKnots = BSplineBasis.CreateClampedUniformKnots(singleDeg, 1);
                 Vec3[] singleBase = FitRow(uParams, basePts, singleDeg, singleKnots, isClosedLoop: false);
-                if (MeasureCurveError(singleDeg, singleKnots, singleBase, uParams, basePts) <= targetTol)
+                Vec3[] singleTop = FitRow(uParams, topPos, singleDeg, singleKnots, isClosedLoop: false);
+                if (EvalCombinedErr(singleDeg, singleKnots, singleBase, singleTop) <= targetTol)
                 {
                     uDegree = singleDeg;
                     uKnots = singleKnots;
                     rowBase = singleBase;
-                    rowTopPos = FitRow(uParams, topPos, uDegree, uKnots, isClosedLoop: false);
+                    rowTopPos = singleTop;
                     return;
                 }
             }
@@ -388,7 +437,8 @@ public static class DraftSurfaceSolver
 
         uKnots = BSplineBasis.CreateClampedUniformKnots(uDegree, System.Math.Min(candidates[0], maxWellConditionedSpans));
         rowBase = FitRow(uParams, basePts, uDegree, uKnots, useClosedC2);
-        double bestErr = MeasureCurveError(uDegree, uKnots, rowBase, uParams, basePts);
+        rowTopPos = FitRow(uParams, topPos, uDegree, uKnots, useClosedC2);
+        double bestErr = EvalCombinedErr(uDegree, uKnots, rowBase, rowTopPos);
 
         for (int c = 1; c < candidates.Length && bestErr > targetTol; c++)
         {
@@ -398,18 +448,18 @@ public static class DraftSurfaceSolver
 
             double[] trialKnots = BSplineBasis.CreateClampedUniformKnots(uDegree, spans);
             Vec3[] trialBase = FitRow(uParams, basePts, uDegree, trialKnots, useClosedC2);
-            double trialErr = MeasureCurveError(uDegree, trialKnots, trialBase, uParams, basePts);
+            Vec3[] trialTop = FitRow(uParams, topPos, uDegree, trialKnots, useClosedC2);
+            double trialErr = EvalCombinedErr(uDegree, trialKnots, trialBase, trialTop);
             if (trialErr < bestErr)
             {
                 uKnots = trialKnots;
                 rowBase = trialBase;
+                rowTopPos = trialTop;
                 bestErr = trialErr;
             }
             if (spans >= maxWellConditionedSpans)
                 break;
         }
-
-        rowTopPos = FitRow(uParams, topPos, uDegree, uKnots, useClosedC2);
     }
 
     private static double MeasureCurveError(

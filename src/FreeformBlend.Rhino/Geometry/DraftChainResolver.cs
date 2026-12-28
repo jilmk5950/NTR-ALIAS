@@ -36,6 +36,7 @@ public sealed class ResolvedDraftChain
     public required IReadOnlyList<DraftCornerJunction> CornerJunctions { get; init; }
     public bool IsClosedLoop { get; init; }
     public bool AllHaveSupportSurface { get; init; }
+    public double TotalLength { get; init; }
     public DraftManipulatorAnchor Anchor { get; init; }
 
     /// <summary>
@@ -197,16 +198,29 @@ public static class DraftChainResolver
                 }
             }
 
+            // Compute cumulative arc length across all exploded atoms for exact global U mapping in [0, 1].
+            var atomLengths = new double[atoms.Count];
+            double totalChainLen = 0.0;
+            for (int i = 0; i < atoms.Count; i++)
+            {
+                atomLengths[i] = System.Math.Max(atoms[i].Curve.GetLength(), 1e-6);
+                totalChainLen += atomLengths[i];
+            }
+            if (totalChainLen <= 1e-9) totalChainLen = 1.0;
+
             // Sample each G1 sub-chain (and its atomic segments for Multiple Surfaces mode).
             var subChains = new List<DraftSubChainInput>(subChainAtomGroups.Count);
             bool allHaveSupport = true;
+            double cumArc = 0.0;
 
             for (int i = 0; i < subChainAtomGroups.Count; i++)
             {
                 List<AtomicCurveItem> group = subChainAtomGroups[i];
                 bool groupHasSupport = true;
+                double groupLen = 0.0;
                 foreach (var atom in group)
                 {
+                    groupLen += System.Math.Max(atom.Curve.GetLength(), 1e-6);
                     if (!atom.HasSupport)
                     {
                         groupHasSupport = false;
@@ -214,13 +228,19 @@ public static class DraftChainResolver
                     }
                 }
 
+                double gStart = System.Math.Clamp(cumArc / totalChainLen, 0.0, 1.0);
+                double gEnd = System.Math.Clamp((cumArc + groupLen) / totalChainLen, gStart, 1.0);
+                cumArc += groupLen;
+
                 bool subChainClosed = isClosedLoop && subChainAtomGroups.Count == 1;
                 DraftSubChainInput subChainInput = BuildSubChainInput(
                     group,
                     subChainIndex: i,
                     isClosedLoop: subChainClosed,
                     hasSupportSurface: groupHasSupport,
-                    baseSampleCount: sampleCount);
+                    baseSampleCount: sampleCount,
+                    globalUStart: gStart,
+                    globalUEnd: gEnd);
 
                 subChains.Add(subChainInput);
             }
@@ -233,6 +253,7 @@ public static class DraftChainResolver
                 CornerJunctions = corners,
                 IsClosedLoop = isClosedLoop,
                 AllHaveSupportSurface = allHaveSupport,
+                TotalLength = totalChainLen,
                 Anchor = anchor
             };
             return true;
@@ -249,23 +270,64 @@ public static class DraftChainResolver
         }
     }
 
+    /// <summary>
+    /// Builds a single oriented PolyCurve spine spanning global normalized arc-length u in [0, 1]
+    /// across all ordered input segments (used for Shift+Click station insertion and Osnap base-dot sliding).
+    /// </summary>
+    public static bool BuildGlobalSpineCurve(
+        RhinoDoc doc,
+        IReadOnlyList<BoundarySegmentRef> inputSegments,
+        out Curve? spineCurve)
+    {
+        spineCurve = null;
+        if (doc is null || inputSegments is null || inputSegments.Count == 0)
+            return false;
+
+        var ordered = BoundaryChainSampler.OrderSegments(doc, inputSegments, out Curve? joinedRaw);
+        joinedRaw?.Dispose();
+        if (ordered.Count == 0)
+            return false;
+
+        var poly = new PolyCurve();
+        try
+        {
+            foreach (var seg in ordered)
+            {
+                using Curve? c = ExtractOrientedCurve(doc, seg);
+                if (c is not null && c.IsValid)
+                    poly.AppendSegment(c.DuplicateCurve());
+            }
+
+            if (poly.SegmentCount == 0)
+            {
+                poly.Dispose();
+                return false;
+            }
+
+            spineCurve = poly;
+            return true;
+        }
+        catch
+        {
+            poly.Dispose();
+            return false;
+        }
+    }
+
     private static DraftSubChainInput BuildSubChainInput(
         List<AtomicCurveItem> group,
         int subChainIndex,
         bool isClosedLoop,
         bool hasSupportSurface,
-        int baseSampleCount)
+        int baseSampleCount,
+        double globalUStart,
+        double globalUEnd)
     {
         if (group.Count == 1)
-            return SampleSingleAtomicCurve(group[0], subChainIndex, isClosedLoop, baseSampleCount);
+            return SampleSingleAtomicCurve(group[0], subChainIndex, isClosedLoop, baseSampleCount, globalUStart, globalUEnd);
 
         // Multi-segment G1 sub-chain:
         // 1. Sample each atomic segment independently (with its exact curve structure) for Multiple Surfaces mode.
-        var atomicInputs = new List<DraftSubChainInput>(group.Count);
-        for (int k = 0; k < group.Count; k++)
-            atomicInputs.Add(SampleSingleAtomicCurve(group[k], subChainIndex, isClosedLoop: false, baseSampleCount));
-
-        // 2. Also sample the unified G1 chain densely for Single Surface mode & segment break fractions.
         var lengths = new double[group.Count];
         double totalLen = 0.0;
         for (int k = 0; k < group.Count; k++)
@@ -273,6 +335,20 @@ public static class DraftChainResolver
             lengths[k] = System.Math.Max(group[k].Curve.GetLength(), 1e-6);
             totalLen += lengths[k];
         }
+        if (totalLen <= 1e-9) totalLen = 1.0;
+
+        double gSpan = globalUEnd - globalUStart;
+        var atomicInputs = new List<DraftSubChainInput>(group.Count);
+        double atomCum = 0.0;
+        for (int k = 0; k < group.Count; k++)
+        {
+            double aStart = globalUStart + (atomCum / totalLen) * gSpan;
+            atomCum += lengths[k];
+            double aEnd = globalUStart + (atomCum / totalLen) * gSpan;
+            atomicInputs.Add(SampleSingleAtomicCurve(group[k], subChainIndex, isClosedLoop: false, baseSampleCount, aStart, aEnd));
+        }
+
+        // 2. Also sample the unified G1 chain densely for Single Surface mode & segment break fractions.
 
         var breakFracs = new double[group.Count - 1];
         double cum = 0.0;
@@ -323,7 +399,9 @@ public static class DraftChainResolver
             IsClosedLoop = isClosedLoop,
             IsC2ContinuousAtSeam = isC2AtSeam,
             HasSupportSurface = hasSupportSurface,
-            SubChainIndex = subChainIndex
+            SubChainIndex = subChainIndex,
+            GlobalUStart = globalUStart,
+            GlobalUEnd = globalUEnd
         };
     }
 
@@ -331,7 +409,9 @@ public static class DraftChainResolver
         AtomicCurveItem atom,
         int subChainIndex,
         bool isClosedLoop,
-        int baseSampleCount)
+        int baseSampleCount,
+        double globalUStart,
+        double globalUEnd)
     {
         DraftExactCurve? exactDraft = TryExtractExactDraftCurve(atom.Curve);
         bool useNativeParam = exactDraft is not null && !exactDraft.IsPeriodicClosed;
@@ -373,7 +453,9 @@ public static class DraftChainResolver
             IsClosedLoop = isClosedLoop,
             IsC2ContinuousAtSeam = isC2AtSeam,
             HasSupportSurface = atom.HasSupport,
-            SubChainIndex = subChainIndex
+            SubChainIndex = subChainIndex,
+            GlobalUStart = globalUStart,
+            GlobalUEnd = globalUEnd
         };
     }
 

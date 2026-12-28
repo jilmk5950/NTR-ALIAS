@@ -101,6 +101,15 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
     private readonly NumericStepper _angleNum = ControlWindowPrimitives.CreateStepper(
         -89.0, 89.0, 0.5, 2, 66, "Draft angle in degrees (-89..89 in Draft, -180..180 in Normal)");
 
+    // Variable multi-station Draft (Phase 2 S3)
+    private readonly CheckBox _variableDraftCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Variable Draft", "Enable PCHIP multi-station variable Length & Angle along the chain (Shift+Click curve to add)");
+    private readonly Panel _variableStationPanel = new();
+    private readonly DropDown _stationDropDown = ControlWindowPrimitives.CreateCompactDropDown("S1 (u=0.00)", "S2 (u=1.00)");
+    private readonly Button _addStationBtn = ControlWindowPrimitives.CreateButton("+", 26, "Add a new variable draft station at midpoint of largest gap");
+    private readonly Button _removeStationBtn = ControlWindowPrimitives.CreateButton("-", 26, "Remove selected variable draft station (min 2 stations)");
+    private int _selectedStationIdx;
+
     private readonly CheckBox _flipDirectionCheck = ControlWindowPrimitives.CreateCheckBox(
         "Flip Direction", "Reverse extrusion direction");
     private readonly CheckBox _flipAngleCheck = ControlWindowPrimitives.CreateCheckBox(
@@ -184,6 +193,7 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
     public event Action? ResetRequested;
     public event Action? CancelRequested;
     public event Action? CommitRequested;
+    public event Action<int>? SelectedStationChanged;
 
     protected override IEnumerable<DropDown> TrackedDropDowns => _allDropDowns;
     protected override IEnumerable<NumericStepper> TrackedNumericSteppers => _allSteppers;
@@ -198,7 +208,7 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         _stepperCommitTimer = new UITimer { Interval = 0.50 };
         _stepperCommitTimer.Elapsed += (_, _) => FlushPendingStepperCommit();
 
-        var dropDowns = new List<DropDown> { _draftType, _angleMode, _crownMode, _outputType, _dragUpdate };
+        var dropDowns = new List<DropDown> { _draftType, _angleMode, _stationDropDown, _crownMode, _outputType, _dragUpdate };
         dropDowns.AddRange(_vectorPanel.TrackedDropDowns);
         _allDropDowns = dropDowns.ToArray();
 
@@ -206,14 +216,14 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
 
         var spaceControls = new List<Control>
         {
-            _flipDirectionCheck, _flipAngleCheck, _doubleSidedCheck, _doubleSidedSingleCheck,
+            _variableDraftCheck, _flipDirectionCheck, _flipAngleCheck, _doubleSidedCheck, _doubleSidedSingleCheck,
             _intersectFlangesCheck, _trimConvertCheck, _flipCrownCheck, _bezierCheck, _explicitControlCheck,
             _showCvHullCheck, _showPullVectorCheck, _createHistoryCheck
         };
         spaceControls.AddRange(_vectorPanel.TrackedSpaceConsumingControls);
         _allSpaceControls = spaceControls.ToArray();
 
-        var buttons = new List<Button> { _undoBtn, _redoBtn, _resetBtn, _cancelBtn, _commitBtn };
+        var buttons = new List<Button> { _addStationBtn, _removeStationBtn, _undoBtn, _redoBtn, _resetBtn, _cancelBtn, _commitBtn };
         buttons.AddRange(_vectorPanel.TrackedButtons);
         _allButtons = buttons.ToArray();
 
@@ -310,6 +320,21 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         stack.Items.Add(_angleModePanel);
 
         stack.Items.Add(ControlWindowPrimitives.MakeSectionHeader("Dimensions"));
+        stack.Items.Add(_variableDraftCheck);
+        _variableStationPanel.Content = new TableLayout
+        {
+            Spacing = new Size(3, 0),
+            Padding = new Padding(12, 0, 0, 2),
+            Rows =
+            {
+                new TableRow(
+                    new TableCell(ControlWindowPrimitives.MakeLeftLabel("Station", 44), false),
+                    new TableCell(_stationDropDown, true),
+                    new TableCell(_addStationBtn, false),
+                    new TableCell(_removeStationBtn, false))
+            }
+        };
+        stack.Items.Add(_variableStationPanel);
         stack.Items.Add(ControlWindowPrimitives.MakeSliderRow("Length", _lengthSlider, _lengthNum, 56));
         stack.Items.Add(ControlWindowPrimitives.MakeSliderRow("Angle (°)", _angleSlider, _angleNum, 56));
         stack.Items.Add(ControlWindowPrimitives.MakeCheckPairRow(_flipDirectionCheck, _flipAngleCheck));
@@ -360,6 +385,7 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         var tipLabel = new Label
         {
             Text = "Viewport: Drag Length tip arrow, Angle rotation arc arrow, or Crown arrow (Ctrl = 0.15x).\n" +
+                   "Variable Draft: Shift+Click spine to add station, Shift+Click/Right-Click dot to remove, drag dot to slide (Osnap / Alt off).\n" +
                    "Click ○──▶ Flip arrow to reverse direction. Quick right-click commits.",
             Font = ControlWindowPrimitives.DiagFont,
             TextColor = ControlWindowPrimitives.MutedTextColor,
@@ -448,6 +474,84 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
             _suppressEvents = true;
             UpdateAngleBounds();
             _suppressEvents = false;
+            EmitChanged();
+        };
+
+        // Variable Draft station controls
+        _variableDraftCheck.CheckedChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            bool enable = _variableDraftCheck.Checked == true;
+            if (enable)
+            {
+                var stns = DraftVariableEvaluator.EnsureDefaultStations(_definition.Parameters);
+                _definition.Parameters = _definition.Parameters with { VariableDraft = true, VariableStations = stns };
+                _selectedStationIdx = System.Math.Clamp(_selectedStationIdx, 0, stns.Count - 1);
+            }
+            else
+            {
+                _definition.Parameters = _definition.Parameters with { VariableDraft = false };
+            }
+            _suppressEvents = true;
+            SyncStationControls(_definition.Parameters);
+            UpdateConditionalVisibility();
+            _suppressEvents = false;
+            EmitChanged();
+        };
+        _stationDropDown.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            int idx = _stationDropDown.SelectedIndex;
+            if (idx < 0) return;
+            _selectedStationIdx = idx;
+            _suppressEvents = true;
+            SyncLengthAngleFromSelectedStation(_definition.Parameters);
+            _suppressEvents = false;
+            SelectedStationChanged?.Invoke(idx);
+        };
+        _addStationBtn.Click += (_, _) =>
+        {
+            var stns = DraftVariableEvaluator.EnsureDefaultStations(_definition.Parameters);
+            // Insert at midpoint of the widest U gap.
+            int bestSeg = 0;
+            double bestGap = -1.0;
+            for (int i = 0; i < stns.Count - 1; i++)
+            {
+                double gap = stns[i + 1].ParamU - stns[i].ParamU;
+                if (gap > bestGap)
+                {
+                    bestGap = gap;
+                    bestSeg = i;
+                }
+            }
+            double newU = bestGap >= 0.04
+                ? 0.5 * (stns[bestSeg].ParamU + stns[bestSeg + 1].ParamU)
+                : 0.5;
+            DraftVariableEvaluator.EvaluateAtGlobalU(_definition.Parameters with { VariableDraft = true, VariableStations = stns }, newU, out double newL, out double newA);
+            stns.Add(new VariableDraftStation(newU, newL, newA));
+            stns.Sort(static (a, b) => a.ParamU.CompareTo(b.ParamU));
+            int newIdx = stns.FindIndex(s => System.Math.Abs(s.ParamU - newU) < 1e-6);
+            if (newIdx < 0) newIdx = 0;
+            _selectedStationIdx = newIdx;
+            _definition.Parameters = _definition.Parameters with { VariableDraft = true, VariableStations = stns };
+            _suppressEvents = true;
+            SyncStationControls(_definition.Parameters);
+            _suppressEvents = false;
+            SelectedStationChanged?.Invoke(newIdx);
+            EmitChanged();
+        };
+        _removeStationBtn.Click += (_, _) =>
+        {
+            var stns = DraftVariableEvaluator.EnsureDefaultStations(_definition.Parameters);
+            if (stns.Count <= 2 || _selectedStationIdx < 0 || _selectedStationIdx >= stns.Count)
+                return;
+            stns.RemoveAt(_selectedStationIdx);
+            _selectedStationIdx = System.Math.Clamp(_selectedStationIdx, 0, stns.Count - 1);
+            _definition.Parameters = _definition.Parameters with { VariableStations = stns };
+            _suppressEvents = true;
+            SyncStationControls(_definition.Parameters);
+            _suppressEvents = false;
+            SelectedStationChanged?.Invoke(_selectedStationIdx);
             EmitChanged();
         };
 
@@ -650,13 +754,8 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
 
             UpdateAngleBounds();
 
-            double len = p.EffectiveLength;
-            _lengthNum.Value = System.Math.Clamp(len, _lengthNum.MinValue, _lengthNum.MaxValue);
-            SyncAdaptiveSlider(_lengthSlider, _lengthNum.Value, ref _lengthSliderMax);
-
-            double deg = p.EffectiveAngleDegrees;
-            _angleNum.Value = System.Math.Clamp(deg, _angleNum.MinValue, _angleNum.MaxValue);
-            _angleSlider.Value = System.Math.Clamp((int)System.Math.Round(_angleNum.Value * 10.0), _angleSlider.MinValue, _angleSlider.MaxValue);
+            _variableDraftCheck.Checked = p.VariableDraft;
+            SyncStationControls(p);
 
             _flipDirectionCheck.Checked = p.FlipDirection;
             _flipAngleCheck.Checked = p.FlipAngle;
@@ -699,7 +798,26 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
     }
 
     /// <summary>
-    /// Lightweight 60fps UI sync updating only Length and Angle controls during viewport handle drags.
+    /// Selects a variable draft station index from viewport clicks/drags and refreshes Length/Angle readouts.
+    /// </summary>
+    public void SelectStation(int index)
+    {
+        if (index < 0) return;
+        _selectedStationIdx = index;
+        _suppressEvents = true;
+        try
+        {
+            if (_definition.Parameters.VariableDraft)
+                SyncStationControls(_definition.Parameters);
+        }
+        finally
+        {
+            _suppressEvents = false;
+        }
+    }
+
+    /// <summary>
+    /// Lightweight 60fps UI sync updating only Length, Angle, and Crown controls during viewport handle drags.
     /// </summary>
     public void SyncDragValuesOnly(DraftDefinition def)
     {
@@ -707,13 +825,20 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         try
         {
             _definition.Parameters = def.Parameters;
-            double len = def.Parameters.EffectiveLength;
-            _lengthNum.Value = System.Math.Clamp(len, _lengthNum.MinValue, _lengthNum.MaxValue);
-            SyncAdaptiveSlider(_lengthSlider, _lengthNum.Value, ref _lengthSliderMax);
+            if (def.Parameters.VariableDraft)
+            {
+                SyncStationControls(def.Parameters);
+            }
+            else
+            {
+                double len = def.Parameters.EffectiveLength;
+                _lengthNum.Value = System.Math.Clamp(len, _lengthNum.MinValue, _lengthNum.MaxValue);
+                SyncAdaptiveSlider(_lengthSlider, _lengthNum.Value, ref _lengthSliderMax);
 
-            double deg = def.Parameters.EffectiveAngleDegrees;
-            _angleNum.Value = System.Math.Clamp(deg, _angleNum.MinValue, _angleNum.MaxValue);
-            _angleSlider.Value = System.Math.Clamp((int)System.Math.Round(_angleNum.Value * 10.0), _angleSlider.MinValue, _angleSlider.MaxValue);
+                double deg = def.Parameters.EffectiveAngleDegrees;
+                _angleNum.Value = System.Math.Clamp(deg, _angleNum.MinValue, _angleNum.MaxValue);
+                _angleSlider.Value = System.Math.Clamp((int)System.Math.Round(_angleNum.Value * 10.0), _angleSlider.MinValue, _angleSlider.MaxValue);
+            }
 
             if (def.Parameters.CrownMode != CrownMode.Off)
             {
@@ -727,6 +852,39 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         {
             _suppressEvents = false;
         }
+    }
+
+    private void SyncStationControls(DraftParameters p)
+    {
+        if (p.VariableDraft)
+        {
+            var stns = DraftVariableEvaluator.EnsureDefaultStations(p);
+            _selectedStationIdx = System.Math.Clamp(_selectedStationIdx, 0, stns.Count - 1);
+            _stationDropDown.Items.Clear();
+            for (int i = 0; i < stns.Count; i++)
+                _stationDropDown.Items.Add($"S{i + 1} (u={stns[i].ParamU:F2})");
+            _stationDropDown.SelectedIndex = _selectedStationIdx;
+            _removeStationBtn.Enabled = stns.Count > 2;
+        }
+        SyncLengthAngleFromSelectedStation(p);
+    }
+
+    private void SyncLengthAngleFromSelectedStation(DraftParameters p)
+    {
+        double len = p.EffectiveLength;
+        double deg = p.EffectiveAngleDegrees;
+        if (p.VariableDraft && p.VariableStations is { Count: > 0 } stns)
+        {
+            int idx = System.Math.Clamp(_selectedStationIdx, 0, stns.Count - 1);
+            len = stns[idx].Length;
+            deg = stns[idx].AngleDegrees;
+        }
+
+        _lengthNum.Value = System.Math.Clamp(len, _lengthNum.MinValue, _lengthNum.MaxValue);
+        SyncAdaptiveSlider(_lengthSlider, _lengthNum.Value, ref _lengthSliderMax);
+
+        _angleNum.Value = System.Math.Clamp(deg, _angleNum.MinValue, _angleNum.MaxValue);
+        _angleSlider.Value = System.Math.Clamp((int)System.Math.Round(_angleNum.Value * 10.0), _angleSlider.MinValue, _angleSlider.MaxValue);
     }
 
     public NumericStepper? GetFocusedNumericStepper()
@@ -835,6 +993,8 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         _doubleSidedSinglePanel.Visible = dblSided;
         _doubleSidedSingleCheck.Enabled = dblSided;
 
+        _variableStationPanel.Visible = _variableDraftCheck.Checked == true;
+
         bool intersectOn = _intersectFlangesCheck.Checked == true;
         _trimConvertPanel.Visible = intersectOn;
         _trimConvertCheck.Enabled = intersectOn;
@@ -868,13 +1028,26 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
             ? DraftType.Draft
             : (DraftType)System.Math.Clamp(_draftType.SelectedIndex, 0, 1);
 
+        bool varDraft = _variableDraftCheck.Checked == true;
+        List<VariableDraftStation>? varStations = null;
+        double baseLen = System.Math.Max(0.01, _lengthNum.Value);
+        double baseAng = _angleNum.Value;
+        if (varDraft)
+        {
+            varStations = DraftVariableEvaluator.EnsureDefaultStations(updated.Parameters);
+            int idx = System.Math.Clamp(_selectedStationIdx, 0, varStations.Count - 1);
+            varStations[idx] = varStations[idx] with { Length = baseLen, AngleDegrees = baseAng };
+        }
+
         updated.Parameters = updated.Parameters with
         {
             Type = chosenType,
             AngleMode = (DraftAngleMode)System.Math.Clamp(_angleMode.SelectedIndex, 0, 1),
             PullVector = _vectorPanel.Spec,
-            Length = System.Math.Max(0.01, _lengthNum.Value),
-            AngleDegrees = _angleNum.Value,
+            Length = varDraft ? updated.Parameters.Length : baseLen,
+            AngleDegrees = varDraft ? updated.Parameters.AngleDegrees : baseAng,
+            VariableDraft = varDraft,
+            VariableStations = varDraft ? varStations : updated.Parameters.VariableStations,
             FlipDirection = _flipDirectionCheck.Checked == true,
             FlipAngle = _flipAngleCheck.Checked == true,
             DoubleSided = _doubleSidedCheck.Checked == true,

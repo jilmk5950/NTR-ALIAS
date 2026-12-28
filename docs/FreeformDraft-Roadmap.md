@@ -1,9 +1,9 @@
 # FreeformDraft（多面拔模曲面）需求与演进路线图
 
-> **文档状态**：Phase 2 进行中（`P2-S1 Crown` 与 `P2-S2 Trim Convert` 已落地；待推进 `P2-S3` 可变多站）  
+> **文档状态**：Phase 2 全部完成（`P2-S1 Crown`、`P2-S2 Trim Convert`、`P2-S3` 可变多站拔模已全部落地；下一步为 Phase 3）  
 > **参考规范**：Autodesk Alias 2026 — Surfaces > Draft Surfaces > Multi-Surface Draft（`GUID-EAA705FC-F5B8-444C-A54D-EEDB027D64E5`）  
 > **Phase 1 基线 Commits**：`26db8d2`（Phase 1 全链路 + 第一轮 10 项修复）、`2d1eb54`（先弹控制面板再拾取物体）、`ae83cdf`（P1 收口：T16/T18 + 多段/组合线默认 `Multiple Surfaces`）  
-> **Phase 2 Commits**：`5c08d65`（`P2-S1 Crown` 拱度控制与视口操纵器）、及本轮 `P2-S2 Trim Convert`（兼容 Crown）
+> **Phase 2 Commits**：`5c08d65`（`P2-S1 Crown`）、`1e3acdd`（`P2-S2 Trim Convert` 兼容 Crown 与 Bezier）、及本轮 `P2-S3` 可变多站拔模
 
 ---
 
@@ -54,9 +54,9 @@
 - **核心能力**：
   1. **[已完成] P2-S1 — Crown（拱度控制）**：支持 `Off / Proportional / Absolute` 拱高、`Flip Crown`、`Shape`（饱满度，自动升为 3 阶单跨 V-Bezier）与 `Position`（峰值偏心 `[-1..+1]`），全程纯非有理表达，兼容 `Double Sided + Single Surface`（中线精确通过基底）并提供视口 Crown 拖拽箭头操纵器与完整持久化。
   2. **[已完成] P2-S2 — Trim Convert（裁剪转自然四边面，兼容 Crown）**：在 `Intersect Flanges` 角点求交裁剪后，支持基于 `DraftTrimConvertSolver` 的可分离 2D 边界锁定拟合法重建干净未修剪 4 边非有理 B 样条曲面（相邻角点共享交线达水密 G0，开启 `Crown` 时同步可用，失败安全回退至已裁剪 Brep）。
-  3. **Shift+Click 可变多站手柄（Variable Multi-Station Manipulators）**：
-     - 支持在视口中按住 `Shift+Click` 沿输入边链动态增删拔模控制站。
-     - 每站独立调节 `Draft Angle` 与 `Length`，沿链采用保形插值（PCHIP）生成平滑过渡的可变拔模曲面，并与面板参数表双向同步。
+  3. **[已完成] P2-S3 — Shift+Click 可变多站手柄（Variable Multi-Station Manipulators）**：
+     - 支持在视口中 **`Shift + Left-Click`** 沿输入链脊线添加控制站、`Shift + Left-Click` 或右键点击基点删除控制站（最少保留 2 站）。
+     - 基点沿脊线拖拽集成 `CurveDragOsnapHelper`（读取 Rhino 全局 Osnap 设置，支持 `Alt` 临时屏蔽）；每站独立拖拽 `Length` 与旋转圆弧 `Angle`，Core 层采用 Fritsch-Carlson **PCHIP 保形单调插值**（`DraftVariableEvaluator`），并与面板站列表双向同步及完整持久化。
 
 ### 2.3 Phase 3 [高阶扩展 — 批量非连通链 + Modify Range + 拔模角诊断]
 - **核心目标**：提升复杂工程件的批量处理效率与模具可制造性实时反馈。

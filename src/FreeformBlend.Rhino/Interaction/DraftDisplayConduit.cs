@@ -20,7 +20,10 @@ public enum DraftHandleKind
     FlipArrow = 1,
     LengthTip = 2,
     AngleDot = 3,
-    CrownArrow = 4
+    CrownArrow = 4,
+    StationBaseDot = 5,
+    StationLengthTip = 6,
+    StationAngleArc = 7
 }
 
 /// <summary>
@@ -55,6 +58,10 @@ public sealed class DraftDisplayConduit : DisplayConduit, IDisposable
 
     public DraftHandleKind HoveredHandle { get; set; } = DraftHandleKind.None;
     public DraftHandleKind ActiveHandle { get; set; } = DraftHandleKind.None;
+    public int HoveredStationIndex { get; set; } = -1;
+    public int ActiveStationIndex { get; set; } = -1;
+    public int SelectedStationIndex { get; set; } = 0;
+    public CurveOsnapHit? ActiveOsnapHit { get; set; }
 
     public DraftDisplayConduit()
     {
@@ -244,6 +251,59 @@ public sealed class DraftDisplayConduit : DisplayConduit, IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Computes the viewport geometry for a single variable draft station handle.
+    /// </summary>
+    public bool TryGetStationManipulatorGeometry(
+        RhinoViewport viewport,
+        int stationIdx,
+        out Point3d origin,
+        out Vector3d flangeDir,
+        out Point3d lengthTip,
+        out Point3d[] angleArcPts,
+        out Point3d angleArcMid,
+        out Vector3d tiltAxis)
+    {
+        origin = Point3d.Unset;
+        flangeDir = Vector3d.Unset;
+        lengthTip = Point3d.Unset;
+        angleArcPts = Array.Empty<Point3d>();
+        angleArcMid = Point3d.Unset;
+        tiltAxis = Vector3d.Unset;
+
+        if (Output is not { } output || stationIdx < 0 || stationIdx >= output.StationAnchors.Count)
+            return false;
+
+        DraftStationAnchor st = output.StationAnchors[stationIdx];
+        origin = st.Origin;
+        flangeDir = st.FlangeDir;
+        if (!flangeDir.IsValid || !flangeDir.Unitize())
+            flangeDir = Vector3d.ZAxis;
+        tiltAxis = st.TiltAxis;
+        if (!tiltAxis.IsValid || !tiltAxis.Unitize())
+            tiltAxis = Vector3d.YAxis;
+
+        double len = System.Math.Max(st.Length, 1e-4);
+        lengthTip = origin + flangeDir * len;
+
+        double minR = ComputeWorldLengthForPixels(viewport, origin, System.Math.Max(len * 0.4, 1.0), 34.0);
+        double maxR = ComputeWorldLengthForPixels(viewport, origin, System.Math.Max(len * 0.6, 1.0), 96.0);
+        double radius = System.Math.Clamp(len * 0.52, minR, System.Math.Max(minR, maxR));
+
+        const int sampleCount = 17;
+        const double halfSweepRad = 26.0 * System.Math.PI / 180.0;
+        angleArcPts = new Point3d[sampleCount];
+        for (int i = 0; i < sampleCount; i++)
+        {
+            double frac = (double)i / (sampleCount - 1);
+            double phi = -halfSweepRad + frac * (2.0 * halfSweepRad);
+            Vector3d radial = flangeDir * System.Math.Cos(phi) + tiltAxis * System.Math.Sin(phi);
+            angleArcPts[i] = origin + radial * radius;
+        }
+        angleArcMid = angleArcPts[sampleCount / 2];
+        return true;
+    }
+
     private static Vector3d ComputeAnchorFlangeDirection(RhinoDraftOutput output, DraftParameters p)
     {
         // Prefer exact direction from the first solved patch V-isoparm at mid-U so the handle lies on the surface.
@@ -428,37 +488,106 @@ public sealed class DraftDisplayConduit : DisplayConduit, IDisposable
                 }
             }
 
-            // 2. Primary Length shaft + tip arrow
-            bool lenHi = HoveredHandle == DraftHandleKind.LengthTip || ActiveHandle == DraftHandleKind.LengthTip;
-            Color lenColor = lenHi ? ConduitPrimitives.HighlightGoldColor : LengthArrowColor;
-            e.Display.DrawLine(origin, lengthTip, lenColor, lenHi ? 3 : 2);
-            if (ConduitPrimitives.IsPointInFrontOfNearPlane(vp, lengthTip))
-                e.Display.DrawArrowHead(lengthTip, flangeDir, lenColor, lenHi ? 16.0 : 13.0, 0.0);
-
-            if (lenHi && ConduitPrimitives.IsPointInFrontOfNearPlane(vp, lengthTip))
-                e.Display.DrawDot(lengthTip, $"L={p.EffectiveLength:F2}", ConduitPrimitives.HighlightGoldColor, Color.Black);
-
-            // 3. Curved bidirectional rotation-arc arrow handle for Angle
-            bool angHi = HoveredHandle == DraftHandleKind.AngleDot || ActiveHandle == DraftHandleKind.AngleDot;
-            Color angColor = angHi ? ConduitPrimitives.HighlightGoldColor : AngleDotColor;
-            if (TryGetAngleArcPoints(vp, out Point3d[] arcPts, out Point3d arcMid, out _, out _, out _) &&
-                arcPts.Length >= 3)
+            // Variable multi-station handles vs constant single manipulator
+            if (p.VariableDraft && output.StationAnchors.Count > 0)
             {
-                e.Display.DrawPolyline(arcPts, angColor, angHi ? 3 : 2);
-
-                Vector3d tanStart = arcPts[0] - arcPts[1];
-                if (tanStart.Unitize() && ConduitPrimitives.IsPointInFrontOfNearPlane(vp, arcPts[0]))
-                    e.Display.DrawArrowHead(arcPts[0], tanStart, angColor, angHi ? 13.0 : 10.5, 0.0);
-
-                Vector3d tanEnd = arcPts[^1] - arcPts[^2];
-                if (tanEnd.Unitize() && ConduitPrimitives.IsPointInFrontOfNearPlane(vp, arcPts[^1]))
-                    e.Display.DrawArrowHead(arcPts[^1], tanEnd, angColor, angHi ? 13.0 : 10.5, 0.0);
-
-                if (ConduitPrimitives.IsPointInFrontOfNearPlane(vp, arcMid))
+                for (int i = 0; i < output.StationAnchors.Count; i++)
                 {
-                    e.Display.DrawPoint(arcMid, PointStyle.RoundSimple, angHi ? 6 : 4, angColor);
-                    if (angHi)
-                        e.Display.DrawDot(arcMid, $"A={p.EffectiveAngleDegrees:F1}°", ConduitPrimitives.HighlightGoldColor, Color.Black);
+                    if (!TryGetStationManipulatorGeometry(
+                            vp, i,
+                            out Point3d sOrigin,
+                            out Vector3d sDir,
+                            out Point3d sLenTip,
+                            out Point3d[] sArcPts,
+                            out Point3d sArcMid,
+                            out _))
+                    {
+                        continue;
+                    }
+
+                    DraftStationAnchor st = output.StationAnchors[i];
+                    bool isSelected = i == SelectedStationIndex;
+                    bool isBaseHi = (HoveredHandle == DraftHandleKind.StationBaseDot && HoveredStationIndex == i) ||
+                                    (ActiveHandle == DraftHandleKind.StationBaseDot && ActiveStationIndex == i);
+                    bool isLenHi = (HoveredHandle == DraftHandleKind.StationLengthTip && HoveredStationIndex == i) ||
+                                   (ActiveHandle == DraftHandleKind.StationLengthTip && ActiveStationIndex == i);
+                    bool isAngHi = (HoveredHandle == DraftHandleKind.StationAngleArc && HoveredStationIndex == i) ||
+                                   (ActiveHandle == DraftHandleKind.StationAngleArc && ActiveStationIndex == i);
+
+                    // Length shaft & tip arrow
+                    Color sLenColor = isLenHi ? ConduitPrimitives.HighlightGoldColor : (isSelected ? LengthArrowColor : Color.FromArgb(120, 175, 225));
+                    e.Display.DrawLine(sOrigin, sLenTip, sLenColor, (isLenHi || isSelected) ? 3 : 2);
+                    if (ConduitPrimitives.IsPointInFrontOfNearPlane(vp, sLenTip))
+                        e.Display.DrawArrowHead(sLenTip, sDir, sLenColor, isLenHi ? 16.0 : 12.5, 0.0);
+                    if (isLenHi && ConduitPrimitives.IsPointInFrontOfNearPlane(vp, sLenTip))
+                        e.Display.DrawDot(sLenTip, $"S{i + 1}: L={st.Length:F2}", ConduitPrimitives.HighlightGoldColor, Color.Black);
+
+                    // Base dot on input spine (slide along curve)
+                    Color baseColor = isBaseHi ? ConduitPrimitives.HighlightGoldColor : (isSelected ? Color.FromArgb(255, 220, 90) : Color.White);
+                    if (ConduitPrimitives.IsPointInFrontOfNearPlane(vp, sOrigin))
+                    {
+                        e.Display.DrawPoint(sOrigin, PointStyle.RoundControlPoint, isBaseHi ? 9 : (isSelected ? 8 : 6), baseColor);
+                        if (isBaseHi)
+                            e.Display.DrawDot(sOrigin, $"S{i + 1}: u={st.ParamU:F2}", ConduitPrimitives.HighlightGoldColor, Color.Black);
+                    }
+
+                    // Show curved rotation arc only on selected or hovered station to keep viewport clean
+                    if ((isSelected || isAngHi || isLenHi) && sArcPts.Length >= 3)
+                    {
+                        Color sAngColor = isAngHi ? ConduitPrimitives.HighlightGoldColor : AngleDotColor;
+                        e.Display.DrawPolyline(sArcPts, sAngColor, isAngHi ? 3 : 2);
+                        Vector3d tanStart = sArcPts[0] - sArcPts[1];
+                        if (tanStart.Unitize() && ConduitPrimitives.IsPointInFrontOfNearPlane(vp, sArcPts[0]))
+                            e.Display.DrawArrowHead(sArcPts[0], tanStart, sAngColor, isAngHi ? 13.0 : 10.5, 0.0);
+                        Vector3d tanEnd = sArcPts[^1] - sArcPts[^2];
+                        if (tanEnd.Unitize() && ConduitPrimitives.IsPointInFrontOfNearPlane(vp, sArcPts[^1]))
+                            e.Display.DrawArrowHead(sArcPts[^1], tanEnd, sAngColor, isAngHi ? 13.0 : 10.5, 0.0);
+                        if (ConduitPrimitives.IsPointInFrontOfNearPlane(vp, sArcMid))
+                        {
+                            e.Display.DrawPoint(sArcMid, PointStyle.RoundSimple, isAngHi ? 6 : 4, sAngColor);
+                            if (isAngHi)
+                                e.Display.DrawDot(sArcMid, $"S{i + 1}: A={st.AngleDegrees:F1}°", ConduitPrimitives.HighlightGoldColor, Color.Black);
+                        }
+                    }
+                }
+
+                // Active Osnap marker while sliding a station base dot
+                CurveDragOsnapHelper.DrawOsnapIndicator(e.Display, ActiveOsnapHit);
+            }
+            else
+            {
+                // 2. Primary Length shaft + tip arrow
+                bool lenHi = HoveredHandle == DraftHandleKind.LengthTip || ActiveHandle == DraftHandleKind.LengthTip;
+                Color lenColor = lenHi ? ConduitPrimitives.HighlightGoldColor : LengthArrowColor;
+                e.Display.DrawLine(origin, lengthTip, lenColor, lenHi ? 3 : 2);
+                if (ConduitPrimitives.IsPointInFrontOfNearPlane(vp, lengthTip))
+                    e.Display.DrawArrowHead(lengthTip, flangeDir, lenColor, lenHi ? 16.0 : 13.0, 0.0);
+
+                if (lenHi && ConduitPrimitives.IsPointInFrontOfNearPlane(vp, lengthTip))
+                    e.Display.DrawDot(lengthTip, $"L={p.EffectiveLength:F2}", ConduitPrimitives.HighlightGoldColor, Color.Black);
+
+                // 3. Curved bidirectional rotation-arc arrow handle for Angle
+                bool angHi = HoveredHandle == DraftHandleKind.AngleDot || ActiveHandle == DraftHandleKind.AngleDot;
+                Color angColor = angHi ? ConduitPrimitives.HighlightGoldColor : AngleDotColor;
+                if (TryGetAngleArcPoints(vp, out Point3d[] arcPts, out Point3d arcMid, out _, out _, out _) &&
+                    arcPts.Length >= 3)
+                {
+                    e.Display.DrawPolyline(arcPts, angColor, angHi ? 3 : 2);
+
+                    Vector3d tanStart = arcPts[0] - arcPts[1];
+                    if (tanStart.Unitize() && ConduitPrimitives.IsPointInFrontOfNearPlane(vp, arcPts[0]))
+                        e.Display.DrawArrowHead(arcPts[0], tanStart, angColor, angHi ? 13.0 : 10.5, 0.0);
+
+                    Vector3d tanEnd = arcPts[^1] - arcPts[^2];
+                    if (tanEnd.Unitize() && ConduitPrimitives.IsPointInFrontOfNearPlane(vp, arcPts[^1]))
+                        e.Display.DrawArrowHead(arcPts[^1], tanEnd, angColor, angHi ? 13.0 : 10.5, 0.0);
+
+                    if (ConduitPrimitives.IsPointInFrontOfNearPlane(vp, arcMid))
+                    {
+                        e.Display.DrawPoint(arcMid, PointStyle.RoundSimple, angHi ? 6 : 4, angColor);
+                        if (angHi)
+                            e.Display.DrawDot(arcMid, $"A={p.EffectiveAngleDegrees:F1}°", ConduitPrimitives.HighlightGoldColor, Color.Black);
+                    }
                 }
             }
 

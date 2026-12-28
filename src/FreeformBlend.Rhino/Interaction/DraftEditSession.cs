@@ -37,10 +37,30 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
         {
             if (ReferenceEquals(x, y)) return true;
             if (x is null || y is null) return false;
-            return x.Parameters.Equals(y.Parameters);
+            if (!(x.Parameters with { VariableStations = null }).Equals(y.Parameters with { VariableStations = null }))
+                return false;
+
+            var s1 = x.Parameters.VariableStations;
+            var s2 = y.Parameters.VariableStations;
+            int c1 = s1?.Count ?? 0;
+            int c2 = s2?.Count ?? 0;
+            if (c1 != c2) return false;
+            for (int i = 0; i < c1; i++)
+            {
+                if (System.Math.Abs(s1![i].ParamU - s2![i].ParamU) > 1e-6 ||
+                    System.Math.Abs(s1[i].Length - s2[i].Length) > 1e-6 ||
+                    System.Math.Abs(s1[i].AngleDegrees - s2[i].AngleDegrees) > 1e-6)
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
-        public int GetHashCode(DraftDefinition obj) => obj.Parameters.GetHashCode();
+        public int GetHashCode(DraftDefinition obj) =>
+            HashCode.Combine(
+                (obj.Parameters with { VariableStations = null }).GetHashCode(),
+                obj.Parameters.VariableStations?.Count ?? 0);
     }
 
     private readonly RhinoDoc _doc;
@@ -99,12 +119,14 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
         }
 
         _mouseCallback = new DraftMouseCallback(
+            _doc,
             _conduit,
             () => _definition.Clone(),
             OnViewportHandleEdited,
             OnDragCompleted,
             CommitAndClose,
-            () => _doc.Views.Redraw());
+            () => _doc.Views.Redraw(),
+            OnViewportStationSelected);
 
         if (existingDialog is not null)
         {
@@ -119,6 +141,7 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
         _dialog.ParametersChanged += OnDialogParametersChanged;
         _dialog.SliderDragging += OnDialogSliderDragging;
         _dialog.SliderDragCompleted += OnDragCompleted;
+        _dialog.SelectedStationChanged += OnDialogSelectedStationChanged;
         _dialog.RefreshViewRequested += OnRefreshViewRequested;
         _dialog.PickVectorRequested += OnPickVectorRequested;
         _dialog.UndoRequested += OnSessionUndoRequested;
@@ -305,7 +328,7 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
 
     private void OnDialogParametersChanged(DraftDefinition updated)
     {
-        bool geomChanged = !_definition.Parameters.Equals(updated.Parameters);
+        bool geomChanged = !DraftDefinitionUndoComparer.Instance.Equals(_definition, updated);
         _definition = updated;
         _conduit.Definition = _definition;
 
@@ -322,7 +345,7 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
 
     private void OnDialogSliderDragging(DraftDefinition updated)
     {
-        bool geomChanged = !_definition.Parameters.Equals(updated.Parameters);
+        bool geomChanged = !DraftDefinitionUndoComparer.Instance.Equals(_definition, updated);
         _definition = updated;
         _conduit.Definition = _definition;
 
@@ -333,6 +356,18 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
         }
 
         ApplyThrottledDragUpdate();
+    }
+
+    private void OnDialogSelectedStationChanged(int index)
+    {
+        _conduit.SelectedStationIndex = index;
+        _doc.Views.Redraw();
+    }
+
+    private void OnViewportStationSelected(int index)
+    {
+        _conduit.SelectedStationIndex = index;
+        _dialog.SelectStation(index);
     }
 
     private void OnViewportHandleEdited(DraftDefinition updated, bool isDrag)

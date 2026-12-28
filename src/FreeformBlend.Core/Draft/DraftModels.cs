@@ -37,6 +37,11 @@ public enum DraftAngleMode
 }
 
 /// <summary>
+/// One variable draft station anchored at normalized arc-length parameter u in [0, 1] along the full chain.
+/// </summary>
+public readonly record struct VariableDraftStation(double ParamU, double Length, double AngleDegrees);
+
+/// <summary>
 /// Immutable parameter model for Alias 2026 Multi-Surface Draft (FreeformDraft).
 /// </summary>
 public sealed record DraftParameters
@@ -84,6 +89,13 @@ public sealed record DraftParameters
     /// <summary>Returns the sanitized Crown peak position clamped to [-1.0, 1.0].</summary>
     public double EffectiveCrownPosition =>
         double.IsFinite(CrownPosition) ? System.Math.Clamp(CrownPosition, -1.0, 1.0) : 0.0;
+
+    // Variable multi-station Draft (Phase 2 S3)
+    public bool VariableDraft { get; init; } = false;
+    public IReadOnlyList<VariableDraftStation>? VariableStations { get; init; }
+
+    /// <summary>True when variable multi-station draft is enabled with at least one station.</summary>
+    public bool HasActiveVariableStations => VariableDraft && VariableStations is { Count: >= 1 };
 
     /// <summary>Returns the sanitized flange length clamped to >= 1e-4.</summary>
     public double EffectiveLength =>
@@ -148,6 +160,10 @@ public sealed class DraftSubChainInput
     public bool IsC2ContinuousAtSeam { get; init; } = true;
     public bool HasSupportSurface { get; init; }
     public int SubChainIndex { get; init; }
+    /// <summary>Global normalized arc-length start parameter in [0, 1] across the entire input chain.</summary>
+    public double GlobalUStart { get; init; } = 0.0;
+    /// <summary>Global normalized arc-length end parameter in [0, 1] across the entire input chain.</summary>
+    public double GlobalUEnd { get; init; } = 1.0;
 }
 
 /// <summary>

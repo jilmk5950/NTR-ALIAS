@@ -63,7 +63,10 @@ public sealed class DraftDefinition
             InputSegments = new List<BoundarySegmentRef>(InputSegments),
             Parameters = Parameters with
             {
-                PullVector = Parameters.PullVector with { }
+                PullVector = Parameters.PullVector with { },
+                VariableStations = Parameters.VariableStations is { Count: > 0 }
+                    ? new List<VariableDraftStation>(Parameters.VariableStations)
+                    : null
             },
             IsClosedLoop = IsClosedLoop,
             ShowControlPolygon = ShowControlPolygon,
@@ -168,6 +171,20 @@ public sealed class DraftDefinition
         d.Set("CrownShape", p.CrownShape);
         d.Set("CrownPosition", p.CrownPosition);
 
+        d.Set("VariableDraft", p.VariableDraft);
+        int stnCount = p.VariableStations?.Count ?? 0;
+        d.Set("VarStn_Count", stnCount);
+        if (p.VariableStations is not null)
+        {
+            for (int i = 0; i < stnCount; i++)
+            {
+                var st = p.VariableStations[i];
+                d.Set($"VarStn_{i}_U", st.ParamU);
+                d.Set($"VarStn_{i}_L", st.Length);
+                d.Set($"VarStn_{i}_A", st.AngleDegrees);
+            }
+        }
+
         d.Set("ShowControlPolygon", ShowControlPolygon);
         d.Set("ShowPullVector", ShowPullVector);
         d.Set("DragUpdate", (int)DragUpdate);
@@ -218,6 +235,21 @@ public sealed class DraftDefinition
         var crownMode = (CrownMode)System.Math.Clamp(d.GetInteger("CrownMode", (int)CrownMode.Off), 0, 2);
         double maxCrown = crownMode == CrownMode.Absolute ? 50.0 : 0.50;
 
+        bool variableDraft = d.GetBool("VariableDraft", false);
+        int stnCount = d.GetInteger("VarStn_Count", 0);
+        List<VariableDraftStation>? varStations = null;
+        if (stnCount > 0)
+        {
+            varStations = new List<VariableDraftStation>(stnCount);
+            for (int i = 0; i < stnCount; i++)
+            {
+                double u = System.Math.Clamp(d.GetDouble($"VarStn_{i}_U", 0.0), 0.0, 1.0);
+                double l = System.Math.Max(1e-4, d.GetDouble($"VarStn_{i}_L", 10.0));
+                double a = d.GetDouble($"VarStn_{i}_A", 0.0);
+                varStations.Add(new VariableDraftStation(u, l, a));
+            }
+        }
+
         var parameters = new DraftParameters
         {
             Type = (DraftType)System.Math.Clamp(d.GetInteger("DraftType", (int)DraftType.Draft), 0, 1),
@@ -240,7 +272,9 @@ public sealed class DraftDefinition
             Crown = System.Math.Clamp(d.GetDouble("Crown", 0.05), 0.0, maxCrown),
             FlipCrown = d.GetBool("FlipCrown", false),
             CrownShape = System.Math.Clamp(d.GetDouble("CrownShape", 1.0), 0.20, 2.00),
-            CrownPosition = System.Math.Clamp(d.GetDouble("CrownPosition", 0.0), -1.0, 1.0)
+            CrownPosition = System.Math.Clamp(d.GetDouble("CrownPosition", 0.0), -1.0, 1.0),
+            VariableDraft = variableDraft,
+            VariableStations = varStations
         };
 
         def = new DraftDefinition
