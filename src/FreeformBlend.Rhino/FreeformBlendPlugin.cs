@@ -7,6 +7,7 @@ using FreeformBlend.Core.Fillet;
 using FreeformBlend.Core.Models;
 using FreeformBlend.Core.PlanarizeCurve;
 using FreeformBlend.Core.PlanarizeHull;
+using FreeformBlend.Core.Rail;
 using FreeformBlend.Core.Solver;
 using FreeformBlend.Core.Square;
 using FreeformBlend.Core.Stretch;
@@ -45,6 +46,7 @@ public sealed class FreeformBlendPlugin : PlugIn
         BlendHistoryManager.RegisterHandler(new CurveAlignHistoryHandler());
         BlendHistoryManager.RegisterHandler(new SymmetryAlignHistoryHandler());
         BlendHistoryManager.RegisterHandler(new SquareHistoryHandler());
+        BlendHistoryManager.RegisterHandler(new RailHistoryHandler());
         BlendHistoryManager.RegisterHandler(new FilletHistoryHandler());
         BlendHistoryManager.RegisterHandler(new CurveFilletHistoryHandler());
         BlendHistoryManager.RegisterHandler(new SymmetricModelingHistoryHandler());
@@ -1127,5 +1129,122 @@ public sealed class FreeformBlendPlugin : PlugIn
         Settings.SetBool("TrimConvertPref.ShowSurfaceDeviation", p.ShowSurfaceDeviation);
         Settings.SetBool("TrimConvertPref.ShowEdgeDeviations", p.ShowEdgeDeviations);
         Settings.SetBool("TrimConvertPref.ShowUVDirection", p.ShowUVDirection);
+    }
+
+    /// <summary>
+    /// Applies persisted Freeform Rail Control Options and tool defaults to a newly created RailDefinition.
+    /// </summary>
+    public void ApplyRailUserPreferences(RailDefinition def, bool[]? slotHasSurface = null)
+    {
+        if (def is null)
+            return;
+
+        def.AutoUpdateHistory = Settings.GetBool("RailPref.AutoUpdateHistory", def.AutoUpdateHistory);
+        def.ShowControlPolygon = Settings.GetBool("RailPref.ShowControlPolygon", def.ShowControlPolygon);
+        def.ShowContinuityLabels = Settings.GetBool("RailPref.ShowContinuityLabels", def.ShowContinuityLabels);
+        def.ShowDeviationComb = Settings.GetBool("RailPref.ShowDeviationComb", def.ShowDeviationComb);
+        def.CombScale = System.Math.Clamp(Settings.GetDouble("RailPref.CombScale", def.CombScale), 0.0, 10.0);
+        def.G2Metric = (G2MetricMode)System.Math.Clamp(Settings.GetInteger("RailPref.G2Metric", (int)def.G2Metric), 0, 1);
+        def.DragUpdate = (DragUpdateMode)System.Math.Clamp(Settings.GetInteger("RailPref.DragUpdate", (int)def.DragUpdate), 0, 2);
+        def.DragSensitivity = System.Math.Clamp(Settings.GetDouble("RailPref.DragSensitivity", def.DragSensitivity), 0.0, 100.0);
+
+        if (!Settings.GetBool("RailPref.HasSavedOptions", false))
+            return;
+
+        var p = def.Parameters with
+        {
+            GenerationCount = System.Math.Clamp(Settings.GetInteger("RailPref.GenerationCount", def.Parameters.GenerationCount), 1, 2),
+            RailCount = System.Math.Clamp(Settings.GetInteger("RailPref.RailCount", def.Parameters.RailCount), 1, 2)
+        };
+
+        for (int i = 0; i < 4; i++)
+        {
+            bool hasSurf = slotHasSurface is not null && i < slotHasSurface.Length
+                ? slotHasSurface[i]
+                : def.BoundaryHasSupportSurface(i);
+            var existing = p.GetBoundary(i);
+            var savedCont = (RailEdgeContinuity)System.Math.Clamp(
+                Settings.GetInteger($"RailPref.Slot{i}Continuity", (int)existing.Continuity), 0, 3);
+            var effCont = RailParameters.ResolveEffectiveContinuity(savedCont, isActive: true, hasSurf);
+
+            p = p.WithBoundary(i, existing with
+            {
+                Continuity = effCont,
+                Collinear = Settings.GetBool($"RailPref.Slot{i}Collinear", existing.Collinear),
+                Rebuild = Settings.GetBool($"RailPref.Slot{i}Rebuild", existing.Rebuild)
+            });
+        }
+
+        def.Parameters = p with
+        {
+            MonoSweepMode = (MonoRailSweepMode)System.Math.Clamp(Settings.GetInteger("RailPref.MonoSweepMode", (int)p.MonoSweepMode), 0, 1),
+            FixedCurve = (RailFixedCurve)System.Math.Clamp(Settings.GetInteger("RailPref.FixedCurve", (int)p.FixedCurve), 0, 1),
+            RotateXformDeg = System.Math.Clamp(Settings.GetDouble("RailPref.RotateXformDeg", p.RotateXformDeg), -3600.0, 3600.0),
+            ScaleXform = System.Math.Clamp(Settings.GetDouble("RailPref.ScaleXform", p.ScaleXform), 0.05, 20.0),
+            TransformControl = (BiRailTransformControl)System.Math.Clamp(Settings.GetInteger("RailPref.TransformControl", (int)p.TransformControl), 0, 1),
+            GenBlendValue = System.Math.Clamp(Settings.GetDouble("RailPref.GenBlendValue", p.GenBlendValue), 0.0, 1.0),
+            FairingWeight = System.Math.Clamp(Settings.GetDouble("RailPref.FairingWeight", p.FairingWeight), 0.0, 1.0),
+            ExplicitControl = Settings.GetBool("RailPref.ExplicitControl", false),
+            MaxNewSpans = System.Math.Clamp(Settings.GetInteger("RailPref.MaxNewSpans", p.MaxNewSpans), 0, RailSolver.MaxAutoNewSpansLimit),
+            InsertAtMidpoint = Settings.GetBool("RailPref.InsertAtMidpoint", p.InsertAtMidpoint),
+            ContinuityCheck = (AlignContinuityCheckType)System.Math.Clamp(
+                Settings.GetInteger("RailPref.ContinuityCheck", (int)p.ContinuityCheck), 0, 3)
+        };
+    }
+
+    public void SaveRailControlOptionsPreferences(RailDefinition def)
+    {
+        if (def is null)
+            return;
+
+        Settings.SetBool("RailPref.AutoUpdateHistory", def.AutoUpdateHistory);
+        Settings.SetBool("RailPref.ShowControlPolygon", def.ShowControlPolygon);
+        Settings.SetBool("RailPref.ShowContinuityLabels", def.ShowContinuityLabels);
+        Settings.SetBool("RailPref.ShowDeviationComb", def.ShowDeviationComb);
+        Settings.SetDouble("RailPref.CombScale", System.Math.Clamp(def.CombScale, 0.0, 10.0));
+        Settings.SetInteger("RailPref.G2Metric", (int)def.G2Metric);
+        Settings.SetInteger("RailPref.DragUpdate", (int)def.DragUpdate);
+        Settings.SetDouble("RailPref.DragSensitivity", System.Math.Clamp(def.DragSensitivity, 0.0, 100.0));
+    }
+
+    public void SaveRailUserPreferences(
+        RailDefinition def,
+        bool markToolOptionsSaved = true,
+        bool[]? slotHasSurface = null)
+    {
+        if (def is null)
+            return;
+
+        Settings.SetBool("RailPref.HasSavedOptions", markToolOptionsSaved);
+        SaveRailControlOptionsPreferences(def);
+
+        var p = def.Parameters;
+        Settings.SetInteger("RailPref.GenerationCount", p.EffectiveGenerationCount);
+        Settings.SetInteger("RailPref.RailCount", p.EffectiveRailCount);
+
+        for (int i = 0; i < 4; i++)
+        {
+            bool hasSurf = slotHasSurface is null || (i < slotHasSurface.Length && slotHasSurface[i]);
+            var b = p.GetBoundary(i);
+            if ((p.IsBoundaryActive(i) && hasSurf) || !markToolOptionsSaved)
+                Settings.SetInteger($"RailPref.Slot{i}Continuity", (int)b.Continuity);
+            if (p.IsBoundaryActive(i) || !markToolOptionsSaved)
+            {
+                Settings.SetBool($"RailPref.Slot{i}Collinear", b.Collinear);
+                Settings.SetBool($"RailPref.Slot{i}Rebuild", b.Rebuild);
+            }
+        }
+
+        Settings.SetInteger("RailPref.MonoSweepMode", (int)p.MonoSweepMode);
+        Settings.SetInteger("RailPref.FixedCurve", (int)p.FixedCurve);
+        Settings.SetDouble("RailPref.RotateXformDeg", System.Math.Clamp(p.RotateXformDeg, -3600.0, 3600.0));
+        Settings.SetDouble("RailPref.ScaleXform", System.Math.Clamp(p.ScaleXform, 0.05, 20.0));
+        Settings.SetInteger("RailPref.TransformControl", (int)p.TransformControl);
+        Settings.SetDouble("RailPref.GenBlendValue", System.Math.Clamp(p.GenBlendValue, 0.0, 1.0));
+        Settings.SetDouble("RailPref.FairingWeight", System.Math.Clamp(p.FairingWeight, 0.0, 1.0));
+        Settings.SetBool("RailPref.ExplicitControl", p.ExplicitControl);
+        Settings.SetInteger("RailPref.MaxNewSpans", System.Math.Clamp(p.MaxNewSpans, 0, RailSolver.MaxAutoNewSpansLimit));
+        Settings.SetBool("RailPref.InsertAtMidpoint", p.InsertAtMidpoint);
+        Settings.SetInteger("RailPref.ContinuityCheck", (int)p.ContinuityCheck);
     }
 }

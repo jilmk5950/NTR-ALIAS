@@ -61,6 +61,14 @@ $buttons = @(
         RightTooltip  = "Edit Freeform Square (编辑四边面)"
     },
     @{
+        Icon          = "FreeformRail"
+        ShortText     = "Rail"
+        LeftCommand   = "FreeformRail"
+        LeftTooltip   = "Freeform Rail (单轨/双轨扫掠曲面)"
+        RightCommand  = "FreeformRailEdit"
+        RightTooltip  = "Edit Freeform Rail (编辑单轨/双轨扫掠曲面)"
+    },
+    @{
         Icon          = "FreeformDraft"
         ShortText     = "Draft"
         LeftCommand   = "FreeformDraft"
@@ -292,4 +300,5 @@ if (-not (Test-Path $outDir)) {
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($OutputPath, $ruiContent, $utf8NoBom)
 
-Write-Host "Generated $OutputPath successfully (13 buttons, 22 macros, 13 SVG icons)."
+$btnCount = ($buttons | Where-Object { -not $_.IsSeparator }).Count
+Write-Host "Generated $OutputPath successfully ($btnCount buttons)."

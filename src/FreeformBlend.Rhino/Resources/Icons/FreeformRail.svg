@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="fb-rail-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFE082"/>
+      <stop offset="100%" stop-color="#E68615"/>
+    </linearGradient>
+  </defs>
+  <!-- Swept surface body between two rails -->
+  <path d="M 5 22 Q 16 14 27 19 L 25 9 Q 15 5 7 11 Z" fill="url(#fb-rail-gold)" stroke="none"/>
+  <!-- Swept cross-section isoparms -->
+  <path d="M 11.2 18.2 Q 12.2 13 13 8.4" fill="none" stroke="#7C4300" stroke-width="1.05" stroke-linecap="round"/>
+  <path d="M 19.2 16.8 Q 19.8 11.8 19.8 7.5" fill="none" stroke="#7C4300" stroke-width="1.05" stroke-linecap="round"/>
+  <!-- Primary and secondary rail curves (bold blue) -->
+  <path d="M 5 22 Q 16 14 27 19" fill="none" stroke="#1E6FD9" stroke-width="2.2" stroke-linecap="round"/>
+  <path d="M 7 11 Q 15 5 25 9" fill="none" stroke="#1E6FD9" stroke-width="2.0" stroke-linecap="round"/>
+  <!-- Generation profile curves (bold dark navy) -->
+  <path d="M 5 22 Q 5.5 16 7 11" fill="none" stroke="#183654" stroke-width="2.1" stroke-linecap="round"/>
+  <path d="M 27 19 Q 26.2 13.8 25 9" fill="none" stroke="#183654" stroke-width="1.7" stroke-linecap="round"/>
+  <!-- Corner attachment nodes -->
+  <circle cx="5" cy="22" r="2.1" fill="#3B82C4" stroke="#183654" stroke-width="1"/>
+  <circle cx="7" cy="11" r="2.1" fill="#3B82C4" stroke="#183654" stroke-width="1"/>
+</svg>
