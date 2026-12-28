@@ -197,6 +197,223 @@ public sealed class FilletDisplayConduit : DisplayConduit, IDisposable
             height: 20f);
     }
 
+    /// <summary>
+    /// Computes the shared 3D geometry of a Variable Fillet station's radius/size double-arrow handle
+    /// (offset slightly outward along <see cref="VariableStationAnchor.SizeDirection"/> so it stays
+    /// visually and physically separated from the blue U-slider dot on the spine).
+    /// Shared by <see cref="DrawForeground"/>, <see cref="DrawOverlay"/>, and <see cref="FilletMouseCallback"/>.
+    /// </summary>
+    public static bool TryGetVariableSizeHandleSegment(
+        RhinoViewport vp,
+        VariableStationAnchor st,
+        out Point3d handleCenter,
+        out Point3d pNeg,
+        out Point3d pPos,
+        out Vector3d unitDir,
+        out double halfLen)
+    {
+        handleCenter = Point3d.Unset;
+        pNeg = Point3d.Unset;
+        pPos = Point3d.Unset;
+        unitDir = Vector3d.Unset;
+        halfLen = 0.0;
+
+        if (!st.ArcMidPoint.IsValid || !st.SizeDirection.IsValid)
+            return false;
+
+        unitDir = st.SizeDirection;
+        if (!unitDir.Unitize())
+            return false;
+
+        halfLen = ComputeHandleWorldLength(vp, st.ArcMidPoint, st.Size * 0.35, 20.0);
+        // Lift the double-arrow cleanly off the spine/arc midpoint so the U-slider dot and radius handle never collide.
+        handleCenter = st.ArcMidPoint + unitDir * (halfLen * 1.25);
+        pNeg = handleCenter - unitDir * halfLen;
+        pPos = handleCenter + unitDir * halfLen;
+        return true;
+    }
+
+    private readonly record struct VariableStationPillLayout(
+        int StationIndex,
+        Point3d WorldAnchor,
+        float OffsetX,
+        float OffsetY,
+        RectangleF Rect,
+        string LabelText);
+
+    /// <summary>
+    /// Hit-tests the 2D HUD pills of Variable Fillet stations so clicking a pill opens inline size entry
+    /// and right-clicking removes an interior station.
+    /// </summary>
+    public bool TryHitTestVariableStationPill(RhinoViewport viewport, double screenX, double screenY, out int stationIndex)
+    {
+        stationIndex = -1;
+        if (!TryComputeVariableStationPillLayouts(viewport, out var layouts))
+            return false;
+
+        for (int i = 0; i < layouts.Count; i++)
+        {
+            if (layouts[i].Rect.Contains((float)screenX, (float)screenY))
+            {
+                stationIndex = layouts[i].StationIndex;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool TryComputeVariableStationPillLayouts(
+        RhinoViewport viewport,
+        out List<VariableStationPillLayout> layouts)
+    {
+        layouts = new List<VariableStationPillLayout>();
+        if (Definition is not { Parameters.VariableFillets: true } def ||
+            Output is not { VariableStationAnchors.Count: > 0 } output)
+        {
+            return false;
+        }
+
+        // Seed occupied 2D regions with Flow Control badges and Continuity pills so variable station
+        // pills (especially U=0.00 and U=1.00) automatically dodge Start/End badges and never overlap.
+        var occupied = new List<RectangleF>(8 + output.VariableStationAnchors.Count);
+        if (!output.IsClosedLoop)
+        {
+            if (TryGetFlowBadgeRect(viewport, FilletHandleKind.StartFlowBadge, -1, out RectangleF rs, out _, out _, out _, out _))
+                occupied.Add(rs);
+            if (TryGetFlowBadgeRect(viewport, FilletHandleKind.EndFlowBadge, -1, out RectangleF re, out _, out _, out _, out _))
+                occupied.Add(re);
+        }
+        if (def.ShowContinuityLabels)
+        {
+            if (TryGetContinuityPillRect(viewport, isSide1: true, out RectangleF rc1, out _, out _))
+                occupied.Add(rc1);
+            if (TryGetContinuityPillRect(viewport, isSide1: false, out RectangleF rc2, out _, out _))
+                occupied.Add(rc2);
+        }
+
+        string sizePrefix = def.Parameters.ConstructionType == FilletConstructionType.Radius ? "R " : "Sz ";
+        const float pillHeight = 20f;
+        const float pillMinWidth = 86f;
+        const float pad = 5f;
+
+        static bool OverlapsAny(RectangleF candidate, List<RectangleF> rects, float margin)
+        {
+            RectangleF inflated = RectangleF.Inflate(candidate, margin, margin);
+            for (int i = 0; i < rects.Count; i++)
+            {
+                if (inflated.IntersectsWith(rects[i]))
+                    return true;
+            }
+            return false;
+        }
+
+        // Also keep pills clear of the spine station dots themselves in 2D screen space.
+        foreach (var st in output.VariableStationAnchors)
+        {
+            if (st.SpinePoint.IsValid && ConduitPrimitives.IsPointInFrontOfNearPlane(viewport, st.SpinePoint))
+            {
+                Point2d sp = viewport.WorldToClient(st.SpinePoint);
+                if (sp.IsValid)
+                    occupied.Add(new RectangleF((float)sp.X - 10f, (float)sp.Y - 10f, 20f, 20f));
+            }
+        }
+
+        foreach (var st in output.VariableStationAnchors)
+        {
+            bool hasHandle = TryGetVariableSizeHandleSegment(viewport, st, out Point3d handleCenter, out _, out Point3d pPos, out Vector3d unitDir, out _);
+            Point3d anchor = hasHandle ? pPos : (st.ArcMidPoint.IsValid ? st.ArcMidPoint : st.SpinePoint);
+            if (!anchor.IsValid || !ConduitPrimitives.IsPointInFrontOfNearPlane(viewport, anchor))
+                continue;
+
+            bool highlighted = IsHandleHighlighted(FilletHandleKind.VariableStationDot, st.StationIndex) ||
+                               IsHandleHighlighted(FilletHandleKind.VariableStationSize, st.StationIndex);
+            string sizeFmt = st.Size < 10.0 || highlighted ? $"{st.Size:F2}" : $"{st.Size:F1}";
+            string label = $"U={st.ParamU:F2} | {sizePrefix}{sizeFmt}";
+
+            (float nx, float ny) = ProjectOutwardScreenDir(
+                viewport,
+                anchor,
+                hasHandle ? unitDir : st.SizeDirection,
+                fallbackX: 0f,
+                fallbackY: -1f,
+                refLen: System.Math.Max(st.Size * 0.5, 1.0));
+
+            // Perpendicular screen vector for dodging Start/End badges or tight neighboring stations.
+            float px = -ny;
+            float py = nx;
+
+            (float ox, float oy)[] candidates =
+            {
+                (nx * 30f, ny * 24f),
+                (nx * 36f + px * 32f, ny * 28f + py * 24f),
+                (nx * 36f - px * 32f, ny * 28f - py * 24f),
+                (nx * 56f, ny * 46f),
+                (-nx * 34f, -ny * 28f),
+                (px * 52f, py * 34f),
+                (-px * 52f, -py * 34f),
+                (0f, -44f),
+                (0f, 44f),
+                (nx * 46f + px * 58f, ny * 38f + py * 44f),
+                (nx * 46f - px * 58f, ny * 38f - py * 44f),
+                (0f, -70f),
+                (0f, 70f)
+            };
+
+            RectangleF chosenRect = RectangleF.Empty;
+            float chosenOx = candidates[0].ox;
+            float chosenOy = candidates[0].oy;
+            bool found = false;
+
+            for (int c = 0; c < candidates.Length; c++)
+            {
+                if (!ConduitPrimitives.TryComputeContinuityPillRect(
+                        viewport,
+                        anchor,
+                        candidates[c].ox,
+                        candidates[c].oy,
+                        label,
+                        out RectangleF candRect,
+                        out _,
+                        minWidth: pillMinWidth,
+                        height: pillHeight))
+                {
+                    continue;
+                }
+
+                if (!found)
+                {
+                    chosenRect = candRect;
+                    chosenOx = candidates[c].ox;
+                    chosenOy = candidates[c].oy;
+                }
+
+                if (!OverlapsAny(candRect, occupied, pad))
+                {
+                    chosenRect = candRect;
+                    chosenOx = candidates[c].ox;
+                    chosenOy = candidates[c].oy;
+                    found = true;
+                    break;
+                }
+            }
+
+            if (chosenRect.IsEmpty)
+                continue;
+
+            occupied.Add(chosenRect);
+            layouts.Add(new VariableStationPillLayout(
+                st.StationIndex,
+                anchor,
+                chosenOx,
+                chosenOy,
+                chosenRect,
+                label));
+        }
+
+        return layouts.Count > 0;
+    }
+
     private static string FormatFlowModeShort(EdgeAlignMode mode) => mode switch
     {
         EdgeAlignMode.Default => "Default",
@@ -395,6 +612,7 @@ public sealed class FilletDisplayConduit : DisplayConduit, IDisposable
                 {
                     if (st.SpinePoint.IsValid) bbox.Union(st.SpinePoint);
                     if (st.ArcMidPoint.IsValid) bbox.Union(st.ArcMidPoint);
+                    UnionArrowPoint(ref bbox, st.ArcMidPoint, st.SizeDirection, System.Math.Max(st.Size * 0.9, 2.0));
                 }
 
                 if (Definition is { ShowCurvatureComb: true } def)
@@ -545,57 +763,52 @@ public sealed class FilletDisplayConduit : DisplayConduit, IDisposable
                 {
                     bool dotHi = IsHandleHighlighted(FilletHandleKind.VariableStationDot, st.StationIndex);
                     bool sizeHi = IsHandleHighlighted(FilletHandleKind.VariableStationSize, st.StationIndex);
+                    bool anyHi = dotHi || sizeHi;
 
-                    if (st.SpinePoint.IsValid && st.ArcMidPoint.IsValid)
+                    // Subtle cross-section ribbon tying Contact1 <-> ArcMidPoint <-> Contact2 at this station.
+                    if (st.Contact1Point.IsValid && st.ArcMidPoint.IsValid && st.Contact2Point.IsValid)
                     {
-                        Color linkColor = (dotHi || sizeHi) ? ConduitPrimitives.HighlightGoldColor : Color.FromArgb(120, 175, 255);
-                        e.Display.DrawLine(st.SpinePoint, st.ArcMidPoint, linkColor, dotHi || sizeHi ? 2 : 1);
+                        Color secColor = anyHi ? ConduitPrimitives.HighlightGoldColor : Color.FromArgb(145, 195, 255);
+                        int secWidth = anyHi ? 2 : 1;
+                        e.Display.DrawLine(st.Contact1Point, st.ArcMidPoint, secColor, secWidth);
+                        e.Display.DrawLine(st.ArcMidPoint, st.Contact2Point, secColor, secWidth);
                     }
 
+                    if (st.SpinePoint.IsValid && st.ArcMidPoint.IsValid &&
+                        st.SpinePoint.DistanceTo(st.ArcMidPoint) > 1e-4)
+                    {
+                        Color linkColor = anyHi ? ConduitPrimitives.HighlightGoldColor : Color.FromArgb(120, 175, 255);
+                        e.Display.DrawLine(st.SpinePoint, st.ArcMidPoint, linkColor, anyHi ? 2 : 1);
+                    }
+
+                    // Station U-slider dot on the blue spine (text labels are rendered collision-free in DrawOverlay).
                     if (st.SpinePoint.IsValid && ConduitPrimitives.IsPointInFrontOfNearPlane(vp, st.SpinePoint))
                     {
                         e.Display.DrawPoint(
                             st.SpinePoint,
                             PointStyle.RoundControlPoint,
-                            dotHi ? 9 : 7,
+                            dotHi ? 8 : 6,
                             dotHi ? ConduitPrimitives.HighlightGoldColor : SpineBlueColor);
-                        if (dotHi)
-                        {
-                            e.Display.DrawDot(
-                                st.SpinePoint,
-                                $"U={st.ParamU:F2} · R={st.Size:F2} (Drag U / R-Click Del)",
-                                ConduitPrimitives.HighlightGoldColor,
-                                Color.Black);
-                        }
-                        else
-                        {
-                            e.Display.DrawDot(
-                                st.SpinePoint,
-                                $"U={st.ParamU:F2}",
-                                Color.FromArgb(30, 88, 175),
-                                Color.White);
-                        }
                     }
 
-                    if (st.ArcMidPoint.IsValid && st.SizeDirection.IsValid)
+                    // Offset radius/size double-arrow handle connected via a crisp stem to ArcMidPoint.
+                    if (TryGetVariableSizeHandleSegment(vp, st, out Point3d handleCenter, out Point3d pNeg, out _, out Vector3d dir, out double halfLen))
                     {
-                        Vector3d dir = st.SizeDirection;
-                        if (dir.Unitize())
-                        {
-                            double halfLen = ComputeHandleWorldLength(vp, st.ArcMidPoint, st.Size * 0.4, 24.0);
-                            ConduitPrimitives.DrawAliasDoubleArrow(
-                                e.Display,
-                                st.ArcMidPoint,
-                                dir,
-                                halfLen,
-                                highlighted: sizeHi,
-                                arrowColor: SpineBlueColor,
-                                shaftColor: ConduitPrimitives.AliasBlueShaftColor,
-                                drawPositiveArrow: true,
-                                drawNegativeArrow: true,
-                                drawCenterDot: true,
-                                hoverTag: $"R={st.Size:F2}");
-                        }
+                        Color stemColor = sizeHi ? ConduitPrimitives.HighlightGoldColor : Color.FromArgb(150, SpineBlueColor);
+                        e.Display.DrawLine(st.ArcMidPoint, pNeg, stemColor, sizeHi ? 2 : 1);
+
+                        ConduitPrimitives.DrawAliasDoubleArrow(
+                            e.Display,
+                            handleCenter,
+                            dir,
+                            halfLen,
+                            highlighted: sizeHi,
+                            arrowColor: SpineBlueColor,
+                            shaftColor: ConduitPrimitives.AliasBlueShaftColor,
+                            drawPositiveArrow: true,
+                            drawNegativeArrow: true,
+                            drawCenterDot: true,
+                            hoverTag: null);
                     }
                 }
             }
@@ -787,6 +1000,28 @@ public sealed class FilletDisplayConduit : DisplayConduit, IDisposable
             {
                 DrawFlowControlBadge(e.Display, FilletHandleKind.StartFlowBadge, -1);
                 DrawFlowControlBadge(e.Display, FilletHandleKind.EndFlowBadge, -1);
+            }
+
+            // Show collision-free 2D HUD pills for Variable Fillet stations (U + Radius/Size).
+            if (def.Parameters.VariableFillets && TryComputeVariableStationPillLayouts(e.Viewport, out var varLayouts))
+            {
+                foreach (var layout in varLayouts)
+                {
+                    bool hi = IsHandleHighlighted(FilletHandleKind.VariableStationDot, layout.StationIndex) ||
+                              IsHandleHighlighted(FilletHandleKind.VariableStationSize, layout.StationIndex);
+                    ConduitPrimitives.DrawContinuityPillTag(
+                        e.Display,
+                        layout.WorldAnchor,
+                        layout.OffsetX,
+                        layout.OffsetY,
+                        layout.LabelText,
+                        accentColor: SpineBlueColor,
+                        passed: true,
+                        highlighted: hi,
+                        out _,
+                        minWidth: 86f,
+                        height: 20f);
+                }
             }
         }
         catch

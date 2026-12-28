@@ -248,23 +248,27 @@ public static class FilletSolveService
                 ? combs[combs.Count / 2]
                 : new FilletCrossSectionComb(combU, Array.Empty<FilletCurvatureCombPoint>(), Array.Empty<FilletCurvatureCombPoint>(), Array.Empty<FilletCurvatureCombPoint>());
 
-            // Compute midpoint main size handle & quadrant arrow sizes.
+            // Compute midpoint main size handle & quadrant arrow sizes using the full multi-patch centerline.
             var stations = railOut.Stations;
             int midIdx = stations.Length / 2;
             var midSt = stations[midIdx];
             double midEffR = System.Math.Max(midSt.EffectiveRadius, 1e-3);
             double arrowLen = System.Math.Clamp(midEffR * 0.65, 0.5, System.Math.Max(midEffR * 1.1, 2.0));
 
-            BSplineBasis.EvaluateSurfaceRational(solved.Surface, 0.5, 0.5, out Vec3 midSrfPt, out _, out _, out _, out _, out _);
-            Point3d mainArcMid = RhinoEdgeSampler.ToPoint3d(midSrfPt);
+            using Curve? centerlineCurve = BuildFilletCenterlineCurve(solved, tol);
             Point3d mainOrigin = RhinoEdgeSampler.ToPoint3d(midSt.TheoreticalCorner);
-            Vector3d mainDir = mainArcMid - mainOrigin;
-            if (!mainDir.Unitize())
-            {
-                mainDir = RhinoEdgeSampler.ToVector3d(midSt.Side1Sample.SurfaceNormal + midSt.Side2Sample.SurfaceNormal);
-                if (!mainDir.Unitize())
-                    mainDir = Vector3d.ZAxis;
-            }
+            Point3d mainChordMid = 0.5 * (
+                RhinoEdgeSampler.ToPoint3d(midSt.Side1Sample.Position) +
+                RhinoEdgeSampler.ToPoint3d(midSt.Side2Sample.Position));
+            Point3d mainArcMid = EvaluateFilletCenterlinePoint(solved, centerlineCurve, mainChordMid, 0.5);
+            Vector3d mainSpineTan = railOut.SpineCurve.NormalizedLengthParameter(0.5, out double tMidSpine)
+                ? railOut.SpineCurve.TangentAt(tMidSpine)
+                : railOut.SpineCurve.TangentAt(railOut.SpineCurve.Domain.Mid);
+            Vector3d mainDir = ComputeOutwardCrossSectionDirection(
+                mainOrigin,
+                mainArcMid,
+                RhinoEdgeSampler.ToVector3d(midSt.Side1Sample.SurfaceNormal + midSt.Side2Sample.SurfaceNormal),
+                mainSpineTan);
             double mainHandleLen = System.Math.Max(mainArcMid.DistanceTo(mainOrigin), midEffR * 0.4);
 
             // Compute Modify Range Start / End handle anchors along active spine.
@@ -284,8 +288,8 @@ public static class FilletSolveService
             Vector3d combPosTan = railOut.SpineCurve.TangentAt(tComb);
             if (!combPosTan.Unitize()) combPosTan = Vector3d.XAxis;
 
-            // Compute Variable Fillet station 3D anchors continuously along active spine.
-            var varAnchors = BuildVariableStationAnchors(solved.Surface, railOut.SpineCurve, stations, p);
+            // Compute Variable Fillet station 3D anchors continuously along active spine across all patches.
+            var varAnchors = BuildVariableStationAnchors(solved, centerlineCurve, railOut.SpineCurve, stations, p);
 
             // Continuity pill anchors at u = 0.35 on Side 1 & Side 2 contact rails to avoid overlapping midpoint handles.
             int lblIdx = System.Math.Clamp((int)System.Math.Round((stations.Length - 1) * 0.35), 0, stations.Length - 1);
@@ -502,8 +506,125 @@ public static class FilletSolveService
         return result;
     }
 
+    private static Curve? BuildFilletCenterlineCurve(FilletSolveResult solved, double tol)
+    {
+        var patches = solved.PatchSurfaces is { Count: > 0 } ps ? ps : new[] { solved.Surface };
+        var segs = new List<Curve>(patches.Count);
+        try
+        {
+            foreach (var patch in patches)
+            {
+                using var srf = RhinoSurfaceBuilder.ToNurbsSurface(patch);
+                double vMid = srf.Domain(1).Mid;
+                Curve? iso = srf.IsoCurve(0, vMid);
+                if (iso is not null && iso.IsValid)
+                    segs.Add(iso);
+                else
+                    iso?.Dispose();
+            }
+
+            if (segs.Count == 0)
+                return null;
+            if (segs.Count == 1)
+                return segs[0].DuplicateCurve();
+
+            Curve[]? joined = Curve.JoinCurves(segs, System.Math.Max(tol * 25.0, 0.05));
+            if (joined is { Length: > 0 })
+            {
+                Curve? longest = SelectLongestDuplicateOrNull(joined);
+                foreach (var c in joined)
+                    c.Dispose();
+                if (longest is not null)
+                    return longest;
+            }
+
+            // Fallback: build a polyline through evenly sampled patch midpoints so every patch is covered.
+            var pts = new List<Point3d>(patches.Count * 8 + 1);
+            for (int k = 0; k < patches.Count; k++)
+            {
+                var patch = patches[k];
+                double u0 = patch.UKnots[patch.UDegree];
+                double u1 = patch.UKnots[patch.UCount];
+                double vMid = 0.5 * (patch.VKnots[patch.VDegree] + patch.VKnots[patch.VCount]);
+                int startSample = k == 0 ? 0 : 1;
+                for (int s = startSample; s <= 8; s++)
+                {
+                    double u = u0 + (u1 - u0) * (s / 8.0);
+                    BSplineBasis.EvaluateSurfaceRational(patch, u, vMid, out Vec3 pt, out _, out _, out _, out _, out _);
+                    pts.Add(RhinoEdgeSampler.ToPoint3d(pt));
+                }
+            }
+            return pts.Count >= 2 ? new PolylineCurve(pts) : null;
+        }
+        finally
+        {
+            foreach (var s in segs)
+                s.Dispose();
+        }
+    }
+
+    private static Point3d EvaluateFilletCenterlinePoint(
+        FilletSolveResult solved,
+        Curve? centerlineCurve,
+        Point3d crossSectionHint,
+        double uFrac)
+    {
+        double f = System.Math.Clamp(uFrac, 0.0, 1.0);
+        if (centerlineCurve is not null && centerlineCurve.IsValid)
+        {
+            if (crossSectionHint.IsValid && centerlineCurve.ClosestPoint(crossSectionHint, out double tNear))
+                return centerlineCurve.PointAt(tNear);
+
+            if (centerlineCurve.NormalizedLengthParameter(f, out double tLen))
+                return centerlineCurve.PointAt(tLen);
+
+            return centerlineCurve.PointAt(centerlineCurve.Domain.ParameterAt(f));
+        }
+
+        // Single-surface fallback.
+        var srf = solved.Surface;
+        double uMin = srf.UKnots[srf.UDegree];
+        double uMax = srf.UKnots[srf.UCount];
+        double vMid = 0.5 * (srf.VKnots[srf.VDegree] + srf.VKnots[srf.VCount]);
+        BSplineBasis.EvaluateSurfaceRational(srf, uMin + f * (uMax - uMin), vMid, out Vec3 midVec, out _, out _, out _, out _, out _);
+        return RhinoEdgeSampler.ToPoint3d(midVec);
+    }
+
+    private static Vector3d ComputeOutwardCrossSectionDirection(
+        Point3d spinePt,
+        Point3d arcMidPt,
+        Vector3d normalBisector,
+        Vector3d spineTangent)
+    {
+        bool hasTan = spineTangent.IsValid && spineTangent.Unitize();
+
+        Vector3d bis = normalBisector;
+        if (hasTan && bis.IsValid)
+            bis -= spineTangent * Vector3d.Multiply(bis, spineTangent);
+        bool hasBis = bis.IsValid && bis.Unitize();
+
+        Vector3d radial = (arcMidPt.IsValid && spinePt.IsValid) ? (arcMidPt - spinePt) : Vector3d.Zero;
+        if (hasTan)
+            radial -= spineTangent * Vector3d.Multiply(radial, spineTangent);
+
+        // Prefer the true transverse radial direction from spine to arc midpoint when well-conditioned,
+        // and fall back to the orthogonalized normal bisector on shallow corners where spinePt ~= arcMidPt.
+        if (radial.Length > 1e-2 && radial.Unitize())
+        {
+            if (hasBis && Vector3d.Multiply(radial, bis) < 0.0)
+                radial = -radial;
+            return radial;
+        }
+
+        if (hasBis)
+            return bis;
+
+        return Vector3d.ZAxis;
+    }
+
     private static List<VariableStationAnchor> BuildVariableStationAnchors(
-        BSplineSurfaceData surface,
+        FilletSolveResult solved,
+        Curve? centerlineCurve,
         Curve? spineCurve,
         FilletRailStation[] stations,
         FilletParameters p)
@@ -511,10 +632,6 @@ public static class FilletSolveService
         var list = new List<VariableStationAnchor>();
         if (!p.VariableFillets || p.VariableStations is null || p.VariableStations.Count == 0 || stations.Length == 0)
             return list;
-
-        double uMin = surface.UKnots[surface.UDegree];
-        double uMax = surface.UKnots[surface.UCount];
-        double vMid = 0.5 * (surface.VKnots[surface.VDegree] + surface.VKnots[surface.VCount]);
 
         for (int i = 0; i < p.VariableStations.Count; i++)
         {
@@ -524,30 +641,32 @@ public static class FilletSolveService
             // Continuously interpolate station samples so dragging ParamU glides smoothly without snapping to discrete stations.
             InterpolateRailEdgeSamples(stations, uFrac, uFrac, out var s1Interp, out var s2Interp);
 
-            double evalU = uMin + uFrac * (uMax - uMin);
-            BSplineBasis.EvaluateSurfaceRational(surface, evalU, vMid, out Vec3 arcMidVec, out _, out _, out _, out _, out _);
+            Point3d contact1Pt = RhinoEdgeSampler.ToPoint3d(s1Interp.Position);
+            Point3d contact2Pt = RhinoEdgeSampler.ToPoint3d(s2Interp.Position);
+            Point3d chordMid = 0.5 * (contact1Pt + contact2Pt);
 
             Point3d spinePt;
+            Vector3d spineTan = Vector3d.Unset;
             if (spineCurve is not null && spineCurve.IsValid)
             {
                 if (!spineCurve.NormalizedLengthParameter(uFrac, out double tSpine))
                     tSpine = spineCurve.Domain.ParameterAt(uFrac);
                 spinePt = spineCurve.PointAt(tSpine);
+                spineTan = spineCurve.TangentAt(tSpine);
             }
             else
             {
                 int stIdx = System.Math.Clamp((int)System.Math.Round(uFrac * (stations.Length - 1)), 0, stations.Length - 1);
                 spinePt = RhinoEdgeSampler.ToPoint3d(stations[stIdx].TheoreticalCorner);
+                spineTan = RhinoEdgeSampler.ToVector3d(s1Interp.EdgeTangent + s2Interp.EdgeTangent);
             }
 
-            Point3d arcMidPt = RhinoEdgeSampler.ToPoint3d(arcMidVec);
-            Vector3d dir = arcMidPt - spinePt;
-            if (!dir.Unitize())
-            {
-                dir = RhinoEdgeSampler.ToVector3d(s1Interp.SurfaceNormal + s2Interp.SurfaceNormal);
-                if (!dir.Unitize())
-                    dir = Vector3d.ZAxis;
-            }
+            Point3d arcMidPt = EvaluateFilletCenterlinePoint(solved, centerlineCurve, chordMid, uFrac);
+            Vector3d dir = ComputeOutwardCrossSectionDirection(
+                spinePt,
+                arcMidPt,
+                RhinoEdgeSampler.ToVector3d(s1Interp.SurfaceNormal + s2Interp.SurfaceNormal),
+                spineTan);
 
             list.Add(new VariableStationAnchor(
                 StationIndex: i,
@@ -556,8 +675,8 @@ public static class FilletSolveService
                 SpinePoint: spinePt,
                 ArcMidPoint: arcMidPt,
                 SizeDirection: dir,
-                Contact1Point: RhinoEdgeSampler.ToPoint3d(s1Interp.Position),
-                Contact2Point: RhinoEdgeSampler.ToPoint3d(s2Interp.Position)));
+                Contact1Point: contact1Pt,
+                Contact2Point: contact2Pt));
         }
 
         return list;

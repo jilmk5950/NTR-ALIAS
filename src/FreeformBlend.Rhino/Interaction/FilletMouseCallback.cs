@@ -82,9 +82,16 @@ public sealed class FilletMouseCallback : MouseCallback
             {
                 if (!e.ShiftKeyDown && !e.CtrlKeyDown && _draggingHandle.IsNone)
                 {
-                    // In Variable Fillets mode, right-clicking a station dot removes it (when > 2 stations).
+                    // In Variable Fillets mode, right-clicking a station dot or its 2D pill removes it (when > 2 stations).
                     var stationHit = HitTestVariableStationDots(vp, e.ViewportPoint.X, e.ViewportPoint.Y);
                     if (!stationHit.IsNone && TryRemoveVariableStation(stationHit.StationIndex))
+                    {
+                        e.Cancel = true;
+                        _rightClick.Reset();
+                        return;
+                    }
+                    if (_conduit.TryHitTestVariableStationPill(vp, e.ViewportPoint.X, e.ViewportPoint.Y, out int pillDelIdx) &&
+                        TryRemoveVariableStation(pillDelIdx))
                     {
                         e.Cancel = true;
                         _rightClick.Reset();
@@ -524,9 +531,12 @@ public sealed class FilletMouseCallback : MouseCallback
         if (HitTestArrowSegment(vp, screenX, screenY, output.Side2ArrowOrigin, output.Side2ArrowDir, output.Side2ArrowLength, 46.0))
             return new FilletHandleHit(FilletHandleKind.Side2QuadrantArrow);
 
-        // 3. Variable Fillet station dots & size handles vs Constant Fillet main size handle.
+        // 3. Variable Fillet station pills, dots & size handles vs Constant Fillet main size handle.
         if (def.Parameters.VariableFillets)
         {
+            if (_conduit.TryHitTestVariableStationPill(vp, screenX, screenY, out int pillIdx))
+                return new FilletHandleHit(FilletHandleKind.VariableStationSize, pillIdx);
+
             var dotHit = HitTestVariableStationDots(vp, screenX, screenY);
             if (!dotHit.IsNone)
                 return dotHit;
@@ -535,20 +545,27 @@ public sealed class FilletMouseCallback : MouseCallback
             int bestIdx = -1;
             foreach (var st in output.VariableStationAnchors)
             {
-                if (!st.ArcMidPoint.IsValid || !st.SizeDirection.IsValid)
+                if (!FilletDisplayConduit.TryGetVariableSizeHandleSegment(vp, st, out _, out Point3d pNeg, out Point3d pPos, out _, out _))
                     continue;
-                Vector3d dir = st.SizeDirection;
-                if (!dir.Unitize())
-                    continue;
-                double halfLen = FilletDisplayConduit.ComputeHandleWorldLength(vp, st.ArcMidPoint, st.Size * 0.4, 24.0);
                 if (MouseDragPrimitives.TryHitTestSegment(
                         vp, screenX, screenY,
-                        st.ArcMidPoint - dir * halfLen,
-                        st.ArcMidPoint + dir * halfLen,
+                        pNeg,
+                        pPos,
                         bestDist,
                         out double d))
                 {
                     bestDist = d;
+                    bestIdx = st.StationIndex;
+                }
+                else if (st.ArcMidPoint.IsValid &&
+                    MouseDragPrimitives.TryHitTestSegment(
+                        vp, screenX, screenY,
+                        st.ArcMidPoint,
+                        pNeg,
+                        bestDist,
+                        out double dStem))
+                {
+                    bestDist = dStem;
                     bestIdx = st.StationIndex;
                 }
             }
