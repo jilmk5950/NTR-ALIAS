@@ -358,7 +358,9 @@
         "按需评估 Phase 2：内置 3D Trimming（曲线投影/曲面求交裁剪）与可选历史重算"
       ],
       "knownIssues": [],
-      "docs": [],
+      "docs": [
+        { "label": "Phase 1 手工测试计划", "path": "docs/FreeformTrimConvert-Phase1-Manual-Test-Plan.docx" }
+      ],
       "filePatterns": [
         "TrimConvert"
       ]

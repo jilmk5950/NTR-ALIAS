@@ -11,6 +11,7 @@ using FreeformBlend.Core.Solver;
 using FreeformBlend.Core.Square;
 using FreeformBlend.Core.Stretch;
 using FreeformBlend.Core.SymmetricModeling;
+using FreeformBlend.Core.TrimConvert;
 using FreeformBlend.Rhino.Interaction;
 using FreeformBlend.Rhino.Persistence;
 using FreeformBlend.Rhino.Shared;
@@ -1093,5 +1094,38 @@ public sealed class FreeformBlendPlugin : PlugIn
     {
         var defaults = new DraftDefinition();
         SaveDraftUserPreferences(defaults, markToolOptionsSaved: false, allHaveSupportSurface: true);
+    }
+
+    /// <summary>
+    /// Reads persisted UI and output preferences for FreeformTrimConvert.
+    /// </summary>
+    public TrimConvertParameters ReadTrimConvertPreferences()
+    {
+        return new TrimConvertParameters
+        {
+            HullMode = (TrimConvertHullMode)System.Math.Clamp(
+                Settings.GetInteger("TrimConvertPref.HullMode", (int)TrimConvertHullMode.Smooth), 0, 2),
+            KeepOriginals = Settings.GetBool("TrimConvertPref.KeepOriginals", false),
+            ShowControlPolygon = Settings.GetBool("TrimConvertPref.ShowControlPolygon", true),
+            ShowSurfaceDeviation = Settings.GetBool("TrimConvertPref.ShowSurfaceDeviation", true),
+            ShowEdgeDeviations = Settings.GetBool("TrimConvertPref.ShowEdgeDeviations", true),
+            ShowUVDirection = Settings.GetBool("TrimConvertPref.ShowUVDirection", true)
+        };
+    }
+
+    /// <summary>
+    /// Persists UI and output preferences for FreeformTrimConvert across sessions.
+    /// </summary>
+    public void SaveTrimConvertPreferences(TrimConvertParameters p)
+    {
+        if (p is null)
+            return;
+
+        Settings.SetInteger("TrimConvertPref.HullMode", (int)p.HullMode);
+        Settings.SetBool("TrimConvertPref.KeepOriginals", p.KeepOriginals);
+        Settings.SetBool("TrimConvertPref.ShowControlPolygon", p.ShowControlPolygon);
+        Settings.SetBool("TrimConvertPref.ShowSurfaceDeviation", p.ShowSurfaceDeviation);
+        Settings.SetBool("TrimConvertPref.ShowEdgeDeviations", p.ShowEdgeDeviations);
+        Settings.SetBool("TrimConvertPref.ShowUVDirection", p.ShowUVDirection);
     }
 }
