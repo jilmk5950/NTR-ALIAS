@@ -1,0 +1,741 @@
+using System;
+using System.Collections.Generic;
+using Eto.Drawing;
+using Eto.Forms;
+using FreeformBlend.Core.Align;
+using FreeformBlend.Core.Draft;
+using FreeformBlend.Core.Models;
+using FreeformBlend.Core.Solver;
+using FreeformBlend.Rhino.Geometry;
+using FreeformBlend.Rhino.Persistence;
+using FreeformBlend.Rhino.Shared;
+using Rhino.Geometry;
+
+namespace FreeformBlend.Rhino.UI;
+
+/// <summary>
+/// Compact 2-tab (Draft / Options) 8pt Alias 2026-style modeless Control Window for Multi-Surface Draft.
+/// </summary>
+public sealed class FreeformDraftDialog : AliasControlFormBase
+{
+    private const int BaseClientWidth = 340;
+    private const int BaseClientHeight = 520;
+
+    private bool _suppressEvents;
+    private DraftDefinition _definition;
+    private bool _allHaveSupportSurface;
+    private readonly SliderSettleGuard _sliderSettleGuard;
+    private readonly UITimer _stepperCommitTimer;
+    private bool _stepperTypingActive;
+    private bool _pendingStepperCommit;
+    private double _lengthSliderMax = 50.0;
+
+    // --- Tab 1: Draft ---
+    private readonly DropDown _draftType = ControlWindowPrimitives.CreateCompactDropDown("Normal", "Draft");
+    private readonly Label _noSupportHintLabel = new()
+    {
+        Font = ControlWindowPrimitives.DiagFont,
+        TextColor = Color.FromArgb(200, 115, 20),
+        Text = "No support surface detected — Normal mode unavailable; using Draft.",
+        Wrap = WrapMode.Word
+    };
+    private readonly Panel _noSupportHintPanel = new();
+
+    private readonly VectorOptionsPanel _vectorPanel = new(includeNormalOption: false, labelWidth: 68);
+    private readonly Panel _vectorContainerPanel = new();
+
+    private readonly DropDown _angleMode = ControlWindowPrimitives.CreateCompactDropDown("True Mold Draft", "Vector Tilt");
+    private readonly Panel _angleModePanel = new();
+
+    private readonly Slider _lengthSlider = ControlWindowPrimitives.CreateSmoothSlider(1, 1000, 100);
+    private readonly NumericStepper _lengthNum = ControlWindowPrimitives.CreateStepper(
+        0.01, 100000.0, 0.5, 3, 66, "Flange / draft extrusion length");
+
+    private readonly Slider _angleSlider = ControlWindowPrimitives.CreateSmoothSlider(-890, 890, 100);
+    private readonly NumericStepper _angleNum = ControlWindowPrimitives.CreateStepper(
+        -89.0, 89.0, 0.5, 2, 66, "Draft angle in degrees (-89..89 in Draft, -180..180 in Normal)");
+
+    private readonly CheckBox _flipDirectionCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Flip Direction", "Reverse extrusion direction");
+    private readonly CheckBox _flipAngleCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Flip Angle", "Invert draft tilt angle side");
+
+    private readonly CheckBox _doubleSidedCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Double Sided", "Extrude flanges in both positive and negative directions");
+    private readonly CheckBox _doubleSidedSingleCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Single Surface", "Merge both sides into one continuous V-degree-1 surface");
+    private readonly Panel _doubleSidedSinglePanel = new();
+
+    private readonly CheckBox _intersectFlangesCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Intersect Flanges", "Trim adjacent G0 corner flanges against their mutual intersection");
+
+    // --- Tab 2: Options ---
+    private readonly DropDown _outputType = ControlWindowPrimitives.CreateCompactDropDown(
+        "Single Surface", "Multiple Surfaces");
+    private readonly CheckBox _bezierCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Bezier Surfaces", "Split multi-span flanges into single-span Bezier patches");
+    private readonly Panel _bezierPanel = new();
+
+    private readonly CheckBox _explicitControlCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Explicit Control", "Specify exact U degree and maximum U spans");
+    private readonly Panel _explicitPanel = new();
+    private readonly NumericStepper _uDegNum = ControlWindowPrimitives.CreateStepper(
+        1, 9, 1, 0, 48, "U Degree along input chain (1..9)");
+    private readonly NumericStepper _maxSpansNum = ControlWindowPrimitives.CreateStepper(
+        1, SingleSpanBlendSolver.MaxExplicitSpans, 1, 0, 48, "Maximum U spans along input chain");
+
+    private readonly CheckBox _showCvHullCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Show Control Polygon", "Display orange control hull and yellow CVs");
+    private readonly CheckBox _showPullVectorCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Show Pull Vector", "Display 3D pull direction vector arrow in Draft mode");
+    private readonly DropDown _dragUpdate = ControlWindowPrimitives.CreateCompactDropDown(
+        "Live", "Wireframe on Drag", "On Release");
+    private readonly Slider _dragSensSlider = ControlWindowPrimitives.CreateSmoothSlider(0, 100, 20);
+    private readonly NumericStepper _dragSensNum = ControlWindowPrimitives.CreateStepper(
+        0, 100, 1, 0, 52, "0 = 1:1 speed; higher = finer control (Ctrl = 0.15x)");
+    private readonly CheckBox _createHistoryCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Create History", "Maintain associative history with parent curves/surfaces (unchecking keeps Query Edit metadata)");
+
+    // --- Pinned Footer ---
+    private readonly Label _statusLabel = new() { Font = ControlWindowPrimitives.BoldFont };
+    private readonly Label _diagnosticsLabel = new() { Font = ControlWindowPrimitives.DiagFont, Wrap = WrapMode.Word };
+    private readonly Button _undoBtn = ControlWindowPrimitives.CreateButton("↶", 26, "Undo Draft parameter change (Ctrl+Z)");
+    private readonly Button _redoBtn = ControlWindowPrimitives.CreateButton("↷", 26, "Redo Draft parameter change (Ctrl+Y)");
+    private readonly Button _resetBtn = ControlWindowPrimitives.CreateButton("Defaults", 56, "Reset Multi-Surface Draft parameters to defaults");
+    private readonly Button _cancelBtn = ControlWindowPrimitives.CreateButton("Cancel", 54, "Cancel and close without committing (Esc)");
+    private readonly Button _commitBtn = ControlWindowPrimitives.CreateButton("Build", 58, "Commit Multi-Surface Draft (Enter / Space)");
+
+    private readonly DropDown[] _allDropDowns;
+    private readonly NumericStepper[] _allSteppers;
+    private readonly Control[] _allSpaceControls;
+    private readonly Button[] _allButtons;
+
+    public event Action<DraftDefinition>? ParametersChanged;
+    public event Action<DraftDefinition>? SliderDragging;
+    public event Action? SliderDragCompleted;
+    public event Action? RefreshViewRequested;
+    public event Action? PickVectorRequested;
+    public event Action? UndoRequested;
+    public event Action? RedoRequested;
+    public event Action? ResetRequested;
+    public event Action? CancelRequested;
+    public event Action? CommitRequested;
+
+    protected override IEnumerable<DropDown> TrackedDropDowns => _allDropDowns;
+    protected override IEnumerable<NumericStepper> TrackedNumericSteppers => _allSteppers;
+    protected override IEnumerable<Control> TrackedSpaceConsumingControls => _allSpaceControls;
+    protected override IEnumerable<Button> TrackedButtons => _allButtons;
+
+    public FreeformDraftDialog(DraftDefinition initialDefinition, bool allHaveSupportSurface, bool isEditMode)
+    {
+        _definition = initialDefinition.Clone();
+        _allHaveSupportSurface = allHaveSupportSurface;
+        _sliderSettleGuard = ControlWindowPrimitives.AttachSliderSettleTimer(CompleteSliderDrag);
+        _stepperCommitTimer = new UITimer { Interval = 0.50 };
+        _stepperCommitTimer.Elapsed += (_, _) => FlushPendingStepperCommit();
+
+        var dropDowns = new List<DropDown> { _draftType, _angleMode, _outputType, _dragUpdate };
+        dropDowns.AddRange(_vectorPanel.TrackedDropDowns);
+        _allDropDowns = dropDowns.ToArray();
+
+        _allSteppers = [_lengthNum, _angleNum, _uDegNum, _maxSpansNum, _dragSensNum];
+
+        var spaceControls = new List<Control>
+        {
+            _flipDirectionCheck, _flipAngleCheck, _doubleSidedCheck, _doubleSidedSingleCheck,
+            _intersectFlangesCheck, _bezierCheck, _explicitControlCheck,
+            _showCvHullCheck, _showPullVectorCheck, _createHistoryCheck
+        };
+        spaceControls.AddRange(_vectorPanel.TrackedSpaceConsumingControls);
+        _allSpaceControls = spaceControls.ToArray();
+
+        var buttons = new List<Button> { _undoBtn, _redoBtn, _resetBtn, _cancelBtn, _commitBtn };
+        buttons.AddRange(_vectorPanel.TrackedButtons);
+        _allButtons = buttons.ToArray();
+
+        Title = isEditMode ? "Freeform Multi-Surface Draft (Edit)" : "Freeform Multi-Surface Draft Control";
+        _undoBtn.Enabled = false;
+        _redoBtn.Enabled = false;
+        _commitBtn.Text = isEditMode ? "Update" : "Build";
+
+        BuildLayout();
+        WireEvents();
+        SyncFromDefinition(_definition, allHaveSupportSurface);
+        ApplyAdaptiveSizeAndLocation("Draft", BaseClientWidth, BaseClientHeight);
+    }
+
+    private void BuildLayout()
+    {
+        var tabs = new TabControl
+        {
+            Pages =
+            {
+                BuildDraftTab(),
+                BuildOptionsTab()
+            }
+        };
+        ControlWindowPrimitives.ApplyCompactWpfFont(tabs);
+
+        _undoBtn.Click += (_, _) => { _sliderSettleGuard.Stop(); UndoRequested?.Invoke(); };
+        _redoBtn.Click += (_, _) => { _sliderSettleGuard.Stop(); RedoRequested?.Invoke(); };
+        _resetBtn.Click += (_, _) => { _sliderSettleGuard.Stop(); ResetRequested?.Invoke(); };
+        _cancelBtn.Click += (_, _) => { _sliderSettleGuard.Stop(); CancelRequested?.Invoke(); };
+        _commitBtn.Click += (_, _) => { _sliderSettleGuard.Stop(); CommitRequested?.Invoke(); };
+
+        var buttonBar = new TableLayout
+        {
+            Spacing = new Size(3, 0),
+            Rows =
+            {
+                new TableRow(
+                    new TableCell(_undoBtn, false),
+                    new TableCell(_redoBtn, false),
+                    new TableCell(_resetBtn, false),
+                    new TableCell(null, true),
+                    new TableCell(_cancelBtn, false),
+                    new TableCell(_commitBtn, false))
+            }
+        };
+
+        var footer = new StackLayout
+        {
+            Orientation = Orientation.Vertical,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Spacing = 3,
+            Padding = new Padding(1, 2, 1, 2),
+            Items =
+            {
+                ControlWindowPrimitives.CreateDivider(),
+                _statusLabel,
+                _diagnosticsLabel,
+                buttonBar
+            }
+        };
+
+        Content = new TableLayout
+        {
+            Spacing = new Size(0, 3),
+            Rows =
+            {
+                new TableRow(new TableCell(tabs, true)) { ScaleHeight = true },
+                new TableRow(new TableCell(footer, true)) { ScaleHeight = false }
+            }
+        };
+    }
+
+    private TabPage BuildDraftTab()
+    {
+        var stack = new StackLayout
+        {
+            Orientation = Orientation.Vertical,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Spacing = 4,
+            Padding = new Padding(5, 5, 5, 5)
+        };
+
+        stack.Items.Add(ControlWindowPrimitives.MakeSectionHeader("Draft Type & Direction"));
+        stack.Items.Add(ControlWindowPrimitives.MakeLabeledRow("Type", _draftType, 68));
+
+        _noSupportHintPanel.Content = _noSupportHintLabel;
+        stack.Items.Add(_noSupportHintPanel);
+
+        _vectorContainerPanel.Content = _vectorPanel;
+        stack.Items.Add(_vectorContainerPanel);
+
+        _angleModePanel.Content = ControlWindowPrimitives.MakeLabeledRow("Angle Mode", _angleMode, 68);
+        stack.Items.Add(_angleModePanel);
+
+        stack.Items.Add(ControlWindowPrimitives.MakeSectionHeader("Dimensions"));
+        stack.Items.Add(ControlWindowPrimitives.MakeSliderRow("Length", _lengthSlider, _lengthNum, 56));
+        stack.Items.Add(ControlWindowPrimitives.MakeSliderRow("Angle (°)", _angleSlider, _angleNum, 56));
+        stack.Items.Add(ControlWindowPrimitives.MakeCheckPairRow(_flipDirectionCheck, _flipAngleCheck));
+
+        stack.Items.Add(ControlWindowPrimitives.MakeSectionHeader("Flange Options"));
+        stack.Items.Add(_doubleSidedCheck);
+        _doubleSidedSinglePanel.Content = new StackLayout
+        {
+            Padding = new Padding(14, 0, 0, 0),
+            Items = { _doubleSidedSingleCheck }
+        };
+        stack.Items.Add(_doubleSidedSinglePanel);
+        stack.Items.Add(_intersectFlangesCheck);
+
+        return new TabPage
+        {
+            Text = "Draft",
+            Content = ControlWindowPrimitives.CreateVerticalScrollable(stack)
+        };
+    }
+
+    private TabPage BuildOptionsTab()
+    {
+        var tipLabel = new Label
+        {
+            Text = "Viewport: Drag Length tip arrow or Angle mid-shaft dot (Ctrl = 0.15x).\n" +
+                   "Click ○──▶ Flip arrow to reverse direction. Quick right-click commits.",
+            Font = ControlWindowPrimitives.DiagFont,
+            TextColor = ControlWindowPrimitives.MutedTextColor,
+            Wrap = WrapMode.Word
+        };
+
+        _bezierPanel.Content = new StackLayout
+        {
+            Padding = new Padding(14, 0, 0, 0),
+            Items = { _bezierCheck }
+        };
+
+        _explicitPanel.Content = new TableLayout
+        {
+            Spacing = new Size(4, 0),
+            Padding = new Padding(14, 1, 0, 2),
+            Rows =
+            {
+                new TableRow(
+                    new TableCell(ControlWindowPrimitives.MakeLeftLabel("U Deg", 38), false),
+                    new TableCell(_uDegNum, false),
+                    new TableCell(null, true),
+                    new TableCell(ControlWindowPrimitives.MakeLeftLabel("Max Spans", 58), false),
+                    new TableCell(_maxSpansNum, false))
+            }
+        };
+
+        var stack = new StackLayout
+        {
+            Orientation = Orientation.Vertical,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Spacing = 5,
+            Padding = new Padding(6, 6, 6, 6),
+            Items =
+            {
+                ControlWindowPrimitives.MakeSectionHeader("Surface Structure"),
+                ControlWindowPrimitives.MakeLabeledRow("Surface Type", _outputType, 76),
+                _bezierPanel,
+                _explicitControlCheck,
+                _explicitPanel,
+                new Panel { Height = 2 },
+                ControlWindowPrimitives.MakeSectionHeader("Display & Control Options"),
+                ControlWindowPrimitives.MakeCheckPairRow(_showCvHullCheck, _showPullVectorCheck),
+                ControlWindowPrimitives.MakeLabeledRow("Drag Update", _dragUpdate, 76),
+                ControlWindowPrimitives.MakeSliderRow("Sensitivity", _dragSensSlider, _dragSensNum, 76),
+                _createHistoryCheck,
+                tipLabel
+            }
+        };
+
+        return new TabPage
+        {
+            Text = "Options",
+            Content = ControlWindowPrimitives.CreateVerticalScrollable(stack)
+        };
+    }
+
+    private void WireEvents()
+    {
+        _draftType.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            if (!_allHaveSupportSurface && _draftType.SelectedIndex == (int)DraftType.Normal)
+            {
+                _suppressEvents = true;
+                _draftType.SelectedIndex = (int)DraftType.Draft;
+                _suppressEvents = false;
+                return;
+            }
+            UpdateAngleBounds();
+            UpdateConditionalVisibility();
+            EmitChanged();
+        };
+
+        _vectorPanel.SpecChanged += _ =>
+        {
+            if (_suppressEvents) return;
+            EmitChanged();
+        };
+        _vectorPanel.RefreshViewRequested += () => RefreshViewRequested?.Invoke();
+        _vectorPanel.PickVectorRequested += () => PickVectorRequested?.Invoke();
+
+        _angleMode.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            UpdateAngleBounds();
+            _suppressEvents = false;
+            EmitChanged();
+        };
+
+        // Adaptive Length slider <-> stepper
+        _lengthSlider.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            double val = System.Math.Max(0.01, (_lengthSlider.Value / 1000.0) * _lengthSliderMax);
+            _lengthNum.Value = System.Math.Clamp(val, _lengthNum.MinValue, _lengthNum.MaxValue);
+            _suppressEvents = false;
+            EmitSliderDragging();
+        };
+        _lengthSlider.MouseUp += (_, _) => _sliderSettleGuard.CompleteNow();
+        _lengthNum.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            SyncAdaptiveSlider(_lengthSlider, _lengthNum.Value, ref _lengthSliderMax);
+            _suppressEvents = false;
+            EmitStepperChanged();
+        };
+
+        // Angle slider (x10 for 0.1° resolution) <-> stepper
+        _angleSlider.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            double deg = _angleSlider.Value / 10.0;
+            _angleNum.Value = System.Math.Clamp(deg, _angleNum.MinValue, _angleNum.MaxValue);
+            _suppressEvents = false;
+            EmitSliderDragging();
+        };
+        _angleSlider.MouseUp += (_, _) => _sliderSettleGuard.CompleteNow();
+        _angleNum.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            int sliderVal = (int)System.Math.Round(_angleNum.Value * 10.0);
+            _angleSlider.Value = System.Math.Clamp(sliderVal, _angleSlider.MinValue, _angleSlider.MaxValue);
+            _suppressEvents = false;
+            EmitStepperChanged();
+        };
+
+        _flipDirectionCheck.CheckedChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
+        _flipAngleCheck.CheckedChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
+
+        _doubleSidedCheck.CheckedChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            UpdateConditionalVisibility();
+            EmitChanged();
+        };
+        _doubleSidedSingleCheck.CheckedChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
+        _intersectFlangesCheck.CheckedChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
+
+        _outputType.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            UpdateConditionalVisibility();
+            EmitChanged();
+        };
+        _bezierCheck.CheckedChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
+        _explicitControlCheck.CheckedChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            UpdateConditionalVisibility();
+            EmitChanged();
+        };
+        _uDegNum.ValueChanged += (_, _) => { if (!_suppressEvents) EmitStepperChanged(); };
+        _maxSpansNum.ValueChanged += (_, _) => { if (!_suppressEvents) EmitStepperChanged(); };
+
+        _showCvHullCheck.CheckedChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
+        _showPullVectorCheck.CheckedChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
+        _dragUpdate.SelectedIndexChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
+
+        _dragSensSlider.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            _dragSensNum.Value = _dragSensSlider.Value;
+            _suppressEvents = false;
+            EmitChanged();
+        };
+        _dragSensNum.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            _dragSensSlider.Value = System.Math.Clamp((int)System.Math.Round(_dragSensNum.Value), 0, 100);
+            _suppressEvents = false;
+            EmitStepperChanged();
+        };
+
+        _createHistoryCheck.CheckedChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
+
+        foreach (var stepper in _allSteppers)
+        {
+            stepper.KeyDown += (_, e) =>
+            {
+                if (e.Key == Keys.Enter)
+                {
+                    e.Handled = true;
+                    FlushPendingStepperCommit();
+                    return;
+                }
+                _stepperTypingActive = true;
+            };
+            stepper.LostFocus += (_, _) => FlushPendingStepperCommit();
+        }
+    }
+
+    public void SyncFromDefinition(DraftDefinition def, bool? allHaveSupportSurface = null, Vector3d? resolvedPullVector = null)
+    {
+        if (allHaveSupportSurface.HasValue)
+            _allHaveSupportSurface = allHaveSupportSurface.Value;
+
+        _suppressEvents = true;
+        try
+        {
+            _definition = def.Clone();
+            var p = _definition.Parameters;
+
+            DraftType effectiveType = (!_allHaveSupportSurface && p.Type == DraftType.Normal)
+                ? DraftType.Draft
+                : p.Type;
+            _draftType.SelectedIndex = (int)effectiveType;
+            _vectorPanel.SetSpec(p.PullVector, resolvedPullVector);
+            _angleMode.SelectedIndex = (int)p.AngleMode;
+
+            UpdateAngleBounds();
+
+            double len = p.EffectiveLength;
+            _lengthNum.Value = System.Math.Clamp(len, _lengthNum.MinValue, _lengthNum.MaxValue);
+            SyncAdaptiveSlider(_lengthSlider, _lengthNum.Value, ref _lengthSliderMax);
+
+            double deg = p.EffectiveAngleDegrees;
+            _angleNum.Value = System.Math.Clamp(deg, _angleNum.MinValue, _angleNum.MaxValue);
+            _angleSlider.Value = System.Math.Clamp((int)System.Math.Round(_angleNum.Value * 10.0), _angleSlider.MinValue, _angleSlider.MaxValue);
+
+            _flipDirectionCheck.Checked = p.FlipDirection;
+            _flipAngleCheck.Checked = p.FlipAngle;
+            _doubleSidedCheck.Checked = p.DoubleSided;
+            _doubleSidedSingleCheck.Checked = p.DoubleSidedSingleSurface;
+            _intersectFlangesCheck.Checked = p.IntersectFlanges;
+
+            _outputType.SelectedIndex = (int)p.OutputType;
+            _bezierCheck.Checked = p.BezierSurfaces;
+            _explicitControlCheck.Checked = p.ExplicitControl;
+            _uDegNum.Value = p.EffectiveUDegree;
+            _maxSpansNum.Value = p.EffectiveMaxSpans;
+
+            _showCvHullCheck.Checked = _definition.ShowControlPolygon;
+            _showPullVectorCheck.Checked = _definition.ShowPullVector;
+            _dragUpdate.SelectedIndex = (int)_definition.DragUpdate;
+            _dragSensNum.Value = System.Math.Clamp(_definition.DragSensitivity, 0.0, 100.0);
+            _dragSensSlider.Value = System.Math.Clamp((int)System.Math.Round(_dragSensNum.Value), 0, 100);
+            _createHistoryCheck.Checked = _definition.AutoUpdateHistory;
+
+            UpdateConditionalVisibility();
+        }
+        finally
+        {
+            _suppressEvents = false;
+        }
+    }
+
+    /// <summary>
+    /// Lightweight 60fps UI sync updating only Length and Angle controls during viewport handle drags.
+    /// </summary>
+    public void SyncDragValuesOnly(DraftDefinition def)
+    {
+        _suppressEvents = true;
+        try
+        {
+            _definition.Parameters = def.Parameters;
+            double len = def.Parameters.EffectiveLength;
+            _lengthNum.Value = System.Math.Clamp(len, _lengthNum.MinValue, _lengthNum.MaxValue);
+            SyncAdaptiveSlider(_lengthSlider, _lengthNum.Value, ref _lengthSliderMax);
+
+            double deg = def.Parameters.EffectiveAngleDegrees;
+            _angleNum.Value = System.Math.Clamp(deg, _angleNum.MinValue, _angleNum.MaxValue);
+            _angleSlider.Value = System.Math.Clamp((int)System.Math.Round(_angleNum.Value * 10.0), _angleSlider.MinValue, _angleSlider.MaxValue);
+        }
+        finally
+        {
+            _suppressEvents = false;
+        }
+    }
+
+    public NumericStepper? GetFocusedNumericStepper()
+    {
+        foreach (var stepper in _allSteppers)
+        {
+            if (stepper.HasFocus || ControlWindowPrimitives.GetWpfBoolProperty(stepper.ControlObject, "IsKeyboardFocusWithin"))
+                return stepper;
+        }
+        return null;
+    }
+
+    public void RestoreNumericStepperFocus(NumericStepper? stepper)
+    {
+        if (stepper is not null && Visible)
+            stepper.Focus();
+    }
+
+    public void UpdateUndoRedoState(bool canUndo, bool canRedo)
+    {
+        _undoBtn.Enabled = canUndo;
+        _redoBtn.Enabled = canRedo;
+    }
+
+    public void UpdateDiagnostics(RhinoDraftOutput? output, string? error, double modelTol)
+    {
+        if (output is null || !string.IsNullOrEmpty(error))
+        {
+            _statusLabel.TextColor = Color.FromArgb(200, 45, 45);
+            _statusLabel.Text = "Draft Error";
+            _diagnosticsLabel.TextColor = Color.FromArgb(200, 45, 45);
+            _diagnosticsLabel.Text = error ?? "Failed to solve Multi-Surface Draft.";
+            return;
+        }
+
+        _vectorPanel.UpdateResolvedReadout(output.ResolvedPullVector);
+
+        var core = output.CoreResult;
+        bool hasWarning = !string.IsNullOrEmpty(output.WarningMessage);
+        _statusLabel.TextColor = hasWarning ? Color.FromArgb(205, 125, 15) : Color.FromArgb(30, 145, 75);
+        _statusLabel.Text = hasWarning ? "Solved (with warnings)" : "Solved";
+
+        string g0Str = core.MaxBaseG0Error <= System.Math.Max(modelTol, 1e-6)
+            ? $"G0 {core.MaxBaseG0Error:F4} ✓"
+            : $"G0 {core.MaxBaseG0Error:F4}";
+        string cornerStr = (output.CornerTrimSuccessCount > 0 || output.CornerTrimFallbackCount > 0)
+            ? $" · Corners: {output.CornerTrimSuccessCount} trimmed" +
+              (output.CornerTrimFallbackCount > 0 ? $" / {output.CornerTrimFallbackCount} fallback" : "")
+            : string.Empty;
+
+        string diag = $"{output.Breps.Count} surf · U deg {core.MaxUDegree} ({core.MaxUSpans} sp) · V deg {core.MaxVDegree} ({core.MaxVSpans} sp) · {g0Str}{cornerStr}";
+        if (hasWarning)
+            diag += $"\n⚠ {output.WarningMessage}";
+
+        _diagnosticsLabel.TextColor = hasWarning ? Color.FromArgb(190, 110, 15) : ControlWindowPrimitives.MutedTextColor;
+        _diagnosticsLabel.Text = diag;
+    }
+
+    private void UpdateAngleBounds()
+    {
+        bool isDraft = _draftType.SelectedIndex == (int)DraftType.Draft;
+        bool isVectorTilt = _angleMode.SelectedIndex == (int)DraftAngleMode.VectorTilt;
+        double limit = !isDraft ? 180.0 : (isVectorTilt ? 90.0 : 89.0);
+        _angleNum.MinValue = -limit;
+        _angleNum.MaxValue = limit;
+        _angleSlider.MinValue = (int)(-limit * 10);
+        _angleSlider.MaxValue = (int)(limit * 10);
+        _angleNum.ToolTip = !isDraft
+            ? "Flange angle relative to parent surface normal (-180°..180°)"
+            : (isVectorTilt
+                ? "Draft angle in Vector Tilt mode (-90°..90°)"
+                : "Draft angle in True Mold Draft mode (-89°..89° to avoid ±90° cone singularity)");
+
+        if (_angleNum.Value < -limit || _angleNum.Value > limit)
+        {
+            _angleNum.Value = System.Math.Clamp(_angleNum.Value, -limit, limit);
+            _angleSlider.Value = System.Math.Clamp((int)System.Math.Round(_angleNum.Value * 10.0), _angleSlider.MinValue, _angleSlider.MaxValue);
+        }
+    }
+
+    private void UpdateConditionalVisibility()
+    {
+        bool isDraft = _draftType.SelectedIndex == (int)DraftType.Draft;
+        _noSupportHintPanel.Visible = !_allHaveSupportSurface;
+        _vectorContainerPanel.Visible = isDraft;
+        _angleModePanel.Visible = isDraft;
+
+        bool dblSided = _doubleSidedCheck.Checked == true;
+        _doubleSidedSinglePanel.Visible = dblSided;
+        _doubleSidedSingleCheck.Enabled = dblSided;
+
+        bool multiSurf = _outputType.SelectedIndex == (int)BlendOutputType.MultipleSurfaces;
+        _bezierPanel.Visible = multiSurf;
+        _bezierCheck.Enabled = multiSurf;
+
+        _explicitPanel.Visible = _explicitControlCheck.Checked == true;
+    }
+
+    private DraftDefinition ReadDefinitionFromUi()
+    {
+        var updated = _definition.Clone();
+        DraftType chosenType = (!_allHaveSupportSurface && _draftType.SelectedIndex == (int)DraftType.Normal)
+            ? DraftType.Draft
+            : (DraftType)System.Math.Clamp(_draftType.SelectedIndex, 0, 1);
+
+        updated.Parameters = updated.Parameters with
+        {
+            Type = chosenType,
+            AngleMode = (DraftAngleMode)System.Math.Clamp(_angleMode.SelectedIndex, 0, 1),
+            PullVector = _vectorPanel.Spec,
+            Length = System.Math.Max(0.01, _lengthNum.Value),
+            AngleDegrees = _angleNum.Value,
+            FlipDirection = _flipDirectionCheck.Checked == true,
+            FlipAngle = _flipAngleCheck.Checked == true,
+            DoubleSided = _doubleSidedCheck.Checked == true,
+            DoubleSidedSingleSurface = _doubleSidedSingleCheck.Checked == true,
+            IntersectFlanges = _intersectFlangesCheck.Checked == true,
+            OutputType = (BlendOutputType)System.Math.Clamp(_outputType.SelectedIndex, 0, 1),
+            BezierSurfaces = _bezierCheck.Checked == true,
+            ExplicitControl = _explicitControlCheck.Checked == true,
+            UDegree = System.Math.Clamp((int)System.Math.Round(_uDegNum.Value), 1, 9),
+            MaxSpans = System.Math.Clamp((int)System.Math.Round(_maxSpansNum.Value), 1, SingleSpanBlendSolver.MaxExplicitSpans)
+        };
+
+        updated.ShowControlPolygon = _showCvHullCheck.Checked == true;
+        updated.ShowPullVector = _showPullVectorCheck.Checked == true;
+        updated.DragUpdate = (DragUpdateMode)System.Math.Clamp(_dragUpdate.SelectedIndex, 0, 2);
+        updated.DragSensitivity = System.Math.Clamp(_dragSensNum.Value, 0.0, 100.0);
+        updated.AutoUpdateHistory = _createHistoryCheck.Checked == true;
+        return updated;
+    }
+
+    private void EmitChanged()
+    {
+        _definition = ReadDefinitionFromUi();
+        ParametersChanged?.Invoke(_definition.Clone());
+    }
+
+    private void EmitSliderDragging()
+    {
+        _definition = ReadDefinitionFromUi();
+        _sliderSettleGuard.NotifyDragTick();
+        SliderDragging?.Invoke(_definition.Clone());
+    }
+
+    private void CompleteSliderDrag()
+    {
+        SliderDragCompleted?.Invoke();
+    }
+
+    private void EmitStepperChanged()
+    {
+        if (_stepperTypingActive)
+        {
+            _pendingStepperCommit = true;
+            _stepperCommitTimer.Stop();
+            _stepperCommitTimer.Start();
+            return;
+        }
+        EmitChanged();
+    }
+
+    private void FlushPendingStepperCommit()
+    {
+        _stepperCommitTimer.Stop();
+        _stepperTypingActive = false;
+        if (_pendingStepperCommit)
+        {
+            _pendingStepperCommit = false;
+            EmitChanged();
+        }
+    }
+
+    private static void SyncAdaptiveSlider(Slider slider, double value, ref double currentMax)
+    {
+        if (value > currentMax * 0.92)
+            currentMax = System.Math.Max(value * 1.6, 10.0);
+        else if (value < currentMax * 0.15 && currentMax > 50.0)
+            currentMax = System.Math.Max(value * 4.0, 50.0);
+
+        int pos = (int)System.Math.Round((value / currentMax) * 1000.0);
+        slider.Value = System.Math.Clamp(pos, slider.MinValue, slider.MaxValue);
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _sliderSettleGuard.Dispose();
+        _stepperCommitTimer.Stop();
+        _stepperCommitTimer.Dispose();
+        base.OnClosed(e);
+    }
+}

@@ -1,0 +1,256 @@
+using System;
+using System.Collections.Generic;
+using FreeformBlend.Core.Draft;
+using FreeformBlend.Rhino.Geometry;
+using FreeformBlend.Rhino.Interaction;
+using FreeformBlend.Rhino.Persistence;
+using FreeformBlend.Rhino.Shared;
+using Rhino;
+using Rhino.Commands;
+using Rhino.DocObjects;
+using Rhino.Geometry;
+using Rhino.Input;
+using Rhino.Input.Custom;
+
+namespace FreeformBlend.Rhino.Commands;
+
+/// <summary>
+/// Creates an Alias 2026-style Multi-Surface Draft (FreeformDraft) from one or more picked
+/// surface edges, free curves, or Curves-on-Surface (COS), supporting G1 chains, G0 sharp-corner
+/// chains, and closed loops.
+/// </summary>
+public sealed class FreeformDraftCommand : Command
+{
+    public static FreeformDraftCommand? Instance { get; private set; }
+
+    private bool _chainEdges = true;
+    private bool _allowG0Corners = true;
+    private bool _autoCos = true;
+
+    public FreeformDraftCommand()
+    {
+        Instance = this;
+        DraftHistoryHandler.DraftCommandInstance = this;
+    }
+
+    public override string EnglishName => "FreeformDraft";
+
+    protected override bool ReplayHistory(ReplayHistoryData replay) =>
+        DraftHistoryHandler.TryReplayDraftHistory(replay);
+
+    protected override Result RunCommand(RhinoDoc doc, RunMode mode)
+    {
+        if (ViewportInputGuard.WasJustConfirmedByViewportKey())
+            return Result.Cancel;
+
+        ActiveSessionManager.CancelActiveSession();
+
+        List<BoundarySegmentRef> pickedSegments;
+        bool forcePickSupport;
+
+        using (var conduit = new MultiBoundaryPreviewConduit { Enabled = true })
+        {
+            try
+            {
+                if (!TryPickDraftInput(doc, conduit, out pickedSegments, out forcePickSupport))
+                    return Result.Cancel;
+
+                pickedSegments = CosSupportResolver.ResolveCosSupportsInteractive(
+                    doc,
+                    pickedSegments,
+                    "Draft Input",
+                    _autoCos,
+                    forcePickSupport,
+                    out int cosCount);
+
+                if (cosCount > 0)
+                    RhinoApp.WriteLine($"FreeformDraft: Detected {cosCount} Curve-on-Surface (COS) segment(s).");
+            }
+            finally
+            {
+                conduit.Enabled = false;
+                doc.Objects.UnselectAll();
+                doc.Views.Redraw();
+            }
+        }
+
+        if (!DraftChainResolver.TryResolve(doc, pickedSegments, out var resolved, out string? error) || resolved is null)
+        {
+            RhinoApp.WriteLine($"FreeformDraft: {error ?? "Unable to resolve input curve chain."}");
+            return Result.Failure;
+        }
+
+        var definition = new DraftDefinition
+        {
+            GroupFeatureId = Guid.NewGuid(),
+            InputSegments = pickedSegments,
+            IsClosedLoop = resolved.IsClosedLoop,
+            Parameters = new DraftParameters
+            {
+                Type = DraftType.Draft
+            }
+        };
+
+        FreeformBlendPlugin.Instance?.ApplyDraftUserPreferences(definition, resolved.AllHaveSupportSurface);
+        if (!resolved.AllHaveSupportSurface && definition.Parameters.Type == DraftType.Normal)
+            definition.Parameters = definition.Parameters with { Type = DraftType.Draft };
+
+        DraftEditSession.Start(
+            doc,
+            definition,
+            existingMemberIds: null,
+            allHaveSupportSurface: resolved.AllHaveSupportSurface);
+        return Result.Success;
+    }
+
+    private bool TryPickDraftInput(
+        RhinoDoc doc,
+        MultiBoundaryPreviewConduit conduit,
+        out List<BoundarySegmentRef> segments,
+        out bool forcePickSupport)
+    {
+        segments = new List<BoundarySegmentRef>();
+        forcePickSupport = false;
+        var seenKeys = new HashSet<(Guid, int)>();
+        double gapTol = System.Math.Max(doc.ModelAbsoluteTolerance * 20.0, 0.05);
+
+        while (true)
+        {
+            using var go = new GetObject();
+            go.SetCommandPrompt(segments.Count == 0
+                ? "Select edges or curves for Multi-Surface Draft"
+                : $"Select more edges or curves ({segments.Count} selected — Enter to continue)");
+            go.GeometryFilter = ObjectType.EdgeFilter | ObjectType.Curve;
+            go.SubObjectSelect = true;
+            go.EnablePreSelect(false, true);
+            go.DeselectAllBeforePostSelect = true;
+            go.AcceptNothing(segments.Count > 0);
+
+            var chainOpt = new OptionToggle(_chainEdges, "No", "Yes");
+            var g0Opt = new OptionToggle(_allowG0Corners, "No", "Yes");
+            var cosOpt = new OptionToggle(_autoCos, "No", "Yes");
+            int chainIdx = go.AddOptionToggle("ChainEdges", ref chainOpt);
+            int g0Idx = go.AddOptionToggle("AllowG0Corners", ref g0Opt);
+            int cosIdx = go.AddOptionToggle("AutoCOS", ref cosOpt);
+            int pickSupIdx = go.AddOption("PickSupport");
+            int clearIdx = segments.Count > 0 ? go.AddOption("Clear") : -1;
+
+            go.SetCustomGeometryFilter((rhObj, geom, ci) =>
+            {
+                if (!TryBuildSegmentRef(rhObj, geom, ci, out var seg))
+                    return false;
+                return !seenKeys.Contains((seg.ObjectId, seg.EdgeIndex));
+            });
+
+            GetResult res = _chainEdges && segments.Count == 0
+                ? go.Get()
+                : go.GetMultiple(1, 0);
+            if (res == GetResult.Option)
+            {
+                int idx = go.OptionIndex();
+                if (idx == chainIdx) _chainEdges = chainOpt.CurrentValue;
+                else if (idx == g0Idx) _allowG0Corners = g0Opt.CurrentValue;
+                else if (idx == cosIdx) _autoCos = cosOpt.CurrentValue;
+                else if (idx == pickSupIdx)
+                {
+                    forcePickSupport = true;
+                    RhinoApp.WriteLine("FreeformDraft: Will prompt to pick support surface after curve selection.");
+                }
+                else if (clearIdx >= 0 && idx == clearIdx)
+                {
+                    segments.Clear();
+                    seenKeys.Clear();
+                    conduit.SetActiveChain(doc, segments);
+                    doc.Views.Redraw();
+                }
+                continue;
+            }
+
+            if (res == GetResult.Nothing)
+                return segments.Count > 0;
+
+            if (res != GetResult.Object)
+                return false;
+
+            int beforeCount = segments.Count;
+            for (int i = 0; i < go.ObjectCount; i++)
+            {
+                var objRef = go.Object(i);
+                var rhObj = objRef.Object();
+                if (rhObj is null)
+                    continue;
+
+                if (!TryBuildSegmentRef(rhObj, objRef.Geometry(), objRef.GeometryComponentIndex, out var seed))
+                    continue;
+
+                if (_chainEdges)
+                {
+                    double angleTol = _allowG0Corners ? 180.0 : 18.0;
+                    var chained = BoundaryChainSampler.AutoChainTangentEdges(doc, seed, gapTol, angleToleranceDeg: angleTol);
+                    foreach (var s in chained)
+                    {
+                        if (seenKeys.Add((s.ObjectId, s.EdgeIndex)))
+                            segments.Add(s);
+                    }
+                }
+                else if (seenKeys.Add((seed.ObjectId, seed.EdgeIndex)))
+                {
+                    segments.Add(seed);
+                }
+            }
+
+            conduit.SetActiveChain(doc, segments);
+            doc.Objects.UnselectAll();
+            doc.Views.Redraw();
+
+            // When ChainEdges auto-chained 2+ segments, stay in the pick loop with yellow highlight visible
+            // so the user can inspect the chained selection and press Enter / Right-Click to confirm (or add/Clear).
+            if (_chainEdges && beforeCount == 0 && segments.Count > 1)
+            {
+                RhinoApp.WriteLine(
+                    $"FreeformDraft: Auto-chained {segments.Count} segment(s). Press Enter to accept, pick more to add, or use Clear.");
+                continue;
+            }
+
+            if (segments.Count > 0)
+                return true;
+        }
+    }
+
+    private static bool TryBuildSegmentRef(
+        RhinoObject? rhObj,
+        GeometryBase? geom,
+        ComponentIndex ci,
+        out BoundarySegmentRef seg)
+    {
+        seg = default;
+        if (rhObj is null || rhObj.Id == Guid.Empty)
+            return false;
+
+        if (geom is BrepEdge edge && edge.EdgeIndex >= 0)
+        {
+            int faceIdx = edge.AdjacentFaces().Length > 0 ? edge.AdjacentFaces()[0] : -1;
+            seg = new BoundarySegmentRef(rhObj.Id, edge.EdgeIndex, faceIdx);
+            return true;
+        }
+
+        if (ci.ComponentIndexType == ComponentIndexType.BrepEdge && ci.Index >= 0 && rhObj.Geometry is Brep brep)
+        {
+            if (ci.Index < brep.Edges.Count)
+            {
+                var e = brep.Edges[ci.Index];
+                int faceIdx = e.AdjacentFaces().Length > 0 ? e.AdjacentFaces()[0] : -1;
+                seg = new BoundarySegmentRef(rhObj.Id, ci.Index, faceIdx);
+                return true;
+            }
+        }
+
+        if (geom is Curve)
+        {
+            seg = new BoundarySegmentRef(rhObj.Id, -1, -1);
+            return true;
+        }
+
+        return false;
+    }
+}

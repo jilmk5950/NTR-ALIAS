@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
 using FreeformBlend.Core.Align;
+using FreeformBlend.Core.Draft;
 using FreeformBlend.Core.Extend;
 using FreeformBlend.Core.Fillet;
 using FreeformBlend.Core.Models;
@@ -46,6 +47,7 @@ public sealed class FreeformBlendPlugin : PlugIn
         BlendHistoryManager.RegisterHandler(new FilletHistoryHandler());
         BlendHistoryManager.RegisterHandler(new CurveFilletHistoryHandler());
         BlendHistoryManager.RegisterHandler(new SymmetricModelingHistoryHandler());
+        BlendHistoryManager.RegisterHandler(new DraftHistoryHandler());
         BlendHistoryManager.Start();
         return LoadReturnCode.Success;
     }
@@ -963,4 +965,112 @@ public sealed class FreeformBlendPlugin : PlugIn
         EdgeAlignMode.Perpendicular => EdgeAlignMode.Perpendicular,
         _ => EdgeAlignMode.Default
     };
+
+    /// <summary>
+    /// Applies persisted FreeformDraft user preferences to a newly created DraftDefinition,
+    /// clamping <see cref="DraftType"/> to <see cref="DraftType.Draft"/> when input curves lack support surfaces.
+    /// </summary>
+    public void ApplyDraftUserPreferences(DraftDefinition def, bool allHaveSupportSurface)
+    {
+        if (def is null)
+            return;
+
+        def.AutoUpdateHistory = Settings.GetBool("DraftPref.AutoUpdateHistory", def.AutoUpdateHistory);
+        def.ShowControlPolygon = Settings.GetBool("DraftPref.ShowControlPolygon", def.ShowControlPolygon);
+        def.ShowPullVector = Settings.GetBool("DraftPref.ShowPullVector", def.ShowPullVector);
+        def.DragUpdate = (DragUpdateMode)System.Math.Clamp(Settings.GetInteger("DraftPref.DragUpdate", (int)def.DragUpdate), 0, 2);
+        def.DragSensitivity = System.Math.Clamp(Settings.GetDouble("DraftPref.DragSensitivity", def.DragSensitivity), 0.0, 100.0);
+
+        if (!Settings.GetBool("DraftPref.HasSavedToolOptions", false))
+        {
+            if (!allHaveSupportSurface && def.Parameters.Type == DraftType.Normal)
+                def.Parameters = def.Parameters with { Type = DraftType.Draft };
+            return;
+        }
+
+        var p = def.Parameters;
+        var savedType = (DraftType)System.Math.Clamp(Settings.GetInteger("DraftPref.Type", (int)p.Type), 0, 1);
+        var effectiveType = allHaveSupportSurface ? savedType : DraftType.Draft;
+        var pullMode = (AlignVectorMode)System.Math.Clamp(Settings.GetInteger("DraftPref.PullMode", (int)p.PullVector.Mode), 0, 5);
+        if (pullMode == AlignVectorMode.Picked)
+            pullMode = AlignVectorMode.Z;
+
+        def.Parameters = p with
+        {
+            Type = effectiveType,
+            AngleMode = (DraftAngleMode)System.Math.Clamp(Settings.GetInteger("DraftPref.AngleMode", (int)p.AngleMode), 0, 1),
+            PullVector = p.PullVector with
+            {
+                Mode = pullMode,
+                RespectCPlane = Settings.GetBool("DraftPref.PullRespectCPlane", p.PullVector.RespectCPlane)
+            },
+            Length = System.Math.Max(1e-4, Settings.GetDouble("DraftPref.Length", p.Length)),
+            AngleDegrees = Settings.GetDouble("DraftPref.AngleDegrees", p.AngleDegrees),
+            DoubleSided = Settings.GetBool("DraftPref.DoubleSided", p.DoubleSided),
+            DoubleSidedSingleSurface = Settings.GetBool("DraftPref.DoubleSidedSingleSurface", p.DoubleSidedSingleSurface),
+            IntersectFlanges = Settings.GetBool("DraftPref.IntersectFlanges", p.IntersectFlanges),
+            OutputType = (BlendOutputType)System.Math.Clamp(Settings.GetInteger("DraftPref.OutputType", (int)p.OutputType), 0, 1),
+            BezierSurfaces = Settings.GetBool("DraftPref.BezierSurfaces", p.BezierSurfaces),
+            ExplicitControl = Settings.GetBool("DraftPref.ExplicitControl", p.ExplicitControl),
+            UDegree = System.Math.Clamp(Settings.GetInteger("DraftPref.UDegree", p.UDegree), 1, 9),
+            MaxSpans = System.Math.Clamp(Settings.GetInteger("DraftPref.MaxSpans", p.MaxSpans), 1, SingleSpanBlendSolver.MaxExplicitSpans)
+        };
+    }
+
+    /// <summary>
+    /// Persists only FreeformDraft Control Options preferences (used during Query Edit commit).
+    /// </summary>
+    public void SaveDraftControlOptionsPreferences(DraftDefinition def)
+    {
+        if (def is null)
+            return;
+
+        Settings.SetBool("DraftPref.AutoUpdateHistory", def.AutoUpdateHistory);
+        Settings.SetBool("DraftPref.ShowControlPolygon", def.ShowControlPolygon);
+        Settings.SetBool("DraftPref.ShowPullVector", def.ShowPullVector);
+        Settings.SetInteger("DraftPref.DragUpdate", (int)def.DragUpdate);
+        Settings.SetDouble("DraftPref.DragSensitivity", System.Math.Clamp(def.DragSensitivity, 0.0, 100.0));
+    }
+
+    /// <summary>
+    /// Saves reusable FreeformDraft tool options and Control Options preferences across sessions.
+    /// </summary>
+    public void SaveDraftUserPreferences(
+        DraftDefinition def,
+        bool markToolOptionsSaved = true,
+        bool allHaveSupportSurface = true)
+    {
+        if (def is null)
+            return;
+
+        Settings.SetBool("DraftPref.HasSavedToolOptions", markToolOptionsSaved);
+        SaveDraftControlOptionsPreferences(def);
+
+        var p = def.Parameters;
+        if (allHaveSupportSurface)
+            Settings.SetInteger("DraftPref.Type", (int)p.Type);
+        Settings.SetInteger("DraftPref.AngleMode", (int)p.AngleMode);
+        if (p.PullVector.Mode != AlignVectorMode.Picked)
+            Settings.SetInteger("DraftPref.PullMode", (int)p.PullVector.Mode);
+        Settings.SetBool("DraftPref.PullRespectCPlane", p.PullVector.RespectCPlane);
+        Settings.SetDouble("DraftPref.Length", p.EffectiveLength);
+        Settings.SetDouble("DraftPref.AngleDegrees", p.EffectiveAngleDegrees);
+        Settings.SetBool("DraftPref.DoubleSided", p.DoubleSided);
+        Settings.SetBool("DraftPref.DoubleSidedSingleSurface", p.DoubleSidedSingleSurface);
+        Settings.SetBool("DraftPref.IntersectFlanges", p.IntersectFlanges);
+        Settings.SetInteger("DraftPref.OutputType", (int)p.OutputType);
+        Settings.SetBool("DraftPref.BezierSurfaces", p.BezierSurfaces);
+        Settings.SetBool("DraftPref.ExplicitControl", p.ExplicitControl);
+        Settings.SetInteger("DraftPref.UDegree", p.EffectiveUDegree);
+        Settings.SetInteger("DraftPref.MaxSpans", p.EffectiveMaxSpans);
+    }
+
+    /// <summary>
+    /// Resets FreeformDraft tool options preferences back to factory defaults.
+    /// </summary>
+    public void ResetDraftUserPreferences()
+    {
+        var defaults = new DraftDefinition();
+        SaveDraftUserPreferences(defaults, markToolOptionsSaved: false, allHaveSupportSurface: true);
+    }
 }

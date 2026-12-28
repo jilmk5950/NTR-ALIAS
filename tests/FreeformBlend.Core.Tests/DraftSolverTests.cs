@@ -1,0 +1,615 @@
+using System;
+using System.Collections.Generic;
+using FreeformBlend.Core.Align;
+using FreeformBlend.Core.Draft;
+using FreeformBlend.Core.Math;
+using FreeformBlend.Core.Models;
+using Xunit;
+
+namespace FreeformBlend.Core.Tests;
+
+public class DraftSolverTests
+{
+    private static EdgeSample[] CreateLineSamples(
+        Vec3 start,
+        Vec3 end,
+        Vec3 surfaceNormal,
+        int count = 33,
+        bool hasSurface = true)
+    {
+        var samples = new EdgeSample[count];
+        Vec3 tangent = (end - start).UnitizeOrDefault(Vec3.XAxis);
+        Vec3 unitNormal = surfaceNormal.UnitizeOrDefault(Vec3.ZAxis);
+        Vec3 cross = Vec3.Cross(tangent, unitNormal).UnitizeOrDefault(Vec3.YAxis);
+
+        for (int i = 0; i < count; i++)
+        {
+            double u = (double)i / (count - 1);
+            Vec3 pos = Vec3.Lerp(start, end, u);
+            samples[i] = new EdgeSample(
+                NormalizedU: u,
+                Position: pos,
+                EdgeTangent: tangent,
+                CrossTangent: cross,
+                SurfaceNormal: unitNormal,
+                KappaEE: 0.0,
+                KappaEC: 0.0,
+                KappaCC: 0.0,
+                HasSurface: hasSurface);
+        }
+
+        return samples;
+    }
+
+    private static EdgeSample[] CreateClosedCircleSamples(double radius = 10.0, int count = 49)
+    {
+        var samples = new EdgeSample[count];
+        for (int i = 0; i < count; i++)
+        {
+            double u = (double)i / (count - 1);
+            double phi = u * 2.0 * System.Math.PI;
+            Vec3 pos = new(radius * System.Math.Cos(phi), radius * System.Math.Sin(phi), 0.0);
+            Vec3 tangent = new(-System.Math.Sin(phi), System.Math.Cos(phi), 0.0);
+            Vec3 normal = Vec3.ZAxis;
+            Vec3 cross = Vec3.Cross(tangent, normal).UnitizeOrDefault(Vec3.XAxis);
+
+            samples[i] = new EdgeSample(
+                NormalizedU: u,
+                Position: pos,
+                EdgeTangent: tangent,
+                CrossTangent: cross,
+                SurfaceNormal: normal,
+                KappaEE: 0.0,
+                KappaEC: 0.0,
+                KappaCC: 0.0,
+                HasSurface: true);
+        }
+
+        return samples;
+    }
+
+    private static void AssertAllNonRational(DraftSolveResult result)
+    {
+        Assert.NotEmpty(result.Patches);
+        foreach (var patch in result.Patches)
+        {
+            Assert.Null(patch.Surface.Weights);
+            Assert.False(patch.Surface.IsRational);
+        }
+    }
+
+    [Fact]
+    public void NormalMode_ZeroAndNinetyDegrees_MatchesNormalAndCrossDirections()
+    {
+        var samples = CreateLineSamples(Vec3.Zero, new Vec3(20.0, 0.0, 0.0), Vec3.ZAxis);
+        var input = new DraftSubChainInput
+        {
+            Samples = samples,
+            HasSupportSurface = true,
+            SubChainIndex = 0
+        };
+
+        // 0 degrees: extrudes straight along +Z (surface normal).
+        var res0 = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            Type = DraftType.Normal,
+            Length = 5.0,
+            AngleDegrees = 0.0
+        });
+        AssertAllNonRational(res0);
+        Assert.Single(res0.Patches);
+
+        BSplineBasis.EvaluateSurface(res0.Patches[0].Surface, 0.5, 1.0, out Vec3 p0, out _, out _, out _, out _, out _);
+        Assert.InRange(Vec3.Distance(p0, new Vec3(10.0, 0.0, 5.0)), 0.0, 1e-6);
+
+        // 90 degrees: extrudes along t x n = X x Z = -Y.
+        var res90 = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            Type = DraftType.Normal,
+            Length = 5.0,
+            AngleDegrees = 90.0
+        });
+        AssertAllNonRational(res90);
+
+        BSplineBasis.EvaluateSurface(res90.Patches[0].Surface, 0.5, 1.0, out Vec3 p90, out _, out _, out _, out _, out _);
+        Assert.InRange(Vec3.Distance(p90, new Vec3(10.0, -5.0, 0.0)), 0.0, 1e-6);
+    }
+
+    [Fact]
+    public void DraftMode_PlanarCurve_AchievesExactDraftAngle()
+    {
+        var samples = CreateLineSamples(Vec3.Zero, new Vec3(20.0, 0.0, 0.0), Vec3.ZAxis, hasSurface: false);
+        var input = new DraftSubChainInput { Samples = samples, SubChainIndex = 0 };
+
+        double angleDeg = 12.0;
+        double expectedSin = System.Math.Sin(angleDeg * System.Math.PI / 180.0);
+
+        var res = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            Type = DraftType.Draft,
+            AngleMode = DraftAngleMode.TrueMoldDraft,
+            PullVector = new AlignVectorSpec(AlignVectorMode.Z),
+            Length = 10.0,
+            AngleDegrees = angleDeg
+        });
+
+        AssertAllNonRational(res);
+        Assert.False(res.HasSteepSlopeWarning);
+
+        BSplineBasis.EvaluateSurface(res.Patches[0].Surface, 0.5, 0.5, out _, out Vec3 su, out Vec3 sv, out _, out _, out _);
+        Vec3 ns = Vec3.Cross(su, sv).UnitizeOrDefault(Vec3.Zero);
+        double dot = System.Math.Abs(Vec3.Dot(ns, Vec3.ZAxis));
+        Assert.InRange(System.Math.Abs(dot - expectedSin), 0.0, 1e-6);
+    }
+
+    [Fact]
+    public void DraftMode_3DSlopedCurve_TrueMoldDraftMatchesExactSinTheta_VectorTiltDiffers()
+    {
+        // 3D sloped curve: z = 0.4 * x (slope ~21.8 degrees).
+        var samples = CreateLineSamples(
+            new Vec3(0.0, 0.0, 0.0),
+            new Vec3(20.0, 0.0, 8.0),
+            Vec3.ZAxis,
+            count: 33,
+            hasSurface: false);
+        var input = new DraftSubChainInput { Samples = samples, SubChainIndex = 0 };
+
+        double angleDeg = 20.0;
+        double expectedSin = System.Math.Sin(angleDeg * System.Math.PI / 180.0);
+
+        var trueRes = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            Type = DraftType.Draft,
+            AngleMode = DraftAngleMode.TrueMoldDraft,
+            PullVector = new AlignVectorSpec(AlignVectorMode.Z),
+            Length = 10.0,
+            AngleDegrees = angleDeg
+        });
+        AssertAllNonRational(trueRes);
+        Assert.False(trueRes.HasSteepSlopeWarning);
+
+        foreach (double u in new[] { 0.1, 0.35, 0.5, 0.75, 0.9 })
+        {
+            BSplineBasis.EvaluateSurface(trueRes.Patches[0].Surface, u, 0.5, out _, out Vec3 su, out Vec3 sv, out _, out _, out _);
+            Vec3 ns = Vec3.Cross(su, sv).UnitizeOrDefault(Vec3.Zero);
+            double dot = System.Math.Abs(Vec3.Dot(ns, Vec3.ZAxis));
+            Assert.InRange(System.Math.Abs(dot - expectedSin), 0.0, 1e-3);
+        }
+
+        // VectorTilt on the same 3D sloped curve produces a noticeably different |n_s . p_e|.
+        var tiltRes = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            Type = DraftType.Draft,
+            AngleMode = DraftAngleMode.VectorTilt,
+            PullVector = new AlignVectorSpec(AlignVectorMode.Z),
+            Length = 10.0,
+            AngleDegrees = angleDeg
+        });
+        AssertAllNonRational(tiltRes);
+
+        BSplineBasis.EvaluateSurface(tiltRes.Patches[0].Surface, 0.5, 0.5, out _, out Vec3 suT, out Vec3 svT, out _, out _, out _);
+        Vec3 nsT = Vec3.Cross(suT, svT).UnitizeOrDefault(Vec3.Zero);
+        double dotTilt = System.Math.Abs(Vec3.Dot(nsT, Vec3.ZAxis));
+        Assert.True(System.Math.Abs(dotTilt - expectedSin) > 1e-3,
+            $"Expected VectorTilt |n_s . p_e| ({dotTilt:F6}) to differ from sin({angleDeg} deg) ({expectedSin:F6}) on 3D sloped curve.");
+    }
+
+    [Fact]
+    public void DraftMode_SteepSlopeCurve_TriggersSteepSlopeWarning()
+    {
+        // Curve nearly parallel to Z pull axis: sinAlpha = sin(5 deg) ~ 0.087 < sin(15 deg) ~ 0.259.
+        var samples = CreateLineSamples(
+            new Vec3(0.0, 0.0, 0.0),
+            new Vec3(1.0, 0.0, 12.0),
+            Vec3.ZAxis,
+            hasSurface: false);
+        var input = new DraftSubChainInput { Samples = samples, SubChainIndex = 0 };
+
+        var res = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            Type = DraftType.Draft,
+            AngleMode = DraftAngleMode.TrueMoldDraft,
+            PullVector = new AlignVectorSpec(AlignVectorMode.Z),
+            Length = 5.0,
+            AngleDegrees = 15.0
+        });
+
+        AssertAllNonRational(res);
+        Assert.True(res.HasSteepSlopeWarning);
+        Assert.True(res.Patches[0].HasSteepSlopeWarning);
+    }
+
+    [Fact]
+    public void ExactCurveLocking_LocksRow0ControlPointsAndAchievesSubNanometerG0()
+    {
+        int degree = 3;
+        int spans = 2;
+        double[] knots = BSplineBasis.CreateClampedUniformKnots(degree, spans);
+        var exactCps = new Vec3[]
+        {
+            new(0.0, 0.0, 0.0),
+            new(4.0, 2.5, 0.5),
+            new(9.0, 4.0, 1.2),
+            new(15.0, 2.0, 1.8),
+            new(20.0, 0.0, 2.0)
+        };
+        var curveData = new BSplineCurveData
+        {
+            Degree = degree,
+            Knots = knots,
+            ControlPoints = exactCps,
+            Weights = null
+        };
+
+        int nSamples = 33;
+        var samples = new EdgeSample[nSamples];
+        for (int i = 0; i < nSamples; i++)
+        {
+            double u = (double)i / (nSamples - 1);
+            BSplineBasis.EvaluateCurve(curveData, u, out Vec3 p, out Vec3 d1, out _, out _);
+            Vec3 t = d1.UnitizeOrDefault(Vec3.XAxis);
+            samples[i] = new EdgeSample(
+                NormalizedU: u,
+                Position: p,
+                EdgeTangent: t,
+                CrossTangent: Vec3.Cross(t, Vec3.ZAxis).UnitizeOrDefault(Vec3.YAxis),
+                SurfaceNormal: Vec3.ZAxis,
+                KappaEE: 0.0,
+                KappaEC: 0.0,
+                KappaCC: 0.0,
+                HasSurface: false);
+        }
+
+        var input = new DraftSubChainInput
+        {
+            Samples = samples,
+            ExactCurve = new ExactBoundaryCurve
+            {
+                Degree = degree,
+                Spans = spans,
+                IsUniform = true,
+                ControlPoints = exactCps
+            },
+            SubChainIndex = 0
+        };
+
+        var res = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            ExplicitControl = false,
+            Length = 8.0,
+            AngleDegrees = 5.0
+        });
+
+        AssertAllNonRational(res);
+        var surf = res.Patches[0].Surface;
+        Assert.Equal(degree, surf.UDegree);
+        Assert.Equal(exactCps.Length, surf.UCount);
+        for (int i = 0; i < exactCps.Length; i++)
+            Assert.Equal(exactCps[i], surf.ControlPoints[i, 0]);
+
+        Assert.InRange(res.MaxBaseG0Error, 0.0, 1e-9);
+    }
+
+    [Fact]
+    public void DoubleSided_SeparateAndSingleSurface_ZeroAndAngled()
+    {
+        var samples = CreateLineSamples(Vec3.Zero, new Vec3(10.0, 0.0, 0.0), Vec3.ZAxis, hasSurface: false);
+        var input = new DraftSubChainInput { Samples = samples, SubChainIndex = 0 };
+
+        // 1. Separate surfaces — strictly collinear opposite sides (zero V-kink across base curve)
+        var sep = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            DoubleSided = true,
+            DoubleSidedSingleSurface = false,
+            Length = 6.0,
+            AngleDegrees = 8.0
+        });
+        AssertAllNonRational(sep);
+        Assert.Equal(2, sep.Patches.Count);
+        Assert.False(sep.Patches[0].IsSecondSide);
+        Assert.True(sep.Patches[1].IsSecondSide);
+        BSplineBasis.EvaluateSurface(sep.Patches[0].Surface, 0.5, 0.5, out _, out _, out Vec3 svPos, out _, out _, out _);
+        BSplineBasis.EvaluateSurface(sep.Patches[1].Surface, 0.5, 0.5, out _, out _, out Vec3 svNeg, out _, out _, out _);
+        Assert.InRange(Vec3.Dot(svPos.UnitizeOrDefault(Vec3.ZAxis), svNeg.UnitizeOrDefault(Vec3.ZAxis)), -1.0, -0.999999);
+
+        // 2. Single surface at 0 degrees: VDegree=1, VSpans=1, VCount=2
+        var single0 = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            DoubleSided = true,
+            DoubleSidedSingleSurface = true,
+            Length = 6.0,
+            AngleDegrees = 0.0
+        });
+        AssertAllNonRational(single0);
+        Assert.Single(single0.Patches);
+        var s0 = single0.Patches[0].Surface;
+        Assert.Equal(1, s0.VDegree);
+        Assert.Equal(1, s0.VSpans);
+        Assert.Equal(2, s0.VCount);
+        Assert.Equal(new[] { 0.0, 0.0, 1.0, 1.0 }, s0.VKnots);
+        Assert.InRange(single0.MaxBaseG0Error, 0.0, 1e-9);
+
+        // 3. Single surface at 10 degrees: strictly collinear VDegree=1, VSpans=1, VCount=2 passing through base at v=0.5
+        var singleAngled = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            DoubleSided = true,
+            DoubleSidedSingleSurface = true,
+            Length = 6.0,
+            AngleDegrees = 10.0
+        });
+        AssertAllNonRational(singleAngled);
+        Assert.Single(singleAngled.Patches);
+        var sA = singleAngled.Patches[0].Surface;
+        Assert.Equal(1, sA.VDegree);
+        Assert.Equal(1, sA.VSpans);
+        Assert.Equal(2, sA.VCount);
+        Assert.Equal(new[] { 0.0, 0.0, 1.0, 1.0 }, sA.VKnots);
+        Assert.InRange(singleAngled.MaxBaseG0Error, 0.0, 1e-9);
+    }
+
+    [Fact]
+    public void TrueMoldDraft_3DCurvedSlopingWave_MaintainsConstantDraftAngleAcrossAllV()
+    {
+        // 3D curved wave sloping in Z and curving in XY:
+        // Verify TrueMoldDraft develops zero twist / zero undercut at v = 0, 0.5, 1.0!
+        int n = 49;
+        var samples = new EdgeSample[n];
+        for (int i = 0; i < n; i++)
+        {
+            double u = (double)i / (n - 1);
+            double x = 20.0 * u;
+            double y = 3.0 * System.Math.Sin(System.Math.PI * u);
+            double z = 4.0 * System.Math.Sin(System.Math.PI * u); // slopes up then down in Z
+            double dx = 20.0;
+            double dy = 3.0 * System.Math.PI * System.Math.Cos(System.Math.PI * u);
+            double dz = 4.0 * System.Math.PI * System.Math.Cos(System.Math.PI * u);
+            Vec3 t = new Vec3(dx, dy, dz).UnitizeOrDefault(Vec3.XAxis);
+            samples[i] = new EdgeSample(
+                NormalizedU: u,
+                Position: new Vec3(x, y, z),
+                EdgeTangent: t,
+                CrossTangent: Vec3.Cross(t, Vec3.ZAxis).UnitizeOrDefault(Vec3.YAxis),
+                SurfaceNormal: Vec3.ZAxis,
+                KappaEE: 0.0,
+                KappaEC: 0.0,
+                KappaCC: 0.0,
+                HasSurface: false);
+        }
+
+        double angleDeg = 5.0;
+        double expectedSin = System.Math.Sin(angleDeg * System.Math.PI / 180.0);
+        var res = DraftSurfaceSolver.Solve(
+            new DraftSubChainInput { Samples = samples, SubChainIndex = 0 },
+            new DraftParameters
+            {
+                Type = DraftType.Draft,
+                AngleMode = DraftAngleMode.TrueMoldDraft,
+                PullVector = new AlignVectorSpec(AlignVectorMode.Z),
+                Length = 15.0,
+                AngleDegrees = angleDeg
+            });
+
+        AssertAllNonRational(res);
+        Assert.False(res.HasSteepSlopeWarning);
+        var surf = res.Patches[0].Surface;
+
+        foreach (double v in new[] { 0.0, 0.5, 1.0 })
+        {
+            for (int k = 1; k <= 7; k++)
+            {
+                double u = k / 8.0;
+                BSplineBasis.EvaluateSurface(surf, u, v, out _, out Vec3 su, out Vec3 sv, out _, out _, out _);
+                Vec3 ns = Vec3.Cross(su, sv).UnitizeOrDefault(Vec3.Zero);
+                double dot = System.Math.Abs(Vec3.Dot(ns, Vec3.ZAxis));
+                Assert.InRange(System.Math.Abs(dot - expectedSin), 0.0, 2e-3);
+            }
+        }
+    }
+
+    [Fact]
+    public void AngleBounds_VectorTiltAllows90_TrueMoldDraftClamps89()
+    {
+        var pTrue = new DraftParameters { Type = DraftType.Draft, AngleMode = DraftAngleMode.TrueMoldDraft, AngleDegrees = 90.0 };
+        var pTilt = new DraftParameters { Type = DraftType.Draft, AngleMode = DraftAngleMode.VectorTilt, AngleDegrees = 90.0 };
+        var pNorm = new DraftParameters { Type = DraftType.Normal, AngleDegrees = 180.0 };
+
+        Assert.Equal(89.0, pTrue.MaxAngleDegrees);
+        Assert.Equal(89.0, pTrue.EffectiveAngleDegrees);
+        Assert.Equal(90.0, pTilt.MaxAngleDegrees);
+        Assert.Equal(90.0, pTilt.EffectiveAngleDegrees);
+        Assert.Equal(180.0, pNorm.MaxAngleDegrees);
+        Assert.Equal(180.0, pNorm.EffectiveAngleDegrees);
+    }
+
+    [Fact]
+    public void MultipleSurfaces_AtomicSegments_PreserveStraightLineDegree1AndExactG0()
+    {
+        var lineAtom = new DraftSubChainInput
+        {
+            Samples = CreateLineSamples(Vec3.Zero, new Vec3(10.0, 0.0, 0.0), Vec3.ZAxis, count: 9),
+            ExactDraftCurve = new DraftExactCurve
+            {
+                Degree = 1,
+                Knots = new[] { 0.0, 0.0, 1.0, 1.0 },
+                ControlPoints = new[] { Vec3.Zero, new Vec3(10.0, 0.0, 0.0) }
+            },
+            SubChainIndex = 0
+        };
+
+        var cubicCps = new Vec3[]
+        {
+            new(10.0, 0.0, 0.0),
+            new(14.0, 0.0, 0.0),
+            new(18.0, 4.0, 0.0),
+            new(20.0, 8.0, 0.0)
+        };
+        double[] cubicKnots = BSplineBasis.CreateClampedUniformKnots(3, 1);
+        var cubicCurve = new BSplineCurveData { Degree = 3, Knots = cubicKnots, ControlPoints = cubicCps, Weights = null };
+        var cubicSamples = new EdgeSample[25];
+        for (int i = 0; i < 25; i++)
+        {
+            double u = i / 24.0;
+            BSplineBasis.EvaluateCurve(cubicCurve, u, out Vec3 p, out Vec3 d1, out _, out _);
+            Vec3 t = d1.UnitizeOrDefault(Vec3.XAxis);
+            cubicSamples[i] = new EdgeSample(u, p, t, Vec3.Cross(t, Vec3.ZAxis).UnitizeOrDefault(Vec3.YAxis), Vec3.ZAxis, 0, 0, 0, false);
+        }
+        var cubicAtom = new DraftSubChainInput
+        {
+            Samples = cubicSamples,
+            ExactDraftCurve = new DraftExactCurve { Degree = 3, Knots = cubicKnots, ControlPoints = cubicCps },
+            SubChainIndex = 0
+        };
+
+        var combined = new DraftSubChainInput
+        {
+            Samples = lineAtom.Samples,
+            AtomicSegments = new[] { lineAtom, cubicAtom },
+            SubChainIndex = 0
+        };
+
+        var res = DraftSurfaceSolver.Solve(combined, new DraftParameters
+        {
+            OutputType = BlendOutputType.MultipleSurfaces,
+            Length = 8.0,
+            AngleDegrees = 5.0
+        });
+
+        AssertAllNonRational(res);
+        Assert.Equal(2, res.Patches.Count);
+        Assert.Equal(1, res.Patches[0].Surface.UDegree);
+        Assert.Equal(1, res.Patches[0].Surface.USpans);
+        Assert.Equal(3, res.Patches[1].Surface.UDegree);
+        Assert.Equal(1, res.Patches[1].Surface.USpans);
+        Assert.InRange(res.MaxBaseG0Error, 0.0, 1e-9);
+    }
+
+    [Fact]
+    public void ClosedCircle_AdaptiveNonRationalFit_AchievesTightG0()
+    {
+        int n = 65;
+        double r = 20.0;
+        var samples = new EdgeSample[n];
+        for (int i = 0; i < n; i++)
+        {
+            double u = (double)i / (n - 1);
+            double ang = 2.0 * System.Math.PI * u;
+            var pos = new Vec3(r * System.Math.Cos(ang), r * System.Math.Sin(ang), 0.0);
+            var tan = new Vec3(-System.Math.Sin(ang), System.Math.Cos(ang), 0.0);
+            samples[i] = new EdgeSample(u, pos, tan, Vec3.Cross(tan, Vec3.ZAxis), Vec3.ZAxis, 0, 0, 0, false);
+        }
+
+        var res = DraftSurfaceSolver.Solve(
+            new DraftSubChainInput { Samples = samples, IsClosedLoop = true, SubChainIndex = 0 },
+            new DraftParameters { Length = 10.0, AngleDegrees = 5.0 },
+            positionTolerance: 1e-3);
+
+        AssertAllNonRational(res);
+        Assert.Single(res.Patches);
+        Assert.InRange(res.MaxBaseG0Error, 0.0, 1e-3);
+    }
+
+    [Fact]
+    public void ExplicitControl_RespectsUDegreeAndMaxSpans()
+    {
+        var samples = CreateLineSamples(Vec3.Zero, new Vec3(20.0, 0.0, 0.0), Vec3.ZAxis, count: 41);
+        var input = new DraftSubChainInput { Samples = samples, SubChainIndex = 0 };
+
+        var res = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            ExplicitControl = true,
+            UDegree = 5,
+            MaxSpans = 3,
+            Length = 10.0,
+            AngleDegrees = 5.0
+        });
+
+        AssertAllNonRational(res);
+        Assert.Equal(5, res.MaxUDegree);
+        Assert.Equal(3, res.MaxUSpans);
+        Assert.Equal(5, res.Patches[0].Surface.UDegree);
+        Assert.Equal(3, res.Patches[0].Surface.USpans);
+    }
+
+    [Fact]
+    public void MultipleSurfaces_WithSegmentBreaksAndBezierSplit_ProducesLosslessSingleSpanPatches()
+    {
+        var samples = CreateLineSamples(Vec3.Zero, new Vec3(30.0, 0.0, 0.0), Vec3.ZAxis, count: 49);
+        var input = new DraftSubChainInput
+        {
+            Samples = samples,
+            SegmentBreakFractions = new[] { 0.5 },
+            SubChainIndex = 0
+        };
+
+        var singleRes = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            ExplicitControl = true,
+            UDegree = 3,
+            MaxSpans = 4,
+            OutputType = BlendOutputType.SingleSurface,
+            Length = 10.0,
+            AngleDegrees = 6.0
+        });
+
+        var multiBezierRes = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            ExplicitControl = true,
+            UDegree = 3,
+            MaxSpans = 4,
+            OutputType = BlendOutputType.MultipleSurfaces,
+            BezierSurfaces = true,
+            Length = 10.0,
+            AngleDegrees = 6.0
+        });
+
+        AssertAllNonRational(multiBezierRes);
+        Assert.Equal(4, multiBezierRes.Patches.Count);
+        foreach (var patch in multiBezierRes.Patches)
+        {
+            Assert.Equal(1, patch.Surface.USpans);
+            Assert.True(patch.Surface.IsSingleSpan);
+        }
+
+        // Verify geometric equivalence at the midpoint of the first span (u = 0.125 on original == u = 0.5 on patch 0).
+        BSplineBasis.EvaluateSurface(singleRes.Patches[0].Surface, 0.125, 0.7, out Vec3 pOrig, out _, out _, out _, out _, out _);
+        BSplineBasis.EvaluateSurface(multiBezierRes.Patches[0].Surface, 0.5, 0.7, out Vec3 pBez, out _, out _, out _, out _, out _);
+        Assert.InRange(Vec3.Distance(pOrig, pBez), 0.0, 1e-8);
+    }
+
+    [Fact]
+    public void ClosedLoop_MaintainsSeamlessC2ContinuityAcrossSeam()
+    {
+        var samples = CreateClosedCircleSamples(radius: 10.0, count: 65);
+        var input = new DraftSubChainInput
+        {
+            Samples = samples,
+            IsClosedLoop = true,
+            HasSupportSurface = true,
+            SubChainIndex = 0
+        };
+
+        var res = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            Type = DraftType.Draft,
+            PullVector = new AlignVectorSpec(AlignVectorMode.Z),
+            Length = 8.0,
+            AngleDegrees = 7.0,
+            ExplicitControl = true,
+            UDegree = 3,
+            MaxSpans = 8
+        });
+
+        AssertAllNonRational(res);
+        var surf = res.Patches[0].Surface;
+
+        foreach (double v in new[] { 0.0, 0.5, 1.0 })
+        {
+            BSplineBasis.EvaluateSurface(surf, 0.0, v, out Vec3 p0, out Vec3 su0, out _, out Vec3 suu0, out _, out _);
+            BSplineBasis.EvaluateSurface(surf, 1.0, v, out Vec3 p1, out Vec3 su1, out _, out Vec3 suu1, out _, out _);
+
+            Assert.InRange(Vec3.Distance(p0, p1), 0.0, 1e-9);
+            Assert.InRange(Vec3.Distance(su0, su1), 0.0, 1e-8);
+            Assert.InRange(Vec3.Distance(suu0, suu1), 0.0, 1e-7);
+        }
+    }
+}

@@ -1,0 +1,85 @@
+# FreeformDraft（多面拔模曲面）需求与演进路线图
+
+> **文档状态**：Phase 1 开发中（Core MVP + G0 尖角链与基础 `Intersect Flanges` 落地）  
+> **参考规范**：Autodesk Alias 2026 — Surfaces > Draft Surfaces > Multi-Surface Draft（`GUID-EAA705FC-F5B8-444C-A54D-EEDB027D64E5`）
+
+---
+
+## 1. 产品定位与已确认设计决策
+
+`FreeformDraft` 面向 A 级曲面建模中的**多面拔模（Multi-Surface Draft）与法兰延展（Flange）**场景，沿指定拔模方向（Pull Vector）与拔模角（Draft Angle）从曲面边缘或曲线链生成高质量、纯非有理 B 样条拔模曲面，并与本插件既有 `FreeformBlend` / `FreeformFillet` 体系共享统一的交互、预览与历史持久化体验。
+
+以下为用户已明确确认的核心设计决策（全阶段遵循，未经确认不得变更）：
+
+1. **命令入口与多面输出模型（Option A）**：
+   - 命令名：`FreeformDraft`（创建）与 `FreeformDraftEdit`（查询编辑），工具栏入口为 `Draft`。
+   - 多面输出采用**独立曲面 + 自动 Rhino Group（Option A）**：每条输入边/子段生成独立的单面 Brep，输出时自动归入同一个 Rhino Group，并在各成员对象的 `UserDictionary` 中写入共享的 `GroupFeatureId` 与 `MemberObjectIds` 列表，以支持点击任意成员触发统一的 Query Edit 与联动 History 重放。
+2. **拔模模式切换开关（`Draft` Mode Toggle）**：
+   - 面板提供 `True Mold Draft`（**默认**，真实模具脱模角：拔模方向在每点沿法向/切向投影严格满足相对脱模矢量的真拔模角）与 `Vector Tilt`（矢量倾角模式：直接按指定角度绕边切矢偏转拔模矢量）两种模式一键切换。
+3. **Phase 1 纳入 G0 尖角链与基础 `Intersect Flanges`**：
+   - 输入链支持含 G0 尖角的连续边链；在开启 `Intersect Flanges` 时，Phase 1 即提供相邻拔模面在 G0 角点处的线性延展、面面求交与自动裁剪（`DraftCornerIntersector`），求交失败或退化时安全回退保留未延展原面。
+4. **纯非有理表达与精简工作流**：
+   - 全部输出曲面统一为**纯非有理多项式 B 样条（Non-Rational B-Spline，所有控制点权重为 `1.0`）**。
+   - **明确不引入** `Auto Update`、`Next`、`Create Metadata` 等冗余开关/按钮。
+   - 历史记录采用 **Scheme A `Create History`**（轻量、确定性的单向父子关联与 Query Edit 持久化，不引入额外元数据节点）。
+
+---
+
+## 2. 分阶段路线图
+
+### 2.1 Phase 1 [当前阶段 — Core MVP + G0 角点与 `Intersect Flanges`]
+- **核心目标**：打通 `FreeformDraft` / `FreeformDraftEdit` 从拾取、求解、实时多面预览到提交成组与 History 重放的完整闭环。
+- **核心能力**：
+  1. **纯 C# 核心求解引擎（`src/FreeformBlend.Core/Draft/`）**：
+     - 拔模方向与角度求解：支持 `True Mold Draft`（默认）与 `Vector Tilt` 双模式；支持轴向预设（`X / Y / Z` / 视图 / 拾取矢量）与反向翻转（Flip）。
+     - 断面与曲面构造：按目标 `Length` 与 `Draft Angle` 生成纯非有理 B 样条拔模曲面，支持 U/V 阶数与跨数控制（Explicit Control）。
+     - 链拓扑识别：自动识别输入边链中的 G1 光滑连续段与 G0 尖角节点，输出角点配对信息供 `Intersect Flanges` 使用。
+  2. **Rhino 几何与角点求交（`src/FreeformBlend.Rhino/Geometry/` & `Shared/`）**：
+     - `DraftCornerIntersector`：针对相邻拔模面在 G0 角点处沿 U 向线性延展（有界延展长度）、执行 `SurfaceSurface` 求交、选取最接近角点的交线并调用 `BrepFace.Split` 保留主体侧，退化/无交时安全回退并统计回退计数。
+     - `MultiLivePreviewHelper`：支持多面 Brep 的零 Undo 栈污染实时预览，原地替换既有预览对象并增删差额，全程保留与继承 `VisualAnalysisMode`（Zebra / EMap / 曲率分析等）。
+  3. **持久化、History 与交互（`src/FreeformBlend.Rhino/Persistence/`、`UI/`、`Interaction/`、`Commands/`）**：
+     - 共享 `GroupFeatureId` + `MemberObjectIds` 的多面序列化与 Scheme A `Create History` 重放。
+     - 面板参数同步、3D 拔模矢量与长度/角度视口手柄交互、单步 Undo 提交与 `FreeformDraftEdit` 二次编辑。
+- **验收标准**：
+  - 核心求解器单测全量通过，生成曲面全部为纯非有理 B 样条（权重恒为 `1.0`）。
+  - `True Mold Draft` 与 `Vector Tilt` 在平面边、空间曲线边及曲率变化曲面边上角度误差达标。
+  - G0 尖角链开启 `Intersect Flanges` 后生成干净闭合角点；退化角点安全回退不崩溃。
+  - 实时预览零 Undo 污染，Zebra/EMap 分析模式跨参数拖动与提交后无缝保留。
+  - `FreeformDraftEdit` 选中组内任意成员均可完整恢复全部参数与整组对象。
+
+### 2.2 Phase 2 [中阶增强 — Crown + Trim Convert + 多站可变拔模]
+- **核心目标**：补齐 Alias Multi-Surface Draft 的造型微调与变角度拔模能力。
+- **核心能力**：
+  1. **Crown（拱度控制）**：支持沿拔模 V 向添加可控拱高（Crown Height / Flip），在保持边界拔模角或位置约束的前提下赋予法兰面微凸/微凹造型，仍保持纯非有理表达。
+  2. **Trim Convert（裁剪转换）**：在相邻法兰求交或边界裁剪后，支持将修剪面转换为干净的四边自然曲面（Trim Convert），便于后续 A 级曲面直接编辑与匹配。
+  3. **Shift+Click 可变多站手柄（Variable Multi-Station Manipulators）**：
+     - 支持在视口中按住 `Shift+Click` 沿输入边链动态增删拔模控制站。
+     - 每站独立调节 `Draft Angle` 与 `Length`，沿链采用保形插值（PCHIP）生成平滑过渡的可变拔模曲面，并与面板参数表双向同步。
+
+### 2.3 Phase 3 [高阶扩展 — 批量非连通链 + Modify Range + 拔模角诊断]
+- **核心目标**：提升复杂工程件的批量处理效率与模具可制造性实时反馈。
+- **核心能力**：
+  1. **批量非连通链（Batch Disjoint Chains）**：单次命令支持同时拾取多条互不相连的边链/曲面边界，统一参数批量生成并按组管理。
+  2. **Modify Range（起止范围裁剪）**：支持在视口拖拽首尾范围手柄（Start / End Ratio），仅在输入边链的指定局部区间内生成拔模面。
+  3. **拔模角诊断覆盖层（Draft-Angle Diagnostic Overlay）**：在视口 DisplayConduit 中实时叠加拔模角色彩/梳状诊断反馈，直观标示负拔模、零拔模（倒扣风险区）及实测最小拔模角位置。
+
+---
+
+## 3. 明确排除 / 暂不纳入范围（Out of Scope）
+
+- **`Auto Update` / `Next` / `Create Metadata`**：经用户确认，不引入上述 Alias 遗留工作流控件，统一采用实时预览 + 显式提交/编辑的精简交互模型。
+- **有理 NURBS 表达**：全阶段禁止引入非 `1.0` 控制点权重，确保与下游 `FreeformBlend` / `FreeformFillet` / `FreeformSurfaceAlign` 管线 100% 兼容。
+
+---
+
+## 4. 工程约束与发布检查清单
+
+### 4.1 工程与兼容性约束
+1. **向后兼容序列化**：后续 Phase 2/3 在 `DraftDefinition` 字典中新增字段（如 `Crown`、可变站列表、`ModifyRange`）时，必须提供安全默认值，确保 Phase 1 创建的 `.3dm` 文件在 `FreeformDraftEdit` 与 History 重放中无损打开。
+2. **多对象预览与 Undo 隔离**：所有实时预览增删改必须通过 `MultiLivePreviewHelper` 在 `doc.UndoRecordingEnabled = false` 下执行，绝不调用 `Purge`，确保 Ctrl+Z 行为干净一致。
+3. **代码与测试规范**：Core 求解逻辑保持零 RhinoCommon 依赖并配套完善单元测试；源码注释与 Git 提交信息统一使用清晰英文，用户文档与对话沟通使用简体中文。
+
+### 4.2 Phase 1 验收检查清单
+- [ ] Core 拔模求解器单元测试全量通过。
+- [ ] `FreeformBlend.sln` Release 构建达到 0 Warnings / 0 Errors。
+- [ ] Rhino 9 实测：`True Mold Draft` / `Vector Tilt` 切换、G0 尖角 `Intersect Flanges`、多面 Group 输出、Zebra/EMap 预览继承、`FreeformDraftEdit` 与 History 重放全部通过。

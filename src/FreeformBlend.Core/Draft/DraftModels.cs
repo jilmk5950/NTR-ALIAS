@@ -1,0 +1,146 @@
+using System;
+using System.Collections.Generic;
+using FreeformBlend.Core.Align;
+using FreeformBlend.Core.Math;
+using FreeformBlend.Core.Models;
+using FreeformBlend.Core.Solver;
+
+namespace FreeformBlend.Core.Draft;
+
+/// <summary>
+/// Draft surface generation mode matching Autodesk Alias Multi-Surface Draft.
+/// </summary>
+public enum DraftType
+{
+    /// <summary>Extrude along the support surface normal tilted by AngleDegrees toward the cross-tangent.</summary>
+    Normal = 0,
+
+    /// <summary>Extrude along a global pull vector tilted by AngleDegrees.</summary>
+    Draft = 1
+}
+
+/// <summary>
+/// Angle definition used in <see cref="DraftType.Draft"/> mode.
+/// </summary>
+public enum DraftAngleMode
+{
+    /// <summary>
+    /// True mold draft: solves the ruled direction so the resulting surface normal satisfies
+    /// |n_s . p_e| = |sin(theta)| even along 3D sloped curves.
+    /// </summary>
+    TrueMoldDraft = 0,
+
+    /// <summary>
+    /// Simple vector tilt: tilts the pull vector directly by theta in the plane spanned by pull vector and binormal.
+    /// </summary>
+    VectorTilt = 1
+}
+
+/// <summary>
+/// Immutable parameter model for Alias 2026 Multi-Surface Draft (FreeformDraft).
+/// </summary>
+public sealed record DraftParameters
+{
+    public DraftType Type { get; init; } = DraftType.Draft;
+    public DraftAngleMode AngleMode { get; init; } = DraftAngleMode.TrueMoldDraft;
+    public AlignVectorSpec PullVector { get; init; } = new() { Mode = AlignVectorMode.Z };
+    public double Length { get; init; } = 10.0;
+    public double AngleDegrees { get; init; } = 0.0;
+    public bool FlipDirection { get; init; } = false;
+    public bool FlipAngle { get; init; } = false;
+    public bool DoubleSided { get; init; } = false;
+    public bool DoubleSidedSingleSurface { get; init; } = false;
+    public bool IntersectFlanges { get; init; } = true;
+    public BlendOutputType OutputType { get; init; } = BlendOutputType.SingleSurface;
+    public bool BezierSurfaces { get; init; } = false;
+    public bool ExplicitControl { get; init; } = false;
+    public int UDegree { get; init; } = 3;
+    public int MaxSpans { get; init; } = 8;
+
+    /// <summary>Returns the sanitized flange length clamped to >= 1e-4.</summary>
+    public double EffectiveLength =>
+        double.IsFinite(Length) ? System.Math.Max(1e-4, Length) : 10.0;
+
+    /// <summary>
+    /// Maximum allowed absolute draft angle in degrees:
+    /// 180 in Normal mode, 90 in Draft + VectorTilt, 89 in Draft + TrueMoldDraft (avoids tan(90°) cone singularity).
+    /// </summary>
+    public double MaxAngleDegrees =>
+        Type == DraftType.Normal
+            ? 180.0
+            : (AngleMode == DraftAngleMode.VectorTilt ? 90.0 : 89.0);
+
+    /// <summary>
+    /// Returns the sanitized draft angle in degrees clamped to [-MaxAngleDegrees, MaxAngleDegrees].
+    /// </summary>
+    public double EffectiveAngleDegrees
+    {
+        get
+        {
+            double raw = double.IsFinite(AngleDegrees) ? AngleDegrees : 0.0;
+            double limit = MaxAngleDegrees;
+            return System.Math.Clamp(raw, -limit, limit);
+        }
+    }
+
+    /// <summary>Returns the sanitized U degree clamped to [1, 9].</summary>
+    public int EffectiveUDegree => System.Math.Clamp(UDegree, 1, 9);
+
+    /// <summary>Returns the sanitized maximum U spans clamped to [1, MaxExplicitSpans].</summary>
+    public int EffectiveMaxSpans => System.Math.Clamp(MaxSpans, 1, SingleSpanBlendSolver.MaxExplicitSpans);
+}
+
+/// <summary>
+/// Exact non-rational NURBS curve representation preserving the original degree, full clamped
+/// normalized knot vector on [0, 1], and control points for machine-zero G0 base locking.
+/// </summary>
+public sealed class DraftExactCurve
+{
+    public required int Degree { get; init; }
+    public required double[] Knots { get; init; }
+    public required Vec3[] ControlPoints { get; init; }
+    public bool IsPeriodicClosed { get; init; }
+}
+
+/// <summary>
+/// Input description for one continuous curve/edge sub-chain to draft.
+/// </summary>
+public sealed class DraftSubChainInput
+{
+    public required EdgeSample[] Samples { get; init; }
+    public ExactBoundaryCurve? ExactCurve { get; init; }
+    public DraftExactCurve? ExactDraftCurve { get; init; }
+    public IReadOnlyList<DraftSubChainInput>? AtomicSegments { get; init; }
+    public double[]? SegmentBreakFractions { get; init; }
+    public bool IsClosedLoop { get; init; }
+    public bool HasSupportSurface { get; init; }
+    public int SubChainIndex { get; init; }
+}
+
+/// <summary>
+/// One solved non-rational B-Spline draft surface patch with provenance and diagnostic metadata.
+/// </summary>
+public sealed class DraftPatchResult
+{
+    public required BSplineSurfaceData Surface { get; init; }
+    public int SubChainIndex { get; init; }
+    public int SegmentIndex { get; init; }
+    public bool IsSecondSide { get; init; }
+    public int CornerGroupIndex { get; init; }
+    public double MaxBaseG0Error { get; init; }
+    public bool HasSteepSlopeWarning { get; init; }
+}
+
+/// <summary>
+/// Aggregated output of the Multi-Surface Draft solver across all input sub-chains.
+/// </summary>
+public sealed class DraftSolveResult
+{
+    public required IReadOnlyList<DraftPatchResult> Patches { get; init; }
+    public double MaxBaseG0Error { get; init; }
+    public bool HasSteepSlopeWarning { get; init; }
+    public int MaxUDegree { get; init; }
+    public int MaxUSpans { get; init; }
+    public int MaxVDegree { get; init; }
+    public int MaxVSpans { get; init; }
+}

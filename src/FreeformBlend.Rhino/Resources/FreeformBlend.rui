@@ -35,6 +35,10 @@
         <left_macro_id>4c245915-53e3-e94d-da32-65a57b409a37</left_macro_id>
         <right_macro_id>0642b071-733b-7536-162e-3adc66b2a639</right_macro_id>
       </tool_bar_item>
+      <tool_bar_item guid="e99dd7de-b16d-2463-8358-548372ebc9d3">
+        <left_macro_id>b250342c-b7a3-c081-4a0d-d977e5eda889</left_macro_id>
+        <right_macro_id>93c611e8-8e01-0f43-16ea-40df9a36fd40</right_macro_id>
+      </tool_bar_item>
       <tool_bar_separator guid="378b2d93-3c95-27f9-4c69-fbcffe0c5e55" />
       <tool_bar_item guid="3f8e80df-2afd-ac85-7d0f-4e9092921828">
         <left_macro_id>39c171ad-3515-2c28-31e2-704df4ef6588</left_macro_id>
@@ -161,6 +165,36 @@
         <locale_2052>SquareEdit</locale_2052>
       </button_text>
       <script>! _FreeformSquareEdit</script>
+    </macro_item>
+    <macro_item guid="b250342c-b7a3-c081-4a0d-d977e5eda889" bitmap_id="e2ea3ade-d49f-cd1f-47e5-042a7e451750">
+      <text>
+        <locale_1033>Multi-Surface Draft (多曲面拔模/翻边)</locale_1033>
+        <locale_2052>Multi-Surface Draft (多曲面拔模/翻边)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Multi-Surface Draft (多曲面拔模/翻边)</locale_1033>
+        <locale_2052>Multi-Surface Draft (多曲面拔模/翻边)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>Draft</locale_1033>
+        <locale_2052>Draft</locale_2052>
+      </button_text>
+      <script>! _FreeformDraft</script>
+    </macro_item>
+    <macro_item guid="93c611e8-8e01-0f43-16ea-40df9a36fd40" bitmap_id="e2ea3ade-d49f-cd1f-47e5-042a7e451750">
+      <text>
+        <locale_1033>Edit Multi-Surface Draft (编辑多曲面拔模/翻边)</locale_1033>
+        <locale_2052>Edit Multi-Surface Draft (编辑多曲面拔模/翻边)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Edit Multi-Surface Draft (编辑多曲面拔模/翻边)</locale_1033>
+        <locale_2052>Edit Multi-Surface Draft (编辑多曲面拔模/翻边)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>DraftEdit</locale_1033>
+        <locale_2052>DraftEdit</locale_2052>
+      </button_text>
+      <script>! _FreeformDraftEdit</script>
     </macro_item>
     <macro_item guid="39c171ad-3515-2c28-31e2-704df4ef6588" bitmap_id="179b5a5b-4545-0126-d31b-395bd0b6ba5d">
       <text>
@@ -529,6 +563,64 @@
           <rect x="23.8" y="5.8" width="3.4" height="3.4" rx="0.8" fill="#3B82C4" stroke="#183654" stroke-width="1"/>
           <rect x="22.8" y="22.8" width="3.4" height="3.4" rx="0.8" fill="#3B82C4" stroke="#183654" stroke-width="1"/>
           <rect x="3.8" y="21.8" width="3.4" height="3.4" rx="0.8" fill="#3B82C4" stroke="#183654" stroke-width="1"/>
+        </svg>
+      </dark>
+    </icon>
+    <icon guid="e2ea3ade-d49f-cd1f-47e5-042a7e451750" name="FreeformDraft.svg">
+      <light>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-draft-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#8BD0FF"/>
+              <stop offset="100%" stop-color="#3579BF"/>
+            </linearGradient>
+            <linearGradient id="fb-draft-gold" x1="0%" y1="0%" x2="35%" y2="100%">
+              <stop offset="0%" stop-color="#FFE694"/>
+              <stop offset="55%" stop-color="#F5A623"/>
+              <stop offset="100%" stop-color="#C96F0A"/>
+            </linearGradient>
+          </defs>
+          <!-- Dashed vertical pull-direction reference guide -->
+          <path d="M 11.5 23 L 11.5 5.5" fill="none" stroke="#64748B" stroke-width="1.2" stroke-dasharray="2 1.8" stroke-linecap="round"/>
+          <!-- Base blue reference surface -->
+          <path d="M 3.5 20.5 L 14.5 14.5 L 22.5 17.5 L 11.5 23.5 Z" fill="url(#fb-draft-blue)" stroke="#183654" stroke-width="1.35" stroke-linejoin="round"/>
+          <!-- Golden angled draft/flange surface pulling upward/outward -->
+          <path d="M 11.5 23.5 L 22.5 17.5 L 27.5 6.5 L 16.5 12.5 Z" fill="url(#fb-draft-gold)" stroke="#6B3A00" stroke-width="1.4" stroke-linejoin="round"/>
+          <!-- Subtle isoparm on draft flange -->
+          <path d="M 14 18 L 25 12" fill="none" stroke="#8C4D00" stroke-width="0.9" stroke-linecap="round" opacity="0.75"/>
+          <!-- Seam edge emphasis -->
+          <path d="M 11.5 23.5 L 22.5 17.5" fill="none" stroke="#183654" stroke-width="1.45" stroke-linecap="round"/>
+          <!-- Signature Alias directional highlight arrow (pull vector) -->
+          <path d="M 7.5 15.5 L 7.5 5.5 M 4.8 8.3 L 7.5 5.3 L 10.2 8.3" fill="none" stroke="#FFFFFF" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/>
+          <path d="M 7.5 15.5 L 7.5 5.5 M 4.8 8.3 L 7.5 5.3 L 10.2 8.3" fill="none" stroke="#0EA5E9" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </light>
+      <dark>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-draft-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#8BD0FF"/>
+              <stop offset="100%" stop-color="#3579BF"/>
+            </linearGradient>
+            <linearGradient id="fb-draft-gold" x1="0%" y1="0%" x2="35%" y2="100%">
+              <stop offset="0%" stop-color="#FFE694"/>
+              <stop offset="55%" stop-color="#F5A623"/>
+              <stop offset="100%" stop-color="#C96F0A"/>
+            </linearGradient>
+          </defs>
+          <!-- Dashed vertical pull-direction reference guide -->
+          <path d="M 11.5 23 L 11.5 5.5" fill="none" stroke="#94A3B8" stroke-width="1.2" stroke-dasharray="2 1.8" stroke-linecap="round"/>
+          <!-- Base blue reference surface -->
+          <path d="M 3.5 20.5 L 14.5 14.5 L 22.5 17.5 L 11.5 23.5 Z" fill="url(#fb-draft-blue)" stroke="#183654" stroke-width="1.35" stroke-linejoin="round"/>
+          <!-- Golden angled draft/flange surface pulling upward/outward -->
+          <path d="M 11.5 23.5 L 22.5 17.5 L 27.5 6.5 L 16.5 12.5 Z" fill="url(#fb-draft-gold)" stroke="#6B3A00" stroke-width="1.4" stroke-linejoin="round"/>
+          <!-- Subtle isoparm on draft flange -->
+          <path d="M 14 18 L 25 12" fill="none" stroke="#8C4D00" stroke-width="0.9" stroke-linecap="round" opacity="0.75"/>
+          <!-- Seam edge emphasis -->
+          <path d="M 11.5 23.5 L 22.5 17.5" fill="none" stroke="#183654" stroke-width="1.45" stroke-linecap="round"/>
+          <!-- Signature Alias directional highlight arrow (pull vector) -->
+          <path d="M 7.5 15.5 L 7.5 5.5 M 4.8 8.3 L 7.5 5.3 L 10.2 8.3" fill="none" stroke="#FFFFFF" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/>
+          <path d="M 7.5 15.5 L 7.5 5.5 M 4.8 8.3 L 7.5 5.3 L 10.2 8.3" fill="none" stroke="#0EA5E9" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
       </dark>
     </icon>

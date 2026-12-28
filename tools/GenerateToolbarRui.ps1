@@ -4,9 +4,9 @@
 .DESCRIPTION
     Builds a deterministic RhinoUI v5.0 XML toolbar container with:
     - 1 Toolbar Group + 1 Toolbar ("FreeformBlend")
-    - 12 buttons organized by workflow (Surface Creation -> Surface Edit & Align -> Curve Tools)
-    - 20 bilingual (English + Simplified Chinese) macros (8 buttons map Query Edit to Right-Click)
-    - 12 embedded Light/Dark SVG icon entries
+    - 13 buttons organized by workflow (Surface Creation -> Surface Edit & Align -> Curve Tools)
+    - 22 bilingual (English + Simplified Chinese) macros (9 buttons map Query Edit to Right-Click)
+    - 13 embedded Light/Dark SVG icon entries
 #>
 [CmdletBinding()]
 param(
@@ -59,6 +59,14 @@ $buttons = @(
         LeftTooltip   = "Freeform Square (四边面)"
         RightCommand  = "FreeformSquareEdit"
         RightTooltip  = "Edit Freeform Square (编辑四边面)"
+    },
+    @{
+        Icon          = "FreeformDraft"
+        ShortText     = "Draft"
+        LeftCommand   = "FreeformDraft"
+        LeftTooltip   = "Multi-Surface Draft (多曲面拔模/翻边)"
+        RightCommand  = "FreeformDraftEdit"
+        RightTooltip  = "Edit Multi-Surface Draft (编辑多曲面拔模/翻边)"
     },
     @{ IsSeparator = $true; Id = "Sep.SurfaceCreateToEdit" },
     # Group 2: Surface / Object Edit & Align
@@ -284,4 +292,4 @@ if (-not (Test-Path $outDir)) {
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($OutputPath, $ruiContent, $utf8NoBom)
 
-Write-Host "Generated $OutputPath successfully (12 buttons, 20 macros, 12 SVG icons)."
+Write-Host "Generated $OutputPath successfully (13 buttons, 22 macros, 13 SVG icons)."
