@@ -1002,6 +1002,9 @@
       knownIssues: asArray(c.knownIssues),
       docs: asArray(c.docs),
       files: asArray(c.files),
+      newCommitsSinceManifest: asArray(c.newCommitsSinceManifest),
+      liveDocStatus: c.liveDocStatus || "",
+      autoSynced: Boolean(c.autoSynced),
       gitStats: c.gitStats || { commitCount: 0, lastHash: "", lastDate: "", lastSubject: "", recentCommits: [] },
       capabilities: c.capabilities || {}
     }));
@@ -1028,8 +1031,9 @@
         `自动生成于 ${WORKBENCH_DATA.generatedAt || "-"} · 已通过 Git Hook 自动同步`;
 
       document.getElementById("gitBranch").textContent = git.branch || "HEAD";
-      document.getElementById("gitHead").textContent = `${git.shortHead || "-------"} (${git.headDate || "-"})`;
-      document.getElementById("gitSubject").textContent = git.headSubject || "无提交记录";
+      const syncTime = (WORKBENCH_DATA.generatedAt || "").split(" ")[1] || "-";
+      document.getElementById("gitHead").textContent = `${git.shortHead || "-------"} · ${git.totalCommits || commits.length} commits`;
+      document.getElementById("gitSubject").textContent = `同步于 ${syncTime} · ${git.headSubject || "无提交记录"}`;
       document.getElementById("gitSubject").title = git.headSubject || "";
 
       const dirtyDot = document.getElementById("dirtyDot");
@@ -1238,6 +1242,8 @@
             <span class="micro-badge ${cap.hasHistory ? 'on' : ''}">${cap.hasHistory ? '✓' : '—'} History</span>
             <span class="micro-badge ${cap.hasPreSelection ? 'on' : ''}">${cap.hasPreSelection ? '✓' : '—'} 预选面板</span>
             <span class="micro-badge test mono">${c.testCaseCount || 0} 用例</span>
+            ${c.newCommitsSinceManifest.length ? `<span class="micro-badge test mono">新提交 +${c.newCommitsSinceManifest.length}</span>` : ""}
+            ${c.autoSynced ? `<span class="micro-badge on">文档自动同步</span>` : ""}
             ${c.backlog.length ? `<span class="micro-badge">待办 ${c.backlog.length}</span>` : ""}
             ${c.knownIssues.length ? `<span class="micro-badge warn">问题 ${c.knownIssues.length}</span>` : ""}
           </div>
@@ -1446,6 +1452,20 @@
           <span class="file-loc mono">${escapeHtml(cm.date)}</span>
         </div>`).join("");
 
+      const newCommitsHtml = c.newCommitsSinceManifest.length ? `
+        <div class="section-box" style="border-color:rgba(56,189,248,0.4)">
+          <div class="section-title" style="color:var(--accent)">清单更新后的新增提交 (${c.newCommitsSinceManifest.length})</div>
+          ${c.newCommitsSinceManifest.map(cm => `
+            <div class="file-row">
+              <span class="file-path"><span class="mono" style="color:var(--accent)">${escapeHtml(cm.shortHash)}</span> · ${escapeHtml(cm.subject)}</span>
+              <span class="file-loc mono">${escapeHtml(cm.date)}</span>
+            </div>`).join("")}
+        </div>` : "";
+
+      const liveDocLine = c.liveDocStatus
+        ? `<div style="margin-top:8px;padding:7px 10px;border-radius:7px;background:var(--accent-soft);border:1px solid rgba(56,189,248,0.28);font-size:12px;color:var(--text)"><strong>文档状态：</strong>${escapeHtml(c.liveDocStatus)}</div>`
+        : "";
+
       document.getElementById("drawerBody").innerHTML = `
         <div class="section-box">
           <div class="section-title"><span>当前进度</span><span class="mono">${c.progress ?? 0}% · ${escapeHtml(c.phase || "")}</span></div>
@@ -1453,7 +1473,9 @@
             <div class="prog-fill" style="width:${c.progress ?? 0}%;background:${st.color}"></div>
           </div>
           <div style="color:var(--text-secondary);font-size:13px">${escapeHtml(c.summary || "")}</div>
+          ${liveDocLine}
         </div>
+        ${newCommitsHtml}
 
         <div class="section-box">
           <div class="section-title">工程能力自动检测</div>

@@ -211,14 +211,20 @@ $shortHead    = (Invoke-GitUtf8 @("rev-parse", "--short", "HEAD")).Trim()
 $dirtyOutput  = Invoke-GitUtf8 @("status", "--porcelain")
 $dirtyCount   = @($dirtyOutput -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count
 
-$logRaw = Invoke-GitUtf8 @("log", "--name-only", "--format====COMMIT===%n%H|%h|%ad|%an|%s", "--date=short")
+$manifestEpochStr = (Invoke-GitUtf8 @("log", "-1", "--format=%ct", "--", "tools/workbench-manifest.json")).Trim()
+[long]$manifestCommitEpoch = 0
+if ($manifestEpochStr -match '^\d+$') { $manifestCommitEpoch = [long]$manifestEpochStr }
+
+$logRaw = Invoke-GitUtf8 @("log", "--name-only", "--format====COMMIT===%n%H|%h|%ad|%at|%an|%s", "--date=short")
 $commits = New-Object System.Collections.Generic.List[object]
 $cmdRecentCommits = @{}
+$cmdNewCommits = @{}
 $cmdCommitCounts = @{}
 $dateCounts = @{}
 
 foreach ($c in $cmdList) {
     $cmdRecentCommits[$c.id] = New-Object System.Collections.Generic.List[object]
+    $cmdNewCommits[$c.id] = New-Object System.Collections.Generic.List[object]
     $cmdCommitCounts[$c.id] = 0
 }
 
@@ -227,14 +233,16 @@ foreach ($block in $blocks) {
     $lines = @($block -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     if ($lines.Count -eq 0) { continue }
     $header = $lines[0]
-    $parts = $header -split "\|", 5
-    if ($parts.Count -lt 5) { continue }
+    $parts = $header -split "\|", 6
+    if ($parts.Count -lt 6) { continue }
 
     $cHash    = $parts[0]
     $cShort   = $parts[1]
     $cDate    = $parts[2]
-    $cAuthor  = $parts[3]
-    $cSubject = $parts[4]
+    [long]$cEpoch = 0
+    if ($parts[3] -match '^\d+$') { $cEpoch = [long]$parts[3] }
+    $cAuthor  = $parts[4]
+    $cSubject = $parts[5]
     $changedFiles = if ($lines.Count -gt 1) { $lines[1..($lines.Count - 1)] } else { @() }
 
     # Match changed files to commands
@@ -255,12 +263,16 @@ foreach ($block in $blocks) {
         if ($matched) {
             $touchedCmds.Add($c.id)
             $cmdCommitCounts[$c.id] = $cmdCommitCounts[$c.id] + 1
+            $entryObj = [pscustomobject]@{
+                shortHash = $cShort
+                date      = $cDate
+                subject   = $cSubject
+            }
             if ($cmdRecentCommits[$c.id].Count -lt 15) {
-                $cmdRecentCommits[$c.id].Add([pscustomobject]@{
-                    shortHash = $cShort
-                    date      = $cDate
-                    subject   = $cSubject
-                })
+                $cmdRecentCommits[$c.id].Add($entryObj)
+            }
+            if ($manifestCommitEpoch -gt 0 -and $cEpoch -gt $manifestCommitEpoch) {
+                $cmdNewCommits[$c.id].Add($entryObj)
             }
         }
     }
@@ -283,6 +295,60 @@ $activityByDate = @($dateCounts.Keys | Sort-Object | ForEach-Object {
 })
 
 $headCommit = if ($commits.Count -gt 0) { $commits[0] } else { $null }
+
+# Helper to auto-discover command docs and extract live "> **文档状态**：..." line
+$docsDir = Join-Path $repoRoot "docs"
+function Get-LiveDocInfo {
+    param(
+        [string]$CmdId,
+        [object[]]$ManifestDocs
+    )
+    $mergedDocs = New-Object System.Collections.Generic.List[object]
+    $seenPaths = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($d in @($ManifestDocs)) {
+        if ($d -and -not [string]::IsNullOrWhiteSpace($d.path) -and $seenPaths.Add($d.path)) {
+            $mergedDocs.Add($d)
+        }
+    }
+
+    if (Test-Path $docsDir) {
+        Get-ChildItem -Path $docsDir -Filter "$CmdId*.md" -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object {
+            $relDoc = Normalize-RelPath $_.FullName
+            if ($seenPaths.Add($relDoc)) {
+                $label = [System.IO.Path]::GetFileNameWithoutExtension($_.Name) -replace "^$CmdId-", ""
+                $mergedDocs.Add([pscustomobject]@{ label = $label; path = $relDoc })
+            }
+        }
+    }
+
+    # Prefer Roadmap, then Summary markdown doc
+    $primaryDoc = $mergedDocs | Where-Object { $_.path -match 'Roadmap.*\.md$' } | Select-Object -First 1
+    if (-not $primaryDoc) {
+        $primaryDoc = $mergedDocs | Where-Object { $_.path -match 'Summary.*\.md$' } | Select-Object -First 1
+    }
+
+    $liveStatus = ""
+    [long]$docEpoch = 0
+    if ($primaryDoc) {
+        $fullDocPath = Join-Path $repoRoot ($primaryDoc.path.Replace('/', '\'))
+        if (Test-Path $fullDocPath) {
+            $docText = [System.IO.File]::ReadAllText($fullDocPath, $utf8NoBom)
+            if ($docText -match '(?m)^>\s*\*\*文档状态\*\*\s*[：:]\s*(.+?)\s*$') {
+                $clean = $Matches[1] -replace '\*\*', '' -replace '`', ''
+                $liveStatus = $clean.Trim()
+            }
+            $docEpochStr = (Invoke-GitUtf8 @("log", "-1", "--format=%ct", "--", $primaryDoc.path)).Trim()
+            if ($docEpochStr -match '^\d+$') { $docEpoch = [long]$docEpochStr }
+        }
+    }
+
+    return [pscustomobject]@{
+        docs        = $mergedDocs.ToArray()
+        liveStatus  = $liveStatus
+        docEpoch    = $docEpoch
+    }
+}
 
 # 5. Assemble enriched command objects
 $enrichedCommands = New-Object System.Collections.Generic.List[object]
@@ -354,39 +420,70 @@ foreach ($c in $cmdList) {
     $totalKnownIssues += $issuesArr.Count
     $totalBacklogItems += $backlogArr.Count
 
-    $stKey = if ($statusCounts.ContainsKey($c.status)) { $c.status } else { "discovered" }
-    $statusCounts[$stKey] = $statusCounts[$stKey] + 1
-    $progressSum += [int]$c.progress
-
     $recent = $cmdRecentCommits[$c.id]
+    $newSinceManifest = $cmdNewCommits[$c.id]
     $lastCm = if ($recent.Count -gt 0) { $recent[0] } else { $null }
 
+    $docInfo = Get-LiveDocInfo -CmdId $c.id -ManifestDocs @($c.docs)
+    $effStatus = $c.status
+    $effPhase = $c.phase
+    $effProgress = [int]$c.progress
+    $autoSynced = $false
+
+    if ($manifestCommitEpoch -gt 0 -and $docInfo.docEpoch -gt $manifestCommitEpoch -and ($effStatus -eq "in_progress" -or $effStatus -eq "phase1_done")) {
+        if ($docInfo.liveStatus -match '(已全部收口|已收尾|已交付验收|已完成)' -and $issuesArr.Count -eq 0) {
+            $effStatus = "stable"
+            $effProgress = [math]::Max($effProgress, 95)
+            $shortPrefix = ($docInfo.liveStatus -split '[（(]')[0].Trim()
+            if ($shortPrefix.Length -gt 26) { $shortPrefix = $shortPrefix.Substring(0, 26) }
+            $effPhase = if ($shortPrefix) { $shortPrefix } else { $effPhase }
+            $autoSynced = $true
+        } elseif ($newSinceManifest.Count -gt 0) {
+            foreach ($nc in $newSinceManifest) {
+                if ($nc.subject -match 'Phase\s+(\d+)(?:\s+S(\d+))?') {
+                    $pNum = $Matches[1]
+                    $sNum = $Matches[2]
+                    $effPhase = if ($sNum) { "Phase $pNum (S$sNum)" } else { "Phase $pNum" }
+                    $autoSynced = $true
+                    break
+                }
+            }
+        }
+    }
+
+    $stKey = if ($statusCounts.ContainsKey($effStatus)) { $effStatus } else { "discovered" }
+    $statusCounts[$stKey] = $statusCounts[$stKey] + 1
+    $progressSum += $effProgress
+
     $enrichedCommands.Add([pscustomobject]@{
-        id            = $c.id
-        shortText     = $c.shortText
-        zhName        = $c.zhName
-        group         = $c.group
-        editCommand   = $c.editCommand
-        aliasRef      = $c.aliasRef
-        status        = $c.status
-        phase         = $c.phase
-        progress      = [int]$c.progress
-        summary       = $c.summary
-        completed     = @($c.completed)
-        backlog       = $backlogArr
-        knownIssues   = $issuesArr
-        docs          = @($c.docs)
-        iconSvg       = $iconSvg
-        testCaseCount = $cmdTests
-        totalLines    = $cmdLines
-        files         = @($matchedFiles | Sort-Object path)
-        capabilities  = [pscustomobject]@{
+        id                      = $c.id
+        shortText               = $c.shortText
+        zhName                  = $c.zhName
+        group                   = $c.group
+        editCommand             = $c.editCommand
+        aliasRef                = $c.aliasRef
+        status                  = $effStatus
+        phase                   = $effPhase
+        progress                = $effProgress
+        liveDocStatus           = $docInfo.liveStatus
+        autoSynced              = $autoSynced
+        newCommitsSinceManifest = $newSinceManifest.ToArray()
+        summary                 = $c.summary
+        completed               = @($c.completed)
+        backlog                 = $backlogArr
+        knownIssues             = $issuesArr
+        docs                    = $docInfo.docs
+        iconSvg                 = $iconSvg
+        testCaseCount           = $cmdTests
+        totalLines              = $cmdLines
+        files                   = @($matchedFiles | Sort-Object path)
+        capabilities            = [pscustomobject]@{
             hasEditCommand  = $hasEdit
             hasHistory      = $hasHistory
             hasPreSelection = $hasPreSel
             hasIcon         = $hasIcon
         }
-        gitStats      = [pscustomobject]@{
+        gitStats                = [pscustomobject]@{
             commitCount   = $cmdCommitCounts[$c.id]
             lastHash      = if ($lastCm) { $lastCm.shortHash } else { "" }
             lastDate      = if ($lastCm) { $lastCm.date } else { "" }
