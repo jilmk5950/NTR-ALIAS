@@ -24,7 +24,9 @@ public enum DraftHandleKind
     StationBaseDot = 5,
     StationLengthTip = 6,
     StationAngleArc = 7,
-    ChainFlipArrow = 8
+    ChainFlipArrow = 8,
+    RangeStartArrow = 9,
+    RangeEndArrow = 10
 }
 
 /// <summary>
@@ -358,6 +360,52 @@ public sealed class DraftDisplayConduit : DisplayConduit, IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Computes the viewport geometry for the Modify Range Start / End sliding double arrow.
+    /// </summary>
+    public bool TryGetRangeArrowGeometry(
+        RhinoViewport viewport,
+        DraftHandleKind kind,
+        out Point3d anchorPt,
+        out Vector3d inwardDir,
+        out double halfLen,
+        out bool drawNegative)
+    {
+        anchorPt = Point3d.Unset;
+        inwardDir = Vector3d.Unset;
+        halfLen = 0.0;
+        drawNegative = false;
+
+        if (Definition is not { Parameters.ModifyRange: true } def ||
+            Output is not { IsClosedLoop: false, HasDisjointChains: false } output)
+        {
+            return false;
+        }
+
+        if (kind == DraftHandleKind.RangeStartArrow)
+        {
+            anchorPt = output.RangeStartPoint;
+            inwardDir = output.RangeStartInwardDir;
+            drawNegative = def.Parameters.EffectiveRangeStart > 0.005;
+        }
+        else if (kind == DraftHandleKind.RangeEndArrow)
+        {
+            anchorPt = output.RangeEndPoint;
+            inwardDir = output.RangeEndInwardDir;
+            drawNegative = def.Parameters.EffectiveRangeEnd < 0.995;
+        }
+        else
+        {
+            return false;
+        }
+
+        if (!anchorPt.IsValid || !inwardDir.IsValid || !inwardDir.Unitize())
+            return false;
+
+        halfLen = ComputeWorldLengthForPixels(viewport, anchorPt, System.Math.Max(output.FullSpineLength * 0.1, 1.0), 28.0);
+        return true;
+    }
+
     private static Vector3d ComputeAnchorFlangeDirection(RhinoDraftOutput output, DraftParameters p)
     {
         // Prefer exact direction from the first solved patch V-isoparm at mid-U so the handle lies on the surface.
@@ -445,6 +493,11 @@ public sealed class DraftDisplayConduit : DisplayConduit, IDisposable
                     if (output.ChainFlipAnchors[i].Origin.IsValid)
                         bbox.Union(output.ChainFlipAnchors[i].Origin);
                 }
+
+                if (output.RangeStartPoint.IsValid)
+                    bbox.Union(output.RangeStartPoint);
+                if (output.RangeEndPoint.IsValid)
+                    bbox.Union(output.RangeEndPoint);
             }
 
             if (bbox.IsValid)
@@ -465,8 +518,15 @@ public sealed class DraftDisplayConduit : DisplayConduit, IDisposable
         {
             base.PostDrawObjects(e);
 
-            // 1. Input chain highlight
-            if (InputChainCurves is not null)
+            // 1. Input chain highlight (muted full spine + active trimmed range when Modify Range is enabled)
+            if (Definition is { Parameters.ModifyRange: true } &&
+                Output is { IsClosedLoop: false, HasDisjointChains: false, FullSpineCurve: not null } outRange)
+            {
+                e.Display.DrawCurve(outRange.FullSpineCurve, Color.FromArgb(135, 150, 170), 1);
+                if (outRange.SpineCurve is not null)
+                    e.Display.DrawCurve(outRange.SpineCurve, ChainHighlightColor, 2);
+            }
+            else if (InputChainCurves is not null)
             {
                 foreach (var c in InputChainCurves)
                 {
@@ -610,9 +670,6 @@ public sealed class DraftDisplayConduit : DisplayConduit, IDisposable
                         }
                     }
                 }
-
-                // Active Osnap marker while sliding a station base dot
-                CurveDragOsnapHelper.DrawOsnapIndicator(e.Display, ActiveOsnapHit);
             }
             else
             {
@@ -689,6 +746,43 @@ public sealed class DraftDisplayConduit : DisplayConduit, IDisposable
                     }
                 }
             }
+
+            // 4c. Modify Range Start / End Alias blue double arrows (open single chain only)
+            if (p.ModifyRange && !output.IsClosedLoop && !output.HasDisjointChains)
+            {
+                if (TryGetRangeArrowGeometry(vp, DraftHandleKind.RangeStartArrow, out Point3d sPt, out Vector3d sDir, out double sLen, out bool sNeg))
+                {
+                    bool sHi = HoveredHandle == DraftHandleKind.RangeStartArrow || ActiveHandle == DraftHandleKind.RangeStartArrow;
+                    ConduitPrimitives.DrawAliasBlueDoubleArrow(
+                        e.Display,
+                        sPt,
+                        sDir,
+                        sLen,
+                        highlighted: sHi,
+                        drawPositiveArrow: true,
+                        drawNegativeArrow: sNeg,
+                        drawCenterDot: true,
+                        hoverTag: $"Start {p.EffectiveRangeStart:F2}");
+                }
+
+                if (TryGetRangeArrowGeometry(vp, DraftHandleKind.RangeEndArrow, out Point3d ePt, out Vector3d eDir, out double eLen, out bool eNeg))
+                {
+                    bool eHi = HoveredHandle == DraftHandleKind.RangeEndArrow || ActiveHandle == DraftHandleKind.RangeEndArrow;
+                    ConduitPrimitives.DrawAliasBlueDoubleArrow(
+                        e.Display,
+                        ePt,
+                        eDir,
+                        eLen,
+                        highlighted: eHi,
+                        drawPositiveArrow: true,
+                        drawNegativeArrow: eNeg,
+                        drawCenterDot: true,
+                        hoverTag: $"End {p.EffectiveRangeEnd:F2}");
+                }
+            }
+
+            // Active Osnap marker while sliding a Variable Draft station dot or Modify Range arrow
+            CurveDragOsnapHelper.DrawOsnapIndicator(e.Display, ActiveOsnapHit);
 
             // 5. Crown arch-height arrow (only when CrownMode != Off)
             if (TryGetCrownHandleGeometry(vp, out Point3d crownBase, out Point3d crownTip, out Vector3d crownDir))

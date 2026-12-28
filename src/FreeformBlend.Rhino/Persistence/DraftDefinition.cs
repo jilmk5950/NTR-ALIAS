@@ -196,6 +196,10 @@ public sealed class DraftDefinition
                 d.Set($"FlipChain_{i}", p.FlippedChainIndices[i]);
         }
 
+        d.Set("ModifyRange", p.ModifyRange);
+        d.Set("RangeStart", p.RangeStart);
+        d.Set("RangeEnd", p.RangeEnd);
+
         d.Set("ShowControlPolygon", ShowControlPolygon);
         d.Set("ShowPullVector", ShowPullVector);
         d.Set("DragUpdate", (int)DragUpdate);
@@ -276,6 +280,10 @@ public sealed class DraftDefinition
                 flippedChains = null;
         }
 
+        bool modifyRange = d.GetBool("ModifyRange", false);
+        double rangeStart = System.Math.Clamp(d.GetDouble("RangeStart", 0.0), 0.0, 0.98);
+        double rangeEnd = System.Math.Clamp(d.GetDouble("RangeEnd", 1.0), rangeStart + 0.02, 1.0);
+
         var parameters = new DraftParameters
         {
             Type = (DraftType)System.Math.Clamp(d.GetInteger("DraftType", (int)DraftType.Draft), 0, 1),
@@ -301,7 +309,10 @@ public sealed class DraftDefinition
             CrownPosition = System.Math.Clamp(d.GetDouble("CrownPosition", 0.0), -1.0, 1.0),
             VariableDraft = variableDraft,
             VariableStations = varStations,
-            FlippedChainIndices = flippedChains
+            FlippedChainIndices = flippedChains,
+            ModifyRange = modifyRange,
+            RangeStart = rangeStart,
+            RangeEnd = rangeEnd
         };
 
         def = new DraftDefinition

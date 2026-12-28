@@ -97,6 +97,23 @@ public sealed record DraftParameters
     /// <summary>True when variable multi-station draft is enabled with at least one station.</summary>
     public bool HasActiveVariableStations => VariableDraft && VariableStations is { Count: >= 1 };
 
+    // Modify Range controls (Phase 3 S2, single open chain only)
+    public bool ModifyRange { get; init; } = false;
+    public double RangeStart { get; init; } = 0.0;
+    public double RangeEnd { get; init; } = 1.0;
+
+    /// <summary>Sanitized start ratio in [0.0, 0.98] when ModifyRange is enabled, else 0.0.</summary>
+    public double EffectiveRangeStart =>
+        ModifyRange && double.IsFinite(RangeStart)
+            ? System.Math.Clamp(RangeStart, 0.0, 0.98)
+            : 0.0;
+
+    /// <summary>Sanitized end ratio in [EffectiveRangeStart + 0.02, 1.0] when ModifyRange is enabled, else 1.0.</summary>
+    public double EffectiveRangeEnd =>
+        ModifyRange && double.IsFinite(RangeEnd)
+            ? System.Math.Clamp(RangeEnd, EffectiveRangeStart + 0.02, 1.0)
+            : 1.0;
+
     // Per-chain flip overrides for batch disjoint chains (Phase 3 S1):
     // flips Angle side in Draft mode, or Direction in Normal mode.
     public IReadOnlyList<int>? FlippedChainIndices { get; init; }

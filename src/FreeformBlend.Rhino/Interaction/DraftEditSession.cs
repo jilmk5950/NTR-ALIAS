@@ -146,13 +146,12 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
         {
             _dialog = existingDialog;
             _dialog.SetPreSelectionMode(false);
-            _dialog.SyncFromDefinition(_definition, _allHaveSupportSurface, chainCount: chainCount);
+            _dialog.SyncFromDefinition(_definition, _allHaveSupportSurface, chainCount: chainCount, isClosedLoop: _definition.IsClosedLoop);
         }
         else
         {
             _dialog = new FreeformDraftDialog(_definition, _allHaveSupportSurface, _isEditMode);
-            if (chainCount > 1)
-                _dialog.SetChainCount(chainCount);
+            _dialog.SetTopologyState(chainCount, _definition.IsClosedLoop);
         }
         _dialog.ParametersChanged += OnDialogParametersChanged;
         _dialog.SliderDragging += OnDialogSliderDragging;
@@ -597,7 +596,7 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
 
             _conduit.Definition = _definition;
             _conduit.Output = output;
-            _dialog.SetChainCount(output.ChainCount);
+            _dialog.SetTopologyState(output.ChainCount, output.IsClosedLoop);
             _dialog.UpdateDiagnostics(output, null, _doc.ModelAbsoluteTolerance);
         }
         else

@@ -48,6 +48,12 @@ public sealed class RhinoDraftOutput : IDisposable
     public int ChainCount { get; init; } = 1;
     public bool HasDisjointChains => ChainCount > 1;
     public Curve? SpineCurve { get; init; }
+    public Curve? FullSpineCurve { get; init; }
+    public double FullSpineLength { get; init; }
+    public Point3d RangeStartPoint { get; init; } = Point3d.Unset;
+    public Vector3d RangeStartInwardDir { get; init; } = Vector3d.Unset;
+    public Point3d RangeEndPoint { get; init; } = Point3d.Unset;
+    public Vector3d RangeEndInwardDir { get; init; } = Vector3d.Unset;
     public Vector3d ResolvedPullVector { get; init; }
     public bool IsClosedLoop { get; init; }
     public bool AllHaveSupportSurface { get; init; }
@@ -64,6 +70,8 @@ public sealed class RhinoDraftOutput : IDisposable
             brep?.Dispose();
         Breps.Clear();
         SpineCurve?.Dispose();
+        if (FullSpineCurve is not null && !ReferenceEquals(FullSpineCurve, SpineCurve))
+            FullSpineCurve.Dispose();
     }
 }
 
@@ -90,7 +98,9 @@ public static class DraftSolveService
             return false;
         }
 
-        if (!DraftChainResolver.TryResolve(doc, def.InputSegments, out ResolvedDraftChain? chain, out errorMessage) ||
+        double r0 = def.Parameters.EffectiveRangeStart;
+        double r1 = def.Parameters.EffectiveRangeEnd;
+        if (!DraftChainResolver.TryResolve(doc, def.InputSegments, out ResolvedDraftChain? chain, out errorMessage, rangeStart: r0, rangeEnd: r1) ||
             chain is null)
         {
             return false;
@@ -111,6 +121,8 @@ public static class DraftSolveService
             effectiveParams = effectiveParams with { Type = DraftType.Draft };
         if (chain.HasDisjointChains && effectiveParams.VariableDraft)
             effectiveParams = effectiveParams with { VariableDraft = false };
+        if ((chain.HasDisjointChains || chain.IsClosedLoop) && effectiveParams.ModifyRange)
+            effectiveParams = effectiveParams with { ModifyRange = false };
 
         DraftSolveResult coreResult;
         try
@@ -203,12 +215,37 @@ public static class DraftSolveService
             string? warning = warnings.Count > 0 ? string.Join(" ", warnings) : null;
 
             Curve? spineCurve = null;
+            Curve? fullSpineCurve = null;
+            double fullSpineLen = chain.TotalLength;
+            Point3d rangeStartPt = Point3d.Unset;
+            Vector3d rangeStartDir = Vector3d.Unset;
+            Point3d rangeEndPt = Point3d.Unset;
+            Vector3d rangeEndDir = Vector3d.Unset;
             IReadOnlyList<DraftStationAnchor> stationAnchors = Array.Empty<DraftStationAnchor>();
             IReadOnlyList<DraftChainFlipAnchor> chainFlipAnchors = Array.Empty<DraftChainFlipAnchor>();
 
             if (!chain.HasDisjointChains)
             {
-                DraftChainResolver.BuildGlobalSpineCurve(doc, def.InputSegments, out spineCurve);
+                DraftChainResolver.BuildGlobalSpineCurve(doc, def.InputSegments, out fullSpineCurve);
+                if (fullSpineCurve is not null && fullSpineCurve.IsValid)
+                    fullSpineLen = System.Math.Max(fullSpineCurve.GetLength(), 1e-4);
+
+                if (effectiveParams.ModifyRange && !chain.IsClosedLoop && fullSpineCurve is not null && (r0 > 1e-4 || r1 < 1.0 - 1e-4))
+                    spineCurve = DraftChainResolver.TrimCurveByNormalizedArcLength(fullSpineCurve, r0, r1);
+                else
+                    spineCurve = fullSpineCurve;
+
+                if (effectiveParams.ModifyRange && !chain.IsClosedLoop && spineCurve is not null && spineCurve.IsValid)
+                {
+                    rangeStartPt = spineCurve.PointAtStart;
+                    rangeStartDir = spineCurve.TangentAtStart;
+                    if (!rangeStartDir.Unitize()) rangeStartDir = Vector3d.XAxis;
+
+                    rangeEndPt = spineCurve.PointAtEnd;
+                    rangeEndDir = -spineCurve.TangentAtEnd;
+                    if (!rangeEndDir.Unitize()) rangeEndDir = -Vector3d.XAxis;
+                }
+
                 stationAnchors = BuildStationAnchors(chain, effectiveParams, pullDir);
             }
             else
@@ -225,6 +262,12 @@ public static class DraftSolveService
                 ChainFlipAnchors = chainFlipAnchors,
                 ChainCount = chain.ChainCount,
                 SpineCurve = spineCurve,
+                FullSpineCurve = fullSpineCurve,
+                FullSpineLength = fullSpineLen,
+                RangeStartPoint = rangeStartPt,
+                RangeStartInwardDir = rangeStartDir,
+                RangeEndPoint = rangeEndPt,
+                RangeEndInwardDir = rangeEndDir,
                 ResolvedPullVector = pullDir,
                 IsClosedLoop = chain.IsClosedLoop,
                 AllHaveSupportSurface = chain.AllHaveSupportSurface,

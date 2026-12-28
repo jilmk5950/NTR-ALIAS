@@ -165,6 +165,8 @@ public sealed class FreeformDraftCommand : Command
                 definition.Parameters = definition.Parameters with { Type = DraftType.Draft };
             if (resolved.HasDisjointChains && definition.Parameters.VariableDraft)
                 definition.Parameters = definition.Parameters with { VariableDraft = false };
+            if ((resolved.HasDisjointChains || resolved.IsClosedLoop) && definition.Parameters.ModifyRange)
+                definition.Parameters = definition.Parameters with { ModifyRange = false };
 
             // Default multi-segment chains and compound PolyCurves/PolylineCurves to Multiple Surfaces
             // unless the user explicitly changed Surface Type during pre-selection, avoiding single-surface distortion.
@@ -177,7 +179,7 @@ public sealed class FreeformDraftCommand : Command
                 };
             }
 
-            dialog.SyncFromDefinition(definition, allHaveSupportSurface: resolved.AllHaveSupportSurface, chainCount: resolved.ChainCount);
+            dialog.SyncFromDefinition(definition, allHaveSupportSurface: resolved.AllHaveSupportSurface, chainCount: resolved.ChainCount, isClosedLoop: resolved.IsClosedLoop);
 
             DetachHandlers();
             host.MarkHandedOff();

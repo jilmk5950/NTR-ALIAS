@@ -26,6 +26,7 @@ public sealed class DraftMouseCallback : MouseCallback
     private const double MinLength = 0.01;
     private const double MaxLength = 100000.0;
     private const double MinStationGap = 0.02;
+    private const double MinRangeGap = 0.02;
 
     private readonly Stopwatch _hoverThrottle = Stopwatch.StartNew();
     private readonly CurveDragOsnapHelper _osnapHelper = new();
@@ -143,6 +144,15 @@ public sealed class DraftMouseCallback : MouseCallback
                     def.Parameters = def.Parameters with { FlipDirection = !def.Parameters.FlipDirection };
                     e.Cancel = true;
                     _onDefinitionEdited(def, false);
+                    return;
+
+                case DraftHandleKind.RangeStartArrow:
+                case DraftHandleKind.RangeEndArrow:
+                    _draggingHandle = handleHit;
+                    _conduit.ActiveHandle = handleHit;
+                    _osnapHelper.BuildCandidates(_doc, _conduit.Output?.FullSpineCurve ?? _conduit.Output?.SpineCurve, byArcLength: true);
+                    e.Cancel = true;
+                    _onRedrawRequested();
                     return;
 
                 case DraftHandleKind.ChainFlipArrow:
@@ -416,6 +426,57 @@ public sealed class DraftMouseCallback : MouseCallback
     {
         var def = _getDefinition();
 
+        if (_draggingHandle == DraftHandleKind.RangeStartArrow || _draggingHandle == DraftHandleKind.RangeEndArrow)
+        {
+            Curve? fullSpine = _conduit.Output?.FullSpineCurve ?? _conduit.Output?.SpineCurve;
+            if (fullSpine is null)
+                return;
+
+            double targetFrac;
+            CurveOsnapHit? snapHit = null;
+            if (CurveDragOsnapHelper.IsOsnapEnabledNow() &&
+                _osnapHelper.TrySnap(vp, e.ViewportPoint.X, e.ViewportPoint.Y, CurveDragOsnapHelper.DefaultSnapRadiusPx, ModelAidSettings.OsnapModes, out CurveOsnapHit hit))
+            {
+                targetFrac = hit.Fraction;
+                snapHit = hit;
+            }
+            else if (!TryPickArcLengthFractionOnCurve(vp, fullSpine, e.ViewportPoint.X, e.ViewportPoint.Y, double.MaxValue, out targetFrac))
+            {
+                return;
+            }
+
+            _conduit.ActiveOsnapHit = snapHit;
+            if (_draggingHandle == DraftHandleKind.RangeStartArrow)
+            {
+                double maxStart = System.Math.Max(0.0, def.Parameters.EffectiveRangeEnd - MinRangeGap);
+                double nextStart = System.Math.Clamp(targetFrac, 0.0, maxStart);
+                if (System.Math.Abs(nextStart - def.Parameters.RangeStart) > 1e-4)
+                {
+                    def.Parameters = def.Parameters with { RangeStart = nextStart };
+                    _onDefinitionEdited(def, true);
+                }
+                else
+                {
+                    _onRedrawRequested();
+                }
+            }
+            else
+            {
+                double minEnd = System.Math.Min(1.0, def.Parameters.EffectiveRangeStart + MinRangeGap);
+                double nextEnd = System.Math.Clamp(targetFrac, minEnd, 1.0);
+                if (System.Math.Abs(nextEnd - def.Parameters.RangeEnd) > 1e-4)
+                {
+                    def.Parameters = def.Parameters with { RangeEnd = nextEnd };
+                    _onDefinitionEdited(def, true);
+                }
+                else
+                {
+                    _onRedrawRequested();
+                }
+            }
+            return;
+        }
+
         if (_draggingHandle == DraftHandleKind.StationBaseDot)
         {
             Curve? spine = _conduit.Output?.SpineCurve;
@@ -665,8 +726,34 @@ public sealed class DraftMouseCallback : MouseCallback
             }
         }
 
-        // Priority 2: Variable station handles when active
+        // Priority 1c: Modify Range Start / End sliding arrows (open single chain only)
         var def = _getDefinition();
+        if (def.Parameters.ModifyRange && _conduit.Output is { IsClosedLoop: false, HasDisjointChains: false })
+        {
+            if (_conduit.TryGetRangeArrowGeometry(vp, DraftHandleKind.RangeStartArrow, out Point3d sPt, out Vector3d sDir, out double sLen, out bool sNeg))
+            {
+                Point3d sA = sNeg ? (sPt - sDir * sLen) : sPt;
+                Point3d sB = sPt + sDir * sLen;
+                if (MouseDragPrimitives.TryHitTestPoint(vp, screenX, screenY, sPt, 16.0, out _) ||
+                    MouseDragPrimitives.TryHitTestSegment(vp, screenX, screenY, sA, sB, 14.0, out _))
+                {
+                    return (DraftHandleKind.RangeStartArrow, -1);
+                }
+            }
+
+            if (_conduit.TryGetRangeArrowGeometry(vp, DraftHandleKind.RangeEndArrow, out Point3d ePt, out Vector3d eDir, out double eLen, out bool eNeg))
+            {
+                Point3d eA = eNeg ? (ePt - eDir * eLen) : ePt;
+                Point3d eB = ePt + eDir * eLen;
+                if (MouseDragPrimitives.TryHitTestPoint(vp, screenX, screenY, ePt, 16.0, out _) ||
+                    MouseDragPrimitives.TryHitTestSegment(vp, screenX, screenY, eA, eB, 14.0, out _))
+                {
+                    return (DraftHandleKind.RangeEndArrow, -1);
+                }
+            }
+        }
+
+        // Priority 2: Variable station handles when active
         if (def.Parameters.VariableDraft && _conduit.Output is { StationAnchors.Count: > 0 } output)
         {
             // Check base dots first (small precise target)

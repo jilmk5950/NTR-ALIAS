@@ -1273,4 +1273,55 @@ public class DraftSolverTests
             Assert.InRange(System.Math.Abs(Vec3.Distance(b1, t1) - 10.0), 0.0, 1e-6);
         }
     }
+
+    [Fact]
+    public void ModifyRange_Parameters_ClampAndEnforceMinimumGap()
+    {
+        var pOff = new DraftParameters { ModifyRange = false, RangeStart = 0.25, RangeEnd = 0.75 };
+        Assert.Equal(0.0, pOff.EffectiveRangeStart);
+        Assert.Equal(1.0, pOff.EffectiveRangeEnd);
+
+        var pValid = new DraftParameters { ModifyRange = true, RangeStart = 0.20, RangeEnd = 0.80 };
+        Assert.InRange(System.Math.Abs(pValid.EffectiveRangeStart - 0.20), 0.0, 1e-9);
+        Assert.InRange(System.Math.Abs(pValid.EffectiveRangeEnd - 0.80), 0.0, 1e-9);
+
+        var pInverted = new DraftParameters { ModifyRange = true, RangeStart = 0.70, RangeEnd = 0.50 };
+        Assert.InRange(System.Math.Abs(pInverted.EffectiveRangeStart - 0.70), 0.0, 1e-9);
+        Assert.InRange(System.Math.Abs(pInverted.EffectiveRangeEnd - 0.72), 0.0, 1e-9);
+
+        var pNan = new DraftParameters { ModifyRange = true, RangeStart = double.NaN, RangeEnd = double.PositiveInfinity };
+        Assert.Equal(0.0, pNan.EffectiveRangeStart);
+        Assert.Equal(1.0, pNan.EffectiveRangeEnd);
+    }
+
+    [Fact]
+    public void ModifyRange_WithVariableDraft_RemappedActiveRangeRemainsNonRationalAndContinuous()
+    {
+        var samples = CreateLineSamples(new Vec3(4.0, 0.0, 0.0), new Vec3(16.0, 0.0, 0.0), Vec3.ZAxis, count: 33);
+        var input = new DraftSubChainInput { Samples = samples, SubChainIndex = 0 };
+
+        var res = DraftSurfaceSolver.Solve(input, new DraftParameters
+        {
+            ModifyRange = true,
+            RangeStart = 0.20,
+            RangeEnd = 0.80,
+            VariableDraft = true,
+            VariableStations = new[]
+            {
+                new VariableDraftStation(0.0, 4.0, 0.0),
+                new VariableDraftStation(1.0, 12.0, 10.0)
+            }
+        });
+
+        AssertAllNonRational(res);
+        Assert.Single(res.Patches);
+        Assert.InRange(res.MaxBaseG0Error, 0.0, 1e-4);
+
+        BSplineBasis.EvaluateSurface(res.Patches[0].Surface, 0.0, 0.0, out Vec3 b0, out _, out _, out _, out _, out _);
+        BSplineBasis.EvaluateSurface(res.Patches[0].Surface, 0.0, 1.0, out Vec3 t0, out _, out _, out _, out _, out _);
+        BSplineBasis.EvaluateSurface(res.Patches[0].Surface, 1.0, 0.0, out Vec3 b1, out _, out _, out _, out _, out _);
+        BSplineBasis.EvaluateSurface(res.Patches[0].Surface, 1.0, 1.0, out Vec3 t1, out _, out _, out _, out _, out _);
+        Assert.InRange(System.Math.Abs(Vec3.Distance(b0, t0) - 4.0), 0.0, 1e-3);
+        Assert.InRange(System.Math.Abs(Vec3.Distance(b1, t1) - 12.0), 0.0, 1e-3);
+    }
 }

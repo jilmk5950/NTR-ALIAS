@@ -107,7 +107,9 @@ public static class DraftChainResolver
         IReadOnlyList<BoundarySegmentRef> inputSegments,
         out ResolvedDraftChain? resolved,
         out string? errorMessage,
-        int sampleCount = 33)
+        int sampleCount = 33,
+        double rangeStart = 0.0,
+        double rangeEnd = 1.0)
     {
         resolved = null;
         errorMessage = null;
@@ -189,6 +191,11 @@ public static class DraftChainResolver
                 bool compClosedLoop = atoms.Count == 1
                     ? (atoms[0].Curve.IsClosed || chainStart.DistanceTo(chainEnd) <= closedTol)
                     : chainStart.DistanceTo(chainEnd) <= closedTol;
+
+                // Modify Range arc-length trimming (single open chain only), applied before G0 corner splitting
+                // so out-of-range corners are dropped automatically and exact non-rational segments stay locked.
+                if (componentGroups.Count == 1 && !compClosedLoop && (rangeStart > 1e-4 || rangeEnd < 1.0 - 1e-4))
+                    TrimAtomsToArcLengthRange(atoms, rangeStart, rangeEnd);
 
                 // Partition exploded atomic curves into contiguous G1 sub-chains split at G0 sharp corners (> ~5 deg).
                 var subChainAtomGroups = new List<List<AtomicCurveItem>>();
@@ -328,6 +335,114 @@ public static class DraftChainResolver
             Anchor = components[0].Anchor
         };
         return true;
+    }
+
+    /// <summary>
+    /// Trims a curve to the normalized arc-length interval [rangeStart, rangeEnd] with a minimum gap of 0.02.
+    /// </summary>
+    public static Curve? TrimCurveByNormalizedArcLength(Curve fullCurve, double rangeStart, double rangeEnd)
+    {
+        if (fullCurve is null || !fullCurve.IsValid)
+            return null;
+
+        double r0 = System.Math.Clamp(rangeStart, 0.0, 0.98);
+        double r1 = System.Math.Clamp(rangeEnd, r0 + 0.02, 1.0);
+        if (r0 <= 1e-4 && r1 >= 1.0 - 1e-4)
+            return fullCurve.DuplicateCurve();
+
+        if (!fullCurve.NormalizedLengthParameter(r0, out double t0))
+            t0 = fullCurve.Domain.ParameterAt(r0);
+        if (!fullCurve.NormalizedLengthParameter(r1, out double t1))
+            t1 = fullCurve.Domain.ParameterAt(r1);
+
+        if (t1 <= t0 + 1e-9)
+            return fullCurve.DuplicateCurve();
+
+        Curve? trimmed = fullCurve.Trim(t0, t1);
+        return (trimmed is not null && trimmed.IsValid) ? trimmed : fullCurve.DuplicateCurve();
+    }
+
+    private static void TrimAtomsToArcLengthRange(List<AtomicCurveItem> atoms, double rangeStart, double rangeEnd)
+    {
+        if (atoms.Count == 0)
+            return;
+
+        double r0 = System.Math.Clamp(rangeStart, 0.0, 0.98);
+        double r1 = System.Math.Clamp(rangeEnd, r0 + 0.02, 1.0);
+
+        var lengths = new double[atoms.Count];
+        double totalLen = 0.0;
+        for (int i = 0; i < atoms.Count; i++)
+        {
+            lengths[i] = System.Math.Max(atoms[i].Curve.GetLength(), 1e-6);
+            totalLen += lengths[i];
+        }
+        if (totalLen <= 1e-9)
+            return;
+
+        double trimStartArc = r0 * totalLen;
+        double trimEndArc = r1 * totalLen;
+        var trimmedAtoms = new List<AtomicCurveItem>(atoms.Count);
+        double cum = 0.0;
+
+        for (int i = 0; i < atoms.Count; i++)
+        {
+            AtomicCurveItem atom = atoms[i];
+            double atomLen = lengths[i];
+            double aStart = cum;
+            double aEnd = cum + atomLen;
+            cum = aEnd;
+
+            if (aEnd <= trimStartArc + 1e-6 || aStart >= trimEndArc - 1e-6)
+            {
+                atom.Dispose();
+                continue;
+            }
+
+            double keepStart = System.Math.Max(aStart, trimStartArc);
+            double keepEnd = System.Math.Min(aEnd, trimEndArc);
+
+            if (keepStart > aStart + 1e-6 || keepEnd < aEnd - 1e-6)
+            {
+                double f0 = System.Math.Clamp((keepStart - aStart) / atomLen, 0.0, 1.0);
+                double f1 = System.Math.Clamp((keepEnd - aStart) / atomLen, f0, 1.0);
+
+                if (!atom.Curve.NormalizedLengthParameter(f0, out double t0))
+                    t0 = atom.Curve.Domain.ParameterAt(f0);
+                if (!atom.Curve.NormalizedLengthParameter(f1, out double t1))
+                    t1 = atom.Curve.Domain.ParameterAt(f1);
+
+                Curve? subCrv = t1 > t0 + 1e-9 ? atom.Curve.Trim(t0, t1) : null;
+                if (subCrv is not null && subCrv.IsValid && subCrv.GetLength() > 1e-6)
+                {
+                    trimmedAtoms.Add(new AtomicCurveItem
+                    {
+                        Curve = subCrv,
+                        SourceRef = atom.SourceRef,
+                        SupportBrep = atom.SupportBrep,
+                        OwnsSupportBrep = atom.OwnsSupportBrep,
+                        SupportFaceIndex = atom.SupportFaceIndex
+                    });
+                    // Dispose only the old curve; SupportBrep ownership transferred to the trimmed replacement.
+                    atom.Curve.Dispose();
+                }
+                else
+                {
+                    subCrv?.Dispose();
+                    atom.Dispose();
+                }
+            }
+            else
+            {
+                trimmedAtoms.Add(atom);
+            }
+        }
+
+        if (trimmedAtoms.Count > 0)
+        {
+            atoms.Clear();
+            atoms.AddRange(trimmedAtoms);
+        }
     }
 
     private static List<List<BoundarySegmentRef>> PartitionIntoConnectedComponents(

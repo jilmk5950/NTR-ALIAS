@@ -71,6 +71,7 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
     }
     private bool _allHaveSupportSurface;
     private int _chainCount = 1;
+    private bool _isClosedLoop;
     private readonly SliderSettleGuard _sliderSettleGuard;
     private readonly UITimer _stepperCommitTimer;
     private bool _stepperTypingActive;
@@ -109,7 +110,7 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
     {
         Font = ControlWindowPrimitives.DiagFont,
         TextColor = ControlWindowPrimitives.MutedTextColor,
-        Text = "Variable Draft is disabled for multiple disjoint chains.",
+        Text = "Variable Draft & Modify Range are disabled for multiple disjoint chains.",
         Wrap = WrapMode.Word
     };
     private readonly Panel _multiChainVarHintPanel = new();
@@ -135,6 +136,17 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
     private readonly CheckBox _trimConvertCheck = ControlWindowPrimitives.CreateCheckBox(
         "Trim Convert", "Convert corner-trimmed flanges into clean untrimmed 4-sided surfaces (compatible with Crown)");
     private readonly Panel _trimConvertPanel = new();
+
+    // Modify Range controls (Phase 3 S2, open single chain only)
+    private readonly CheckBox _modifyRangeCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Modify Range", "Restrict draft to a partial [Start..End] arc-length range on open single chains");
+    private readonly Panel _modifyRangePanel = new();
+    private readonly Slider _rangeStartSlider = ControlWindowPrimitives.CreateSmoothSlider(0, 980, 100);
+    private readonly NumericStepper _rangeStartNum = ControlWindowPrimitives.CreateStepper(
+        0.00, 0.98, 0.01, 2, 62, "Normalized arc-length start ratio [0.00..0.98]");
+    private readonly Slider _rangeEndSlider = ControlWindowPrimitives.CreateSmoothSlider(20, 1000, 100);
+    private readonly NumericStepper _rangeEndNum = ControlWindowPrimitives.CreateStepper(
+        0.02, 1.00, 0.01, 2, 62, "Normalized arc-length end ratio [0.02..1.00]");
 
     // Crown controls (Phase 2 S1)
     private readonly DropDown _crownMode = ControlWindowPrimitives.CreateCompactDropDown("Off", "Proportional", "Absolute");
@@ -221,12 +233,12 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         dropDowns.AddRange(_vectorPanel.TrackedDropDowns);
         _allDropDowns = dropDowns.ToArray();
 
-        _allSteppers = [_lengthNum, _angleNum, _crownNum, _crownShapeNum, _crownPosNum, _uDegNum, _maxSpansNum, _dragSensNum];
+        _allSteppers = [_lengthNum, _angleNum, _rangeStartNum, _rangeEndNum, _crownNum, _crownShapeNum, _crownPosNum, _uDegNum, _maxSpansNum, _dragSensNum];
 
         var spaceControls = new List<Control>
         {
             _variableDraftCheck, _flipDirectionCheck, _flipAngleCheck, _doubleSidedCheck, _doubleSidedSingleCheck,
-            _intersectFlangesCheck, _trimConvertCheck, _flipCrownCheck, _bezierCheck, _explicitControlCheck,
+            _intersectFlangesCheck, _trimConvertCheck, _modifyRangeCheck, _flipCrownCheck, _bezierCheck, _explicitControlCheck,
             _showCvHullCheck, _showPullVectorCheck, _createHistoryCheck
         };
         spaceControls.AddRange(_vectorPanel.TrackedSpaceConsumingControls);
@@ -366,6 +378,21 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         };
         stack.Items.Add(_trimConvertPanel);
 
+        stack.Items.Add(_modifyRangeCheck);
+        _modifyRangePanel.Content = new StackLayout
+        {
+            Orientation = Orientation.Vertical,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Spacing = 3,
+            Padding = new Padding(12, 0, 0, 2),
+            Items =
+            {
+                ControlWindowPrimitives.MakeSliderRow("Start", _rangeStartSlider, _rangeStartNum, 44),
+                ControlWindowPrimitives.MakeSliderRow("End", _rangeEndSlider, _rangeEndNum, 44)
+            }
+        };
+        stack.Items.Add(_modifyRangePanel);
+
         stack.Items.Add(ControlWindowPrimitives.MakeSectionHeader("Crown"));
         stack.Items.Add(ControlWindowPrimitives.MakeLabeledRow("Crown Mode", _crownMode, 72));
         _crownDetailsPanel.Content = new StackLayout
@@ -397,6 +424,7 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         {
             Text = "Viewport: Drag Length tip arrow, Angle rotation arc arrow, or Crown arrow (Ctrl = 0.15x).\n" +
                    "Variable Draft: Shift+Click spine to add station, Shift+Click/Right-Click dot to remove, drag dot to slide (Osnap / Alt off).\n" +
+                   "Modify Range: Drag blue Start/End arrows along spine (Osnap / Alt off).\n" +
                    "MultiChain: Click per-chain ○──▶ arrows to flip Angle (Draft) or Normal (Normal). Quick right-click commits.",
             Font = ControlWindowPrimitives.DiagFont,
             TextColor = ControlWindowPrimitives.MutedTextColor,
@@ -625,6 +653,60 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         };
         _trimConvertCheck.CheckedChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
 
+        // Modify Range controls
+        _modifyRangeCheck.CheckedChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            UpdateConditionalVisibility();
+            EmitChanged();
+        };
+        _rangeStartSlider.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            double maxStart = System.Math.Max(0.0, _rangeEndNum.Value - 0.02);
+            double val = System.Math.Clamp(_rangeStartSlider.Value / 1000.0, 0.0, maxStart);
+            _rangeStartNum.Value = val;
+            _rangeStartSlider.Value = System.Math.Clamp((int)System.Math.Round(val * 1000.0), _rangeStartSlider.MinValue, _rangeStartSlider.MaxValue);
+            _suppressEvents = false;
+            EmitSliderDragging();
+        };
+        _rangeStartSlider.MouseUp += (_, _) => _sliderSettleGuard.CompleteNow();
+        _rangeStartNum.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            double maxStart = System.Math.Max(0.0, _rangeEndNum.Value - 0.02);
+            double val = System.Math.Clamp(_rangeStartNum.Value, 0.0, maxStart);
+            _rangeStartNum.Value = val;
+            _rangeStartSlider.Value = System.Math.Clamp((int)System.Math.Round(val * 1000.0), _rangeStartSlider.MinValue, _rangeStartSlider.MaxValue);
+            _suppressEvents = false;
+            EmitStepperChanged();
+        };
+        _rangeEndSlider.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            double minEnd = System.Math.Min(1.0, _rangeStartNum.Value + 0.02);
+            double val = System.Math.Clamp(_rangeEndSlider.Value / 1000.0, minEnd, 1.0);
+            _rangeEndNum.Value = val;
+            _rangeEndSlider.Value = System.Math.Clamp((int)System.Math.Round(val * 1000.0), _rangeEndSlider.MinValue, _rangeEndSlider.MaxValue);
+            _suppressEvents = false;
+            EmitSliderDragging();
+        };
+        _rangeEndSlider.MouseUp += (_, _) => _sliderSettleGuard.CompleteNow();
+        _rangeEndNum.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            double minEnd = System.Math.Min(1.0, _rangeStartNum.Value + 0.02);
+            double val = System.Math.Clamp(_rangeEndNum.Value, minEnd, 1.0);
+            _rangeEndNum.Value = val;
+            _rangeEndSlider.Value = System.Math.Clamp((int)System.Math.Round(val * 1000.0), _rangeEndSlider.MinValue, _rangeEndSlider.MaxValue);
+            _suppressEvents = false;
+            EmitStepperChanged();
+        };
+
         // Crown controls
         _crownMode.SelectedIndexChanged += (_, _) =>
         {
@@ -745,12 +827,15 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         }
     }
 
-    public void SetChainCount(int chainCount)
+    public void SetChainCount(int chainCount) => SetTopologyState(chainCount, _isClosedLoop);
+
+    public void SetTopologyState(int chainCount, bool isClosedLoop)
     {
-        int next = System.Math.Max(1, chainCount);
-        if (_chainCount == next)
+        int nextChains = System.Math.Max(1, chainCount);
+        if (_chainCount == nextChains && _isClosedLoop == isClosedLoop)
             return;
-        _chainCount = next;
+        _chainCount = nextChains;
+        _isClosedLoop = isClosedLoop;
         bool prevSuppress = _suppressEvents;
         _suppressEvents = true;
         try
@@ -763,12 +848,14 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         }
     }
 
-    public void SyncFromDefinition(DraftDefinition def, bool? allHaveSupportSurface = null, Vector3d? resolvedPullVector = null, int? chainCount = null)
+    public void SyncFromDefinition(DraftDefinition def, bool? allHaveSupportSurface = null, Vector3d? resolvedPullVector = null, int? chainCount = null, bool? isClosedLoop = null)
     {
         if (allHaveSupportSurface.HasValue)
             _allHaveSupportSurface = allHaveSupportSurface.Value;
         if (chainCount.HasValue)
             _chainCount = System.Math.Max(1, chainCount.Value);
+        if (isClosedLoop.HasValue)
+            _isClosedLoop = isClosedLoop.Value;
 
         _suppressEvents = true;
         try
@@ -794,6 +881,14 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
             _doubleSidedSingleCheck.Checked = p.DoubleSidedSingleSurface;
             _intersectFlangesCheck.Checked = p.IntersectFlanges;
             _trimConvertCheck.Checked = p.TrimConvert;
+
+            _modifyRangeCheck.Checked = p.ModifyRange;
+            double rStart = System.Math.Clamp(p.RangeStart, 0.0, 0.98);
+            double rEnd = System.Math.Clamp(p.RangeEnd, rStart + 0.02, 1.0);
+            _rangeStartNum.Value = rStart;
+            _rangeStartSlider.Value = System.Math.Clamp((int)System.Math.Round(rStart * 1000.0), _rangeStartSlider.MinValue, _rangeStartSlider.MaxValue);
+            _rangeEndNum.Value = rEnd;
+            _rangeEndSlider.Value = System.Math.Clamp((int)System.Math.Round(rEnd * 1000.0), _rangeEndSlider.MinValue, _rangeEndSlider.MaxValue);
 
             _crownMode.SelectedIndex = (int)p.CrownMode;
             UpdateCrownLimits();
@@ -877,6 +972,16 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
                 double crownVal = System.Math.Clamp(def.Parameters.Crown, _crownNum.MinValue, _crownNum.MaxValue);
                 _crownNum.Value = crownVal;
                 _crownSlider.Value = System.Math.Clamp((int)System.Math.Round(crownVal * crownScale), _crownSlider.MinValue, _crownSlider.MaxValue);
+            }
+
+            if (def.Parameters.ModifyRange)
+            {
+                double rStart = def.Parameters.EffectiveRangeStart;
+                double rEnd = def.Parameters.EffectiveRangeEnd;
+                _rangeStartNum.Value = rStart;
+                _rangeStartSlider.Value = System.Math.Clamp((int)System.Math.Round(rStart * 1000.0), _rangeStartSlider.MinValue, _rangeStartSlider.MaxValue);
+                _rangeEndNum.Value = rEnd;
+                _rangeEndSlider.Value = System.Math.Clamp((int)System.Math.Round(rEnd * 1000.0), _rangeEndSlider.MinValue, _rangeEndSlider.MaxValue);
             }
         }
         finally
@@ -984,7 +1089,10 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
             : string.Empty;
 
         string chainStr = output.ChainCount > 1 ? $"{output.ChainCount} chains · " : string.Empty;
-        string diag = $"{chainStr}{output.Breps.Count} surf · U deg {maxUDeg} ({maxUSpans} sp) · V deg {maxVDeg} ({maxVSpans} sp) · {g0Str}{cornerStr}";
+        string rangeStr = (_definition.Parameters.ModifyRange && !output.IsClosedLoop && !output.HasDisjointChains)
+            ? $" · Range [{_definition.Parameters.EffectiveRangeStart:F2}..{_definition.Parameters.EffectiveRangeEnd:F2}]"
+            : string.Empty;
+        string diag = $"{chainStr}{output.Breps.Count} surf · U deg {maxUDeg} ({maxUSpans} sp) · V deg {maxVDeg} ({maxVSpans} sp) · {g0Str}{cornerStr}{rangeStr}";
         if (hasWarning)
             diag += $"\n⚠ {output.WarningMessage}";
 
@@ -1035,6 +1143,12 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
         bool intersectOn = _intersectFlangesCheck.Checked == true;
         _trimConvertPanel.Visible = intersectOn;
         _trimConvertCheck.Enabled = intersectOn;
+
+        bool rangeAllowed = _chainCount <= 1 && !_isClosedLoop;
+        _modifyRangeCheck.Enabled = rangeAllowed;
+        if (!rangeAllowed)
+            _modifyRangeCheck.Checked = false;
+        _modifyRangePanel.Visible = rangeAllowed && _modifyRangeCheck.Checked == true;
 
         _crownDetailsPanel.Visible = _crownMode.SelectedIndex != (int)CrownMode.Off;
 
@@ -1092,6 +1206,9 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
             DoubleSidedSingleSurface = _doubleSidedSingleCheck.Checked == true,
             IntersectFlanges = _intersectFlangesCheck.Checked == true,
             TrimConvert = _trimConvertCheck.Checked == true,
+            ModifyRange = _chainCount <= 1 && !_isClosedLoop && _modifyRangeCheck.Checked == true,
+            RangeStart = System.Math.Clamp(_rangeStartNum.Value, 0.0, 0.98),
+            RangeEnd = System.Math.Clamp(_rangeEndNum.Value, System.Math.Clamp(_rangeStartNum.Value, 0.0, 0.98) + 0.02, 1.0),
             OutputType = (BlendOutputType)System.Math.Clamp(_outputType.SelectedIndex, 0, 1),
             BezierSurfaces = _bezierCheck.Checked == true,
             ExplicitControl = _explicitControlCheck.Checked == true,
