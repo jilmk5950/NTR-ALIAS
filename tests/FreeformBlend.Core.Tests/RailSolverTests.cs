@@ -1069,4 +1069,188 @@ public sealed class RailSolverTests
         // Without rebuild, v=0.5 clusters near y = 1.25; with rebuild (arc-length), v=0.5 sits near y = 5.0.
         Assert.True(pOn.Y - pOff.Y > 2.0, $"Expected Rebuild to move v=0.5 toward arc-length midpoint: pOff.Y={pOff.Y:F3}, pOn.Y={pOn.Y:F3}");
     }
+
+    [Fact]
+    public void MonoRail_1G1R_CurveSegments_SubRangeRailAndGen_DetachesGracefullyAndPreservesArcOrientation()
+    {
+        // Quarter-circle rail (radius 10 in XY plane) and radial Gen 1 at u=0.
+        const double R = 10.0;
+        var fullRail = MakeFreeCurve(u =>
+        {
+            double ang = u * (System.Math.PI * 0.5);
+            return new Vec3(R * System.Math.Cos(ang), R * System.Math.Sin(ang), 0.0);
+        }, count: 49);
+
+        var subRail = MakeFreeCurve(u =>
+        {
+            double ang = (0.25 + 0.50 * u) * (System.Math.PI * 0.5);
+            return new Vec3(R * System.Math.Cos(ang), R * System.Math.Sin(ang), 0.0);
+        }, count: 33);
+
+        var gen1 = MakeFreeCurve(v => new Vec3(R + 4.0 * (0.2 + 0.6 * v), 0.0, 0.0), count: 33);
+        Vec3 pivot = new(R, 0.0, 0.0);
+        var transportedGen1 = RailSolver.TransportMonoGenAlongRail(
+            gen1, fullRail, fromU: 0.0, toU: 0.25, MonoRailSweepMode.Natural, ref pivot);
+
+        // Pivot must land exactly at the quarter-circle angle pi/8.
+        double targetAng = 0.25 * (System.Math.PI * 0.5);
+        Vec3 expectedPivot = new(R * System.Math.Cos(targetAng), R * System.Math.Sin(targetAng), 0.0);
+        Assert.True(Vec3.Distance(pivot, expectedPivot) <= 0.02, $"pivot={pivot}, expected={expectedPivot}");
+
+        var res = RailSolver.Solve(new RailBoundaryInput
+        {
+            Gen1 = transportedGen1,
+            Rail1 = subRail,
+            Gen1DetachedByRange = true,
+            Rail1DetachedByRange = true,
+            MonoCustomGen1Pivot = pivot
+        }, new RailParameters
+        {
+            GenerationCount = 1,
+            RailCount = 1,
+            MonoSweepMode = MonoRailSweepMode.Natural,
+            CurveSegments = true,
+            Rail1RangeStart = 0.25,
+            Rail1RangeEnd = 0.75,
+            Gen1RangeStart = 0.20,
+            Gen1RangeEnd = 0.80,
+            Gen1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G2 },
+            Rail1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G2 },
+            ExplicitControl = true,
+            UDegree = 3,
+            USpans = 1,
+            VDegree = 3,
+            VSpans = 1
+        });
+
+        Assert.True(res.Success, res.ErrorMessage);
+        Assert.False(res.Surface!.IsRational);
+        Assert.Equal(RailEdgeContinuity.Free, res.EffectiveContinuities[0]);
+        Assert.Equal(RailEdgeContinuity.Free, res.EffectiveContinuities[2]);
+
+        // At u=0, v=0 radius must match inner trimmed Gen 1 offset (R + 0.8 = 10.8).
+        BSplineBasis.EvaluateSurface(res.Surface, 0.0, 0.0, out Vec3 p00, out _, out _, out _, out _, out _);
+        double rad00 = System.Math.Sqrt(p00.X * p00.X + p00.Y * p00.Y);
+        Assert.InRange(rad00, 10.75, 10.85);
+    }
+
+    [Fact]
+    public void MonoRail_1G1R_CurveSegments_EndTrimOnly_PreservesGen1AndRail1G2()
+    {
+        static (double Z, double Zx, double Zy, double Zxx, double Zxy, double Zyy) Flat(double x, double y) =>
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+        // End trim only (RangeStart = 0.0, RangeEnd = 0.6): neither Gen 1 nor Rail 1 is detached.
+        var rail1 = MakeHeightfieldBoundary(u => (12.0 * u, 0.0), Flat, _ => Vec3.YAxis, count: 33);
+        var gen1 = MakeHeightfieldBoundary(v => (0.0, 6.0 * v), Flat, _ => Vec3.XAxis, count: 33);
+
+        var res = RailSolver.Solve(new RailBoundaryInput
+        {
+            Gen1 = gen1,
+            Rail1 = rail1,
+            Gen1DetachedByRange = false,
+            Rail1DetachedByRange = false
+        }, new RailParameters
+        {
+            GenerationCount = 1,
+            RailCount = 1,
+            CurveSegments = true,
+            Rail1RangeStart = 0.0,
+            Rail1RangeEnd = 0.6,
+            Gen1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G2 },
+            Rail1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G2 },
+            ExplicitControl = true,
+            UDegree = 3,
+            USpans = 1,
+            VDegree = 3,
+            VSpans = 1
+        });
+
+        Assert.True(res.Success, res.ErrorMessage);
+        Assert.Equal(RailEdgeContinuity.G2, res.EffectiveContinuities[0]);
+        Assert.Equal(RailEdgeContinuity.G2, res.EffectiveContinuities[2]);
+        Assert.True(res.Gen1Metrics.MaxPositionError <= 1e-4);
+        Assert.True(res.Rail1Metrics.MaxPositionError <= 1e-4);
+    }
+
+    [Fact]
+    public void BiRail_1G2R_CurveSegments_AsymmetricRailRanges_KeepsBothRailsG2AndDetachesGen1()
+    {
+        static (double Z, double Zx, double Zy, double Zxx, double Zxy, double Zyy) Flat(double x, double y) =>
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+        // Rail 1 trimmed to [0.20, 0.80] (x: 4..16); Rail 2 trimmed to [0.10, 0.90] (x: 2..18).
+        var rail1 = MakeHeightfieldBoundary(u => (4.0 + 12.0 * u, 0.0), Flat, _ => Vec3.YAxis, count: 33);
+        var rail2 = MakeHeightfieldBoundary(u => (2.0 + 16.0 * u, 10.0), Flat, _ => -Vec3.YAxis, count: 33);
+        var gen1 = MakeHeightfieldBoundary(v => (0.0, 10.0 * v), Flat, _ => Vec3.XAxis, count: 33);
+
+        var res = RailSolver.Solve(new RailBoundaryInput
+        {
+            Gen1 = gen1,
+            Rail1 = rail1,
+            Rail2 = rail2,
+            Gen1DetachedByRange = true
+        }, new RailParameters
+        {
+            GenerationCount = 1,
+            RailCount = 2,
+            CurveSegments = true,
+            Rail1RangeStart = 0.20,
+            Rail1RangeEnd = 0.80,
+            Rail2RangeStart = 0.10,
+            Rail2RangeEnd = 0.90,
+            Gen1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G2 },
+            Rail1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G2 },
+            Rail2 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G2 },
+            ExplicitControl = true,
+            UDegree = 3,
+            USpans = 1,
+            VDegree = 5,
+            VSpans = 1
+        });
+
+        Assert.True(res.Success, res.ErrorMessage);
+        Assert.False(res.Surface!.IsRational);
+        Assert.Equal(RailEdgeContinuity.Free, res.EffectiveContinuities[0]);
+        Assert.Equal(RailEdgeContinuity.G2, res.EffectiveContinuities[2]);
+        Assert.Equal(RailEdgeContinuity.G2, res.EffectiveContinuities[3]);
+        Assert.True(res.Rail1Metrics.MaxPositionError <= 1e-4);
+        Assert.True(res.Rail2Metrics.MaxPositionError <= 1e-4);
+
+        BSplineBasis.EvaluateSurface(res.Surface, 0.0, 0.0, out Vec3 p00, out _, out _, out _, out _, out _);
+        BSplineBasis.EvaluateSurface(res.Surface, 1.0, 1.0, out Vec3 p11, out _, out _, out _, out _, out _);
+        Assert.InRange(p00.X, 3.99, 4.01);
+        Assert.InRange(p11.X, 17.99, 18.01);
+    }
+
+    [Fact]
+    public void RailParameters_CurveSegments_ClampingAndMultiGenInactivation()
+    {
+        var clamped = new RailParameters
+        {
+            GenerationCount = 1,
+            RailCount = 2,
+            CurveSegments = true,
+            Rail1RangeStart = -0.5,
+            Rail1RangeEnd = 0.0,
+            Rail2RangeStart = 1.2,
+            Rail2RangeEnd = 0.5,
+            Gen1RangeStart = 0.3,
+            Gen1RangeEnd = 0.7
+        };
+        Assert.True(clamped.HasEffectiveCurveSegments);
+        Assert.Equal(0.0, clamped.EffectiveRail1RangeStart);
+        Assert.Equal(RailParameters.MinCurveSegmentGap, clamped.EffectiveRail1RangeEnd, precision: 6);
+        Assert.Equal(1.0 - RailParameters.MinCurveSegmentGap, clamped.EffectiveRail2RangeStart, precision: 6);
+        Assert.Equal(1.0, clamped.EffectiveRail2RangeEnd, precision: 6);
+        // Gen 1 range is inactive in Bi-Rail mode.
+        Assert.Equal(0.0, clamped.EffectiveGen1RangeStart);
+        Assert.Equal(1.0, clamped.EffectiveGen1RangeEnd);
+
+        // Curve Segments automatically inactive in 2-Gen and 2+ Multi-Gen modes.
+        var multi = clamped with { GenerationCount = 2 };
+        Assert.False(multi.HasEffectiveCurveSegments);
+        Assert.Equal(0.0, multi.EffectiveRail1RangeStart);
+        Assert.Equal(1.0, multi.EffectiveRail1RangeEnd);
+    }
 }

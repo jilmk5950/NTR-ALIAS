@@ -24,6 +24,9 @@ public sealed class RailSolveOutput : IDisposable
     /// <summary>Trimmed oriented active boundary curves indexed by slot (0=Gen1, 1=Gen2, 2=Rail1, 3=Rail2).</summary>
     public required Curve?[] BoundaryCurves { get; init; }
 
+    /// <summary>Full un-trimmed oriented guide curves for Curve Segments sliding arrows (0=Gen1, 2=Rail1, 3=Rail2).</summary>
+    public Curve?[] FullRangeCurves { get; init; } = new Curve?[4];
+
     /// <summary>Trimmed oriented display curves for interior generation curves in 2+ multi-gen mode.</summary>
     public Curve?[] InteriorGenCurves { get; init; } = Array.Empty<Curve?>();
 
@@ -42,6 +45,8 @@ public sealed class RailSolveOutput : IDisposable
         Brep.Dispose();
         for (int i = 0; i < BoundaryCurves.Length; i++)
             BoundaryCurves[i]?.Dispose();
+        for (int i = 0; i < FullRangeCurves.Length; i++)
+            FullRangeCurves[i]?.Dispose();
         for (int i = 0; i < InteriorGenCurves.Length; i++)
             InteriorGenCurves[i]?.Dispose();
     }
@@ -57,6 +62,7 @@ public sealed class RailSampledInputCache : IDisposable
     public required RailResolvedTopology Topology { get; init; }
     public required RailBoundaryInput BoundaryInput { get; init; }
     public required Curve?[] BoundaryCurves { get; init; }
+    public required Curve?[] FullRangeCurves { get; init; }
     public required Curve?[] InteriorGenCurves { get; init; }
     public required bool[] BoundaryActive { get; init; }
     public required bool[] BoundaryHasSurface { get; init; }
@@ -66,11 +72,20 @@ public sealed class RailSampledInputCache : IDisposable
     public required int InteriorGenCount { get; init; }
     public required bool RebuildInteriorGens { get; init; }
     public required int RailCount { get; init; }
+    public required bool CurveSegments { get; init; }
+    public required double Rail1RangeStart { get; init; }
+    public required double Rail1RangeEnd { get; init; }
+    public required double Rail2RangeStart { get; init; }
+    public required double Rail2RangeEnd { get; init; }
+    public required double Gen1RangeStart { get; init; }
+    public required double Gen1RangeEnd { get; init; }
 
     public void Dispose()
     {
         for (int i = 0; i < BoundaryCurves.Length; i++)
             BoundaryCurves[i]?.Dispose();
+        for (int i = 0; i < FullRangeCurves.Length; i++)
+            FullRangeCurves[i]?.Dispose();
         for (int i = 0; i < InteriorGenCurves.Length; i++)
             InteriorGenCurves[i]?.Dispose();
     }
@@ -120,11 +135,19 @@ public static class RailSolveService
             && cache.GenerationCount == p.EffectiveGenerationCount
             && cache.InteriorGenCount == def.InteriorGenSegments.Count
             && cache.RebuildInteriorGens == p.RebuildInteriorGens
-            && cache.RailCount == p.EffectiveRailCount;
+            && cache.RailCount == p.EffectiveRailCount
+            && cache.CurveSegments == p.CurveSegments
+            && System.Math.Abs(cache.Rail1RangeStart - p.EffectiveRail1RangeStart) <= 1e-6
+            && System.Math.Abs(cache.Rail1RangeEnd - p.EffectiveRail1RangeEnd) <= 1e-6
+            && System.Math.Abs(cache.Rail2RangeStart - p.EffectiveRail2RangeStart) <= 1e-6
+            && System.Math.Abs(cache.Rail2RangeEnd - p.EffectiveRail2RangeEnd) <= 1e-6
+            && System.Math.Abs(cache.Gen1RangeStart - p.EffectiveGen1RangeStart) <= 1e-6
+            && System.Math.Abs(cache.Gen1RangeEnd - p.EffectiveGen1RangeEnd) <= 1e-6;
 
         NurbsSurface? nurbs = null;
         Brep? brep = null;
         Curve?[] outputCurves = new Curve?[4];
+        Curve?[] outputFullCurves = new Curve?[4];
         Curve?[] outputInteriorCurves = Array.Empty<Curve?>();
         bool transferred = false;
 
@@ -175,7 +198,10 @@ public static class RailSolveService
 
             // Always duplicate cached curves because RailSolveOutput.Dispose() owns and disposes its curves.
             for (int s = 0; s < 4; s++)
+            {
                 outputCurves[s] = activeCache.BoundaryCurves[s]?.DuplicateCurve();
+                outputFullCurves[s] = activeCache.FullRangeCurves[s]?.DuplicateCurve();
+            }
 
             if (activeCache.InteriorGenCurves.Length > 0)
             {
@@ -209,6 +235,7 @@ public static class RailSolveService
                 BoundaryInput = boundaryInput,
                 ResolvedTopology = topo,
                 BoundaryCurves = outputCurves,
+                FullRangeCurves = outputFullCurves,
                 InteriorGenCurves = outputInteriorCurves,
                 BoundaryMidpoints = midpoints,
                 BoundaryActive = active,
@@ -230,7 +257,10 @@ public static class RailSolveService
                 nurbs?.Dispose();
                 brep?.Dispose();
                 for (int s = 0; s < 4; s++)
+                {
                     outputCurves[s]?.Dispose();
+                    outputFullCurves[s]?.Dispose();
+                }
                 for (int m = 0; m < outputInteriorCurves.Length; m++)
                     outputInteriorCurves[m]?.Dispose();
             }
@@ -283,6 +313,7 @@ public static class RailSolveService
 
         var contexts = new SampledBoundaryContext?[4];
         var curves = new Curve?[4];
+        var fullRangeCurves = new Curve?[4];
         Curve?[] interiorCurves = Array.Empty<Curve?>();
         SampledBoundaryContext?[] interiorContexts = Array.Empty<SampledBoundaryContext?>();
         bool transferred = false;
@@ -332,14 +363,100 @@ public static class RailSolveService
             int[] sampleCounts = [samplesV, samplesV, samplesU, samplesU];
             var active = new bool[4];
             var hasSurface = new bool[4];
+            var effectiveSpecs = new ResolvedRailEdgeSpec?[4];
+            bool curveSegsOn = p.HasEffectiveCurveSegments;
+            double r1S = p.EffectiveRail1RangeStart;
+            double r1E = p.EffectiveRail1RangeEnd;
+            double r2S = p.EffectiveRail2RangeStart;
+            double r2E = p.EffectiveRail2RangeEnd;
+            double g1S = p.EffectiveGen1RangeStart;
+            double g1E = p.EffectiveGen1RangeEnd;
+
+            EdgeBoundaryInput? fullMonoRail1ForTransport = null;
+            Vec3? customMonoGen1Pivot = null;
+            bool gen1DetachedByRange = false;
+            bool rail1DetachedByRange = false;
+            double effMonoRail1AttachU = topo.MonoRail1AttachU;
 
             for (int s = 0; s < 4; s++)
             {
                 var specOpt = topo.GetSlot(s);
                 if (!specOpt.HasValue)
                     continue;
+                effectiveSpecs[s] = specOpt.Value;
+            }
 
-                var spec = specOpt.Value;
+            if (curveSegsOn)
+            {
+                int[] rangeSlots = p.IsMonoRail ? [0, 2] : [2, 3];
+                foreach (int rs in rangeSlots)
+                {
+                    if (!effectiveSpecs[rs].HasValue)
+                        continue;
+
+                    var baseSpec = effectiveSpecs[rs]!.Value;
+                    var orderedBase = BoundaryChainSampler.OrderSegments(doc, baseSpec.Segments, out Curve? rawBaseCurve);
+                    if (orderedBase.Count == 0 || rawBaseCurve is null)
+                    {
+                        rawBaseCurve?.Dispose();
+                        continue;
+                    }
+
+                    try
+                    {
+                        // Extract oriented guide curve covering the full base [RangeStart..RangeEnd].
+                        using var baseCtx = SampleEdge(doc, baseSpec, sampleCounts[rs], flipTangent: false, oppositeMidPoint: null);
+                        fullRangeCurves[rs] = ExtractTrimmedOrientedCurve(baseCtx, baseSpec);
+
+                        if (p.IsMonoRail && rs == 2 && r1S > 0.005)
+                            fullMonoRail1ForTransport = baseCtx.BoundaryInput;
+
+                        if (p.IsMonoRail && rs == 0 && fullRangeCurves[0] is not null)
+                        {
+                            double pivV = System.Math.Clamp(topo.MonoGen1AttachV, 0.0, 1.0);
+                            if (!fullRangeCurves[0]!.NormalizedLengthParameter(pivV, out double tPiv))
+                                tPiv = fullRangeCurves[0]!.Domain.ParameterAt(pivV);
+                            customMonoGen1Pivot = RhinoEdgeSampler.ToVec3(fullRangeCurves[0]!.PointAt(tPiv));
+                        }
+
+                        double subS = rs == 0 ? g1S : (rs == 2 ? r1S : r2S);
+                        double subE = rs == 0 ? g1E : (rs == 2 ? r1E : r2E);
+                        effectiveSpecs[rs] = RailBoundaryResolver.ApplySubRange(baseSpec, rawBaseCurve, subS, subE);
+                    }
+                    finally
+                    {
+                        rawBaseCurve.Dispose();
+                    }
+                }
+
+                if (p.IsMonoRail)
+                {
+                    if (r1S > 0.005)
+                    {
+                        gen1DetachedByRange = true;
+                        effMonoRail1AttachU = 0.0;
+                    }
+                    if (g1S > 0.005 || g1E < 0.995)
+                    {
+                        if (topo.MonoGen1AttachV < g1S - 0.02 || topo.MonoGen1AttachV > g1E + 0.02 ||
+                            (topo.MonoGen1AttachV <= 0.02 && g1S > 0.02))
+                        {
+                            rail1DetachedByRange = true;
+                        }
+                    }
+                }
+                else
+                {
+                    gen1DetachedByRange = r1S > 0.005 || r2S > 0.005;
+                }
+            }
+
+            for (int s = 0; s < 4; s++)
+            {
+                if (!effectiveSpecs[s].HasValue)
+                    continue;
+
+                var spec = effectiveSpecs[s]!.Value;
                 active[s] = true;
                 Point3d intRef = interiorRefs[s].IsValid ? interiorRefs[s] : topo.Centroid;
 
@@ -360,6 +477,15 @@ public static class RailSolveService
                                 Array.Exists(ctx.BoundaryInput.Samples, pt => pt.HasSurface);
 
                 curves[s] = ExtractTrimmedOrientedCurve(ctx, spec);
+            }
+
+            EdgeBoundaryInput gen1Input = WithAdjacentTangents(contexts[0]!.BoundaryInput, startInward[0], endInward[0]);
+            if (curveSegsOn && p.IsMonoRail && r1S > 0.005 && fullMonoRail1ForTransport is not null)
+            {
+                Vec3 pivot = customMonoGen1Pivot ?? gen1Input.Samples[0].Position;
+                gen1Input = RailSolver.TransportMonoGenAlongRail(
+                    gen1Input, fullMonoRail1ForTransport, topo.MonoRail1AttachU, r1S, p.MonoSweepMode, ref pivot);
+                customMonoGen1Pivot = pivot;
             }
 
             int intCount = topo.InteriorGens.Length;
@@ -463,18 +589,23 @@ public static class RailSolveService
 
             var boundaryInput = new RailBoundaryInput
             {
-                Gen1 = WithAdjacentTangents(contexts[0]!.BoundaryInput, startInward[0], endInward[0]),
+                Gen1 = gen1Input,
                 Gen2 = contexts[1] is not null ? WithAdjacentTangents(contexts[1]!.BoundaryInput, startInward[1], endInward[1]) : null,
                 Rail1 = rail1Input,
                 Rail2 = rail2Input,
                 MonoGen1AttachV = topo.MonoGen1AttachV,
-                MonoRail1AttachU = topo.MonoRail1AttachU,
+                MonoRail1AttachU = effMonoRail1AttachU,
                 MonoGen2AttachV = topo.MonoGen2AttachV,
                 InteriorGens = interiorInputs,
                 InteriorGenU = interiorU,
                 InteriorGenMonoAttachV = interiorMonoAttachV,
                 InteriorGenRail1U = Array.Empty<double>(),
-                InteriorGenRail2U = Array.Empty<double>()
+                InteriorGenRail2U = Array.Empty<double>(),
+                Gen1DetachedByRange = gen1DetachedByRange,
+                Rail1DetachedByRange = rail1DetachedByRange,
+                MonoCustomGen1Pivot = (curveSegsOn && p.IsMonoRail && (g1S > 0.005 || g1E < 0.995 || r1S > 0.005))
+                    ? customMonoGen1Pivot
+                    : null
             };
 
             built = new RailSampledInputCache
@@ -482,6 +613,7 @@ public static class RailSolveService
                 Topology = topo,
                 BoundaryInput = boundaryInput,
                 BoundaryCurves = curves,
+                FullRangeCurves = fullRangeCurves,
                 InteriorGenCurves = interiorCurves,
                 BoundaryActive = active,
                 BoundaryHasSurface = hasSurface,
@@ -490,7 +622,14 @@ public static class RailSolveService
                 GenerationCount = p.EffectiveGenerationCount,
                 InteriorGenCount = def.InteriorGenSegments.Count,
                 RebuildInteriorGens = p.RebuildInteriorGens,
-                RailCount = p.EffectiveRailCount
+                RailCount = p.EffectiveRailCount,
+                CurveSegments = p.CurveSegments,
+                Rail1RangeStart = r1S,
+                Rail1RangeEnd = r1E,
+                Rail2RangeStart = r2S,
+                Rail2RangeEnd = r2E,
+                Gen1RangeStart = g1S,
+                Gen1RangeEnd = g1E
             };
 
             transferred = true;
@@ -511,7 +650,10 @@ public static class RailSolveService
             if (!transferred)
             {
                 for (int s = 0; s < 4; s++)
+                {
                     curves[s]?.Dispose();
+                    fullRangeCurves[s]?.Dispose();
+                }
                 for (int m = 0; m < interiorCurves.Length; m++)
                     interiorCurves[m]?.Dispose();
             }

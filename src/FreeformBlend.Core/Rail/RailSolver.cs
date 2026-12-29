@@ -66,6 +66,19 @@ public static class RailSolver
         RailSweepBuilder.SynchronizeBiRailEdgeSamples(railEdge, canonicalU, railU);
 
     /// <summary>
+    /// Transports a 1-Gen Mono-Rail generation curve along the full rail from <paramref name="fromU"/> to
+    /// <paramref name="toU"/> using RMF (Natural) or translation (Parallel).
+    /// </summary>
+    public static EdgeBoundaryInput TransportMonoGenAlongRail(
+        EdgeBoundaryInput gen1,
+        EdgeBoundaryInput fullRail1,
+        double fromU,
+        double toU,
+        MonoRailSweepMode mode,
+        ref Vec3 pivot) =>
+        RailSweepBuilder.TransportMonoGenAlongRail(gen1, fullRail1, fromU, toU, mode, ref pivot);
+
+    /// <summary>
     /// Solves a pure non-rational Alias-style Rail surface for 1/2/2+ Generation curves and 1/2 Rail curves.
     /// </summary>
     public static RailSolveResult Solve(
@@ -207,9 +220,9 @@ public static class RailSolver
 
             bool canEnforceBoundary = s switch
             {
-                0 => gen1OnU0 && !monoGenShifted,
+                0 => gen1OnU0 && !monoGenShifted && !input.Gen1DetachedByRange,
                 1 => isActive[1] && !monoGenShifted,
-                2 => rail1OnV0 && !monoRailShifted,
+                2 => rail1OnV0 && !monoRailShifted && !input.Rail1DetachedByRange,
                 3 => isActive[3],
                 _ => false
             };

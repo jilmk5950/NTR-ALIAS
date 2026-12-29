@@ -88,9 +88,11 @@ public sealed class RailEditSession : IInteractiveToolSession, IDisposable
         };
 
         _mouseCallback = new RailMouseCallback(
+            _doc,
             _conduit,
             () => _definition.Clone(),
-            OnViewportPillEdited,
+            OnViewportEdited,
+            OnDragCompleted,
             CommitAndClose,
             () => _doc.Views.Redraw());
 
@@ -347,8 +349,15 @@ public sealed class RailEditSession : IInteractiveToolSession, IDisposable
         }
     }
 
-    private void OnViewportPillEdited(RailDefinition updated)
+    private void OnViewportEdited(RailDefinition updated, bool isDragging)
     {
+        if (isDragging)
+        {
+            _dialog.SyncDragRangesOnly(updated.Parameters);
+            OnDialogSliderDragging(updated);
+            return;
+        }
+
         _definition = updated;
         _conduit.Definition = _definition;
         _undoStack.Push(_definition);
@@ -617,10 +626,16 @@ public sealed class RailEditSession : IInteractiveToolSession, IDisposable
         string intSummary = _definition.Parameters.HasMultiGen
             ? $", IntG0={res.MaxInteriorGenError:F4}"
             : string.Empty;
+        string rangeSummary = _definition.Parameters.HasEffectiveCurveSegments
+            ? $" | Range R1[{_definition.Parameters.EffectiveRail1RangeStart:F2}..{_definition.Parameters.EffectiveRail1RangeEnd:F2}]"
+              + (_definition.Parameters.IsBiRail
+                  ? $" R2[{_definition.Parameters.EffectiveRail2RangeStart:F2}..{_definition.Parameters.EffectiveRail2RangeEnd:F2}]"
+                  : $" G1[{_definition.Parameters.EffectiveGen1RangeStart:F2}..{_definition.Parameters.EffectiveGen1RangeEnd:F2}]")
+            : string.Empty;
 
         RhinoApp.WriteLine(
             $"FreeformRail [{modeTag} {structTag}] U(deg={srf.UDegree},sp={srf.USpans}) V(deg={srf.VDegree},sp={srf.VSpans}) | " +
-            $"G0={maxG0:F4}, G1={maxG1:F3}°, G2={g2Text}{intSummary}");
+            $"G0={maxG0:F4}, G1={maxG1:F3}°, G2={g2Text}{intSummary}{rangeSummary}");
 
         foreach (string w in res.Warnings)
             RhinoApp.WriteLine($"FreeformRail Warning: {w}");
@@ -692,6 +707,13 @@ public sealed class RailEditSession : IInteractiveToolSession, IDisposable
         a.BiSweepMode != b.BiSweepMode ||
         a.TransformControl != b.TransformControl ||
         a.RebuildInteriorGens != b.RebuildInteriorGens ||
+        a.CurveSegments != b.CurveSegments ||
+        System.Math.Abs(a.Rail1RangeStart - b.Rail1RangeStart) > 1e-6 ||
+        System.Math.Abs(a.Rail1RangeEnd - b.Rail1RangeEnd) > 1e-6 ||
+        System.Math.Abs(a.Rail2RangeStart - b.Rail2RangeStart) > 1e-6 ||
+        System.Math.Abs(a.Rail2RangeEnd - b.Rail2RangeEnd) > 1e-6 ||
+        System.Math.Abs(a.Gen1RangeStart - b.Gen1RangeStart) > 1e-6 ||
+        System.Math.Abs(a.Gen1RangeEnd - b.Gen1RangeEnd) > 1e-6 ||
         System.Math.Abs(a.GenBlendValue - b.GenBlendValue) > 1e-9 ||
         a.ExplicitControl != b.ExplicitControl ||
         a.UDegree != b.UDegree ||

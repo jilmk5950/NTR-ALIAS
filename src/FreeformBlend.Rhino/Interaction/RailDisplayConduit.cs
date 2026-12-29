@@ -14,9 +14,24 @@ using Rhino.Geometry;
 namespace FreeformBlend.Rhino.Interaction;
 
 /// <summary>
+/// Viewport handle identifier for Curve Segments partial-range sliding arrows (1-Gen mode).
+/// </summary>
+public enum RailRangeHandleKind
+{
+    None = 0,
+    Rail1Start = 1,
+    Rail1End = 2,
+    Rail2Start = 3,
+    Rail2End = 4,
+    Gen1Start = 5,
+    Gen1End = 6
+}
+
+/// <summary>
 /// DisplayConduit for Alias-style Rail surfacing:
 /// draws optional CV control hull, active color-coded boundary highlight curves (Gen 1/2, Rail 1/2),
 /// clickable midpoint continuity pill tags, real-time boundary deviation combs,
+/// Curve Segments blue bidirectional sliding arrows (1-Gen mode),
 /// and Alias-style corner Warning Arrows (10x tighter internal G0 check).
 /// </summary>
 public sealed class RailDisplayConduit : DisplayConduit, IDisposable
@@ -59,6 +74,15 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
 
     /// <summary>0-based corner Warning Arrow index currently showing an expanded gap bubble, or -1.</summary>
     public int InspectedWarningIndex { get; set; } = -1;
+
+    /// <summary>Currently hovered Curve Segments sliding arrow handle.</summary>
+    public RailRangeHandleKind HoveredRangeHandle { get; set; } = RailRangeHandleKind.None;
+
+    /// <summary>Currently dragged Curve Segments sliding arrow handle.</summary>
+    public RailRangeHandleKind ActiveRangeHandle { get; set; } = RailRangeHandleKind.None;
+
+    /// <summary>Active Rhino Osnap hit shown while dragging a Curve Segments sliding arrow.</summary>
+    public CurveOsnapHit? ActiveOsnapHit { get; set; }
 
     public RailDisplayConduit()
     {
@@ -400,6 +424,85 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
         return $"{prefix}: {contText} {mark}";
     }
 
+    /// <summary>
+    /// Computes viewport geometry for one Curve Segments sliding double arrow in 1-Gen mode.
+    /// </summary>
+    public bool TryGetRangeArrowGeometry(
+        RhinoViewport viewport,
+        RailRangeHandleKind handle,
+        out Point3d anchorPt,
+        out Vector3d inwardDir,
+        out double halfLen,
+        out bool drawNegative,
+        out string hoverTag,
+        out int slotIndex)
+    {
+        anchorPt = Point3d.Unset;
+        inwardDir = Vector3d.Unset;
+        halfLen = 0.0;
+        drawNegative = false;
+        hoverTag = string.Empty;
+        slotIndex = -1;
+
+        if (Definition is not { Parameters.HasEffectiveCurveSegments: true } def ||
+            Output is not { SolveResult.Success: true } output)
+        {
+            return false;
+        }
+
+        var p = def.Parameters;
+        bool isStart;
+        double frac;
+        string prefix;
+
+        switch (handle)
+        {
+            case RailRangeHandleKind.Rail1Start:
+                slotIndex = 2; isStart = true; frac = p.EffectiveRail1RangeStart; prefix = "R1 Start"; break;
+            case RailRangeHandleKind.Rail1End:
+                slotIndex = 2; isStart = false; frac = p.EffectiveRail1RangeEnd; prefix = "R1 End"; break;
+            case RailRangeHandleKind.Rail2Start when p.IsBiRail:
+                slotIndex = 3; isStart = true; frac = p.EffectiveRail2RangeStart; prefix = "R2 Start"; break;
+            case RailRangeHandleKind.Rail2End when p.IsBiRail:
+                slotIndex = 3; isStart = false; frac = p.EffectiveRail2RangeEnd; prefix = "R2 End"; break;
+            case RailRangeHandleKind.Gen1Start when p.IsMonoRail:
+                slotIndex = 0; isStart = true; frac = p.EffectiveGen1RangeStart; prefix = "G1 Start"; break;
+            case RailRangeHandleKind.Gen1End when p.IsMonoRail:
+                slotIndex = 0; isStart = false; frac = p.EffectiveGen1RangeEnd; prefix = "G1 End"; break;
+            default:
+                return false;
+        }
+
+        Curve? fullCrv = output.FullRangeCurves.Length > slotIndex ? output.FullRangeCurves[slotIndex] : null;
+        if (fullCrv is null || !fullCrv.IsValid)
+            return false;
+
+        double totalLen = fullCrv.GetLength();
+        if (totalLen <= 1e-6)
+            return false;
+
+        if (!fullCrv.NormalizedLengthParameter(frac, out double t))
+            t = fullCrv.Domain.ParameterAt(frac);
+
+        anchorPt = fullCrv.PointAt(t);
+        inwardDir = fullCrv.TangentAt(t);
+        if (!anchorPt.IsValid || !inwardDir.IsValid || !inwardDir.Unitize())
+            return false;
+
+        if (!isStart)
+            inwardDir.Reverse();
+
+        drawNegative = isStart ? frac > 0.005 : frac < 0.995;
+        hoverTag = $"{prefix} {frac:F2}";
+        double refWorldLen = System.Math.Max(totalLen * 0.1, 1.0);
+        if (viewport.GetWorldToScreenScale(anchorPt, out double pxPerUnit) && pxPerUnit > 1e-6)
+            halfLen = 26.0 / pxPerUnit;
+        else
+            halfLen = refWorldLen;
+
+        return true;
+    }
+
     protected override void ObjectCulling(CullObjectEventArgs e)
     {
         try
@@ -447,6 +550,16 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
                     Curve? ic = output.InteriorGenCurves[m];
                     if (ic is not null)
                         bbox.Union(ic.GetBoundingBox(false));
+                }
+
+                if (Definition is { Parameters.HasEffectiveCurveSegments: true })
+                {
+                    for (int i = 0; i < output.FullRangeCurves.Length; i++)
+                    {
+                        Curve? fc = output.FullRangeCurves[i];
+                        if (fc is not null)
+                            bbox.Union(fc.GetBoundingBox(false));
+                    }
                 }
 
                 if (output.ResolvedTopology?.CornerWarnings is { Length: > 0 } warnings)
@@ -557,6 +670,43 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
                 if (ic is not null)
                     display.DrawCurve(ic, intCol, 2);
             }
+        }
+
+        // 2c. Curve Segments full guide curves + blue bidirectional sliding arrows (1-Gen mode)
+        if (def.Parameters.HasEffectiveCurveSegments)
+        {
+            Color guideCol = Color.FromArgb(110, 140, 175);
+            for (int i = 0; i < output.FullRangeCurves.Length; i++)
+            {
+                Curve? fc = output.FullRangeCurves[i];
+                if (fc is not null)
+                    display.DrawCurve(fc, guideCol, 1);
+            }
+
+            RailRangeHandleKind[] activeHandles = def.Parameters.IsBiRail
+                ? [RailRangeHandleKind.Rail1Start, RailRangeHandleKind.Rail1End, RailRangeHandleKind.Rail2Start, RailRangeHandleKind.Rail2End]
+                : [RailRangeHandleKind.Rail1Start, RailRangeHandleKind.Rail1End, RailRangeHandleKind.Gen1Start, RailRangeHandleKind.Gen1End];
+
+            foreach (var hKind in activeHandles)
+            {
+                if (!TryGetRangeArrowGeometry(
+                        display.Viewport, hKind,
+                        out Point3d pt, out Vector3d dir, out double halfLen, out bool drawNeg, out string hoverTag, out _))
+                {
+                    continue;
+                }
+
+                bool hi = HoveredRangeHandle == hKind || ActiveRangeHandle == hKind;
+                ConduitPrimitives.DrawAliasBlueDoubleArrow(
+                    display, pt, dir, halfLen,
+                    highlighted: hi,
+                    drawPositiveArrow: true,
+                    drawNegativeArrow: drawNeg,
+                    drawCenterDot: true,
+                    hoverTag: hoverTag);
+            }
+
+            CurveDragOsnapHelper.DrawOsnapIndicator(display, ActiveOsnapHit);
         }
 
         // 3. Deviation combs

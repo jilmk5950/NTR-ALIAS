@@ -386,6 +386,68 @@ internal static class RailSweepBuilder
         return new OrthonormalFrame(t, uAxis, v);
     }
 
+    /// <summary>
+    /// Transports a 1-Gen Mono-Rail generation curve along the full rail from <paramref name="fromU"/> to
+    /// <paramref name="toU"/> using double-reflection RMF (Natural) or pure translation (Parallel),
+    /// updating <paramref name="pivot"/> identically so sub-range sweeping stays anchored cleanly.
+    /// </summary>
+    public static EdgeBoundaryInput TransportMonoGenAlongRail(
+        EdgeBoundaryInput gen1,
+        EdgeBoundaryInput fullRail1,
+        double fromU,
+        double toU,
+        MonoRailSweepMode mode,
+        ref Vec3 pivot)
+    {
+        double f0 = System.Math.Clamp(fromU, 0.0, 1.0);
+        double f1 = System.Math.Clamp(toU, 0.0, 1.0);
+        if (System.Math.Abs(f1 - f0) <= 1e-5 || gen1.Samples is not { Length: >= 2 } || fullRail1.Samples is not { Length: >= 2 })
+            return gen1;
+
+        const int railSamples = 65;
+        var uGrid = CreateUniformParams(railSamples);
+        Vec3[] railPts = SampleCurvePositions(fullRail1, uGrid, useArcLength: false);
+        Vec3[] railTans = ComputePolylineUnitTangents(railPts);
+        OrthonormalFrame[] frames = BuildRmfFrames(railPts, railTans, anchorIndex: 0);
+
+        Vec3 pFrom = EvaluatePolylineAtFrac(railPts, f0);
+        Vec3 pTo = EvaluatePolylineAtFrac(railPts, f1);
+        OrthonormalFrame frameFrom = EvaluateFrameAtU(frames, uGrid, f0);
+        OrthonormalFrame frameTo = EvaluateFrameAtU(frames, uGrid, f1);
+
+        Vec3 TransformPoint(Vec3 p) => mode == MonoRailSweepMode.Parallel
+            ? p + (pTo - pFrom)
+            : pTo + TransformFrameVector(p - pFrom, frameFrom, frameTo);
+
+        Vec3 TransformDir(Vec3 v) => mode == MonoRailSweepMode.Parallel
+            ? v
+            : TransformFrameVector(v, frameFrom, frameTo).UnitizeOrDefault(v);
+
+        pivot = TransformPoint(pivot);
+
+        var moved = new EdgeSample[gen1.Samples.Length];
+        for (int i = 0; i < gen1.Samples.Length; i++)
+        {
+            var s = gen1.Samples[i];
+            moved[i] = s with
+            {
+                Position = TransformPoint(s.Position),
+                EdgeTangent = TransformDir(s.EdgeTangent),
+                CrossTangent = s.HasSurface ? TransformDir(s.CrossTangent) : s.CrossTangent,
+                SurfaceNormal = s.HasSurface ? TransformDir(s.SurfaceNormal) : s.SurfaceNormal
+            };
+        }
+
+        return new EdgeBoundaryInput
+        {
+            Samples = moved,
+            UntrimmedStrip = null,
+            ExactCurve = null,
+            AdjacentStartTangent = gen1.AdjacentStartTangent,
+            AdjacentEndTangent = gen1.AdjacentEndTangent
+        };
+    }
+
     private static Vec3[,] BuildMonoRailGrid(
         RailBoundaryInput input,
         RailParameters parameters,
@@ -401,8 +463,8 @@ internal static class RailSweepBuilder
         int nu = uGrid.Length;
         int nv = vGrid.Length;
 
-        // Determine attachment point on Gen 1 (at MonoGen1AttachV) and Rail 1 (at MonoRail1AttachU).
-        Vec3 gen1AttachPt = EvaluatePolylineAtFrac(gen1Pts, input.MonoGen1AttachV);
+        // Determine attachment point on Gen 1 (at MonoCustomGen1Pivot or MonoGen1AttachV) and Rail 1 (at MonoRail1AttachU).
+        Vec3 gen1AttachPt = input.MonoCustomGen1Pivot ?? EvaluatePolylineAtFrac(gen1Pts, input.MonoGen1AttachV);
         double attachU = parameters.HasGen2 ? 0.0 : System.Math.Clamp(input.MonoRail1AttachU, 0.0, 1.0);
         Vec3 railAttachPt = EvaluatePolylineAtFrac(rail1Pts, attachU);
 

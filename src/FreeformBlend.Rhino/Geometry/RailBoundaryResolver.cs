@@ -755,6 +755,32 @@ public static class RailBoundaryResolver
     }
 
     /// <summary>
+    /// Applies a normalized sub-range <c>[subStart, subEnd]</c> along an already-oriented
+    /// <see cref="ResolvedRailEdgeSpec"/> without mutating the parent topology.
+    /// </summary>
+    public static ResolvedRailEdgeSpec ApplySubRange(
+        ResolvedRailEdgeSpec baseSpec,
+        Curve fullBaseCurve,
+        double subStart,
+        double subEnd)
+    {
+        double s0 = System.Math.Clamp(subStart, 0.0, 0.98);
+        double s1 = System.Math.Clamp(subEnd, s0 + 0.02, 1.0);
+        if (s0 <= 1e-4 && s1 >= 1.0 - 1e-4)
+            return baseSpec;
+
+        double span = baseSpec.RangeEnd - baseSpec.RangeStart;
+        double startFrac = baseSpec.FlipDirection
+            ? baseSpec.RangeEnd - s0 * span
+            : baseSpec.RangeStart + s0 * span;
+        double endFrac = baseSpec.FlipDirection
+            ? baseSpec.RangeEnd - s1 * span
+            : baseSpec.RangeStart + s1 * span;
+
+        return BuildEdgeSpec(baseSpec.SlotIndex, baseSpec.Segments, fullBaseCurve, startFrac, endFrac);
+    }
+
+    /// <summary>
     /// Probes initial U/V degree and span counts from resolved Rail boundaries (Rails govern U; Gens govern V).
     /// </summary>
     public static void ProbeInitialStructure(

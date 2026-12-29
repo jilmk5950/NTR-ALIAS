@@ -1155,7 +1155,8 @@ public sealed class FreeformBlendPlugin : PlugIn
         {
             GenerationCount = System.Math.Clamp(Settings.GetInteger("RailPref.GenerationCount", def.Parameters.GenerationCount), 1, 3),
             RailCount = System.Math.Clamp(Settings.GetInteger("RailPref.RailCount", def.Parameters.RailCount), 1, 2),
-            RebuildInteriorGens = Settings.GetBool("RailPref.RebuildInteriorGens", def.Parameters.RebuildInteriorGens)
+            RebuildInteriorGens = Settings.GetBool("RailPref.RebuildInteriorGens", def.Parameters.RebuildInteriorGens),
+            CurveSegments = Settings.GetBool("RailPref.CurveSegments", false)
         };
 
         for (int i = 0; i < 4; i++)
@@ -1223,6 +1224,7 @@ public sealed class FreeformBlendPlugin : PlugIn
         Settings.SetInteger("RailPref.GenerationCount", System.Math.Min(p.EffectiveGenerationCount, 3));
         Settings.SetInteger("RailPref.RailCount", p.EffectiveRailCount);
         Settings.SetBool("RailPref.RebuildInteriorGens", p.RebuildInteriorGens);
+        Settings.SetBool("RailPref.CurveSegments", p.CurveSegments);
 
         for (int i = 0; i < 4; i++)
         {

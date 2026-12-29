@@ -75,6 +75,27 @@ public sealed class FreeformRailDialog : AliasControlFormBase
         "Rebuild Interior Gen. Curves",
         "Reparameterize interior generation curves by uniform arc-length in 2+ multi-gen mode");
 
+    // Curve Segments (1-Gen partial arc-length range controls)
+    private readonly Panel _curveSegmentsSectionPanel = new();
+    private readonly CheckBox _curveSegmentsCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Curve Segments",
+        "Restrict 1-Gen Rail (and Mono-Rail Gen 1) to partial [Start..End] arc-length ranges with draggable viewport arrows");
+    private readonly Panel _curveSegmentsPanel = new();
+    private readonly Panel _rail2RangePanel = new();
+    private readonly Panel _gen1RangePanel = new();
+    private readonly Slider _rail1StartSlider = ControlWindowPrimitives.CreateSmoothSlider(0, 980, 100);
+    private readonly NumericStepper _rail1StartNum = ControlWindowPrimitives.CreateStepper(0.00, 0.98, 0.01, 2, 54, "Rail 1 start arc-length fraction [0.00..0.98]");
+    private readonly Slider _rail1EndSlider = ControlWindowPrimitives.CreateSmoothSlider(20, 1000, 100);
+    private readonly NumericStepper _rail1EndNum = ControlWindowPrimitives.CreateStepper(0.02, 1.00, 0.01, 2, 54, "Rail 1 end arc-length fraction [0.02..1.00]");
+    private readonly Slider _rail2StartSlider = ControlWindowPrimitives.CreateSmoothSlider(0, 980, 100);
+    private readonly NumericStepper _rail2StartNum = ControlWindowPrimitives.CreateStepper(0.00, 0.98, 0.01, 2, 54, "Rail 2 start arc-length fraction [0.00..0.98]");
+    private readonly Slider _rail2EndSlider = ControlWindowPrimitives.CreateSmoothSlider(20, 1000, 100);
+    private readonly NumericStepper _rail2EndNum = ControlWindowPrimitives.CreateStepper(0.02, 1.00, 0.01, 2, 54, "Rail 2 end arc-length fraction [0.02..1.00]");
+    private readonly Slider _gen1StartSlider = ControlWindowPrimitives.CreateSmoothSlider(0, 980, 100);
+    private readonly NumericStepper _gen1StartNum = ControlWindowPrimitives.CreateStepper(0.00, 0.98, 0.01, 2, 54, "Gen 1 start arc-length fraction [0.00..0.98]");
+    private readonly Slider _gen1EndSlider = ControlWindowPrimitives.CreateSmoothSlider(20, 1000, 100);
+    private readonly NumericStepper _gen1EndNum = ControlWindowPrimitives.CreateStepper(0.02, 1.00, 0.01, 2, 54, "Gen 1 end arc-length fraction [0.02..1.00]");
+
     // Mono-Rail controls
     private readonly Panel _monoSectionPanel = new();
     private readonly DropDown _monoSweepModeDrop = ControlWindowPrimitives.CreateCompactDropDown("Natural", "Parallel");
@@ -332,6 +353,7 @@ public sealed class FreeformRailDialog : AliasControlFormBase
         _allSteppers =
         [
             _rotateXformNum, _scaleXformNum, _genBlendNum, _fairingNum,
+            _rail1StartNum, _rail1EndNum, _rail2StartNum, _rail2EndNum, _gen1StartNum, _gen1EndNum,
             _uDegreeNum, _uSpansNum, _vDegreeNum, _vSpansNum,
             _maxNewSpansNum, _combScaleNum
         ];
@@ -342,7 +364,7 @@ public sealed class FreeformRailDialog : AliasControlFormBase
             _rows[1].CollinearCheck, _rows[1].RebuildCheck,
             _rows[2].CollinearCheck, _rows[2].RebuildCheck,
             _rows[3].CollinearCheck, _rows[3].RebuildCheck,
-            _rebuildInteriorGensCheck,
+            _rebuildInteriorGensCheck, _curveSegmentsCheck,
             _explicitControlCheck, _insertAtMidpointCheck,
             _showDeviationCombCheck, _showCvHullCheck, _showLabelsCheck, _createHistoryCheck
         ];
@@ -493,6 +515,52 @@ public sealed class FreeformRailDialog : AliasControlFormBase
 
         _multiGenPanel.Content = _rebuildInteriorGensCheck;
         bodyStack.Items.Add(_multiGenPanel);
+
+        // 2b. Curve Segments (1-Gen partial arc-length range)
+        _rail2RangePanel.Content = new StackLayout
+        {
+            Orientation = Orientation.Vertical,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Spacing = 2,
+            Items =
+            {
+                ControlWindowPrimitives.MakeSliderRow("R2 Start", _rail2StartSlider, _rail2StartNum, 58),
+                ControlWindowPrimitives.MakeSliderRow("R2 End", _rail2EndSlider, _rail2EndNum, 58)
+            }
+        };
+        _gen1RangePanel.Content = new StackLayout
+        {
+            Orientation = Orientation.Vertical,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Spacing = 2,
+            Items =
+            {
+                ControlWindowPrimitives.MakeSliderRow("G1 Start", _gen1StartSlider, _gen1StartNum, 58),
+                ControlWindowPrimitives.MakeSliderRow("G1 End", _gen1EndSlider, _gen1EndNum, 58)
+            }
+        };
+        _curveSegmentsPanel.Content = new StackLayout
+        {
+            Orientation = Orientation.Vertical,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Spacing = 2,
+            Padding = new Padding(10, 0, 0, 2),
+            Items =
+            {
+                ControlWindowPrimitives.MakeSliderRow("R1 Start", _rail1StartSlider, _rail1StartNum, 58),
+                ControlWindowPrimitives.MakeSliderRow("R1 End", _rail1EndSlider, _rail1EndNum, 58),
+                _rail2RangePanel,
+                _gen1RangePanel
+            }
+        };
+        _curveSegmentsSectionPanel.Content = new StackLayout
+        {
+            Orientation = Orientation.Vertical,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Spacing = 2,
+            Items = { _curveSegmentsCheck, _curveSegmentsPanel }
+        };
+        bodyStack.Items.Add(_curveSegmentsSectionPanel);
 
         // 3. Mono-Rail Settings
         _monoXformPanel.Content = new StackLayout
@@ -687,6 +755,15 @@ public sealed class FreeformRailDialog : AliasControlFormBase
         _monoSweepModeDrop.SelectedIndexChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
         _fixedCurveDrop.SelectedIndexChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
         _rebuildInteriorGensCheck.CheckedChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
+        _curveSegmentsCheck.CheckedChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            UpdateConditionalVisibility();
+            EmitChanged();
+        };
+        WireRangePair(_rail1StartSlider, _rail1StartNum, _rail1EndSlider, _rail1EndNum);
+        WireRangePair(_rail2StartSlider, _rail2StartNum, _rail2EndSlider, _rail2EndNum);
+        WireRangePair(_gen1StartSlider, _gen1StartNum, _gen1EndSlider, _gen1EndNum);
 
         _rotateXformSlider.ValueChanged += (_, _) =>
         {
@@ -857,6 +934,10 @@ public sealed class FreeformRailDialog : AliasControlFormBase
             _genCountDrop.SelectedIndex = p.EffectiveGenerationCount >= 3 ? 2 : (p.EffectiveGenerationCount == 2 ? 1 : 0);
             _railCountDrop.SelectedIndex = p.EffectiveRailCount == 2 ? 1 : 0;
             _rebuildInteriorGensCheck.Checked = p.RebuildInteriorGens;
+            _curveSegmentsCheck.Checked = p.CurveSegments;
+            SyncRangePairValues(_rail1StartSlider, _rail1StartNum, _rail1EndSlider, _rail1EndNum, p.Rail1RangeStart, p.Rail1RangeEnd);
+            SyncRangePairValues(_rail2StartSlider, _rail2StartNum, _rail2EndSlider, _rail2EndNum, p.Rail2RangeStart, p.Rail2RangeEnd);
+            SyncRangePairValues(_gen1StartSlider, _gen1StartNum, _gen1EndSlider, _gen1EndNum, p.Gen1RangeStart, p.Gen1RangeEnd);
 
             for (int i = 0; i < 4; i++)
             {
@@ -1097,6 +1178,12 @@ public sealed class FreeformRailDialog : AliasControlFormBase
         _monoSectionPanel.Visible = isMono;
         _monoXformPanel.Visible = isMono && !hasGen2;
 
+        _curveSegmentsSectionPanel.Visible = !hasGen2;
+        bool segsOn = !hasGen2 && _curveSegmentsCheck.Checked == true;
+        _curveSegmentsPanel.Visible = segsOn;
+        _rail2RangePanel.Visible = segsOn && isBiRail;
+        _gen1RangePanel.Visible = segsOn && isMono;
+
         _biSectionPanel.Visible = isBiRail;
         bool anyRailRebuild = (_rows[2].RebuildCheck.Checked == true) || (isBiRail && _rows[3].RebuildCheck.Checked == true);
         _biSweepModeDrop.Enabled = isBiRail && anyRailRebuild;
@@ -1130,7 +1217,14 @@ public sealed class FreeformRailDialog : AliasControlFormBase
         {
             GenerationCount = genCount,
             RailCount = railCount,
-            RebuildInteriorGens = _rebuildInteriorGensCheck.Checked == true
+            RebuildInteriorGens = _rebuildInteriorGensCheck.Checked == true,
+            CurveSegments = _curveSegmentsCheck.Checked == true,
+            Rail1RangeStart = ClampRangeStart(_rail1StartNum.Value),
+            Rail1RangeEnd = ClampRangeEnd(_rail1StartNum.Value, _rail1EndNum.Value),
+            Rail2RangeStart = ClampRangeStart(_rail2StartNum.Value),
+            Rail2RangeEnd = ClampRangeEnd(_rail2StartNum.Value, _rail2EndNum.Value),
+            Gen1RangeStart = ClampRangeStart(_gen1StartNum.Value),
+            Gen1RangeEnd = ClampRangeEnd(_gen1StartNum.Value, _gen1EndNum.Value)
         };
 
         for (int i = 0; i < 4; i++)
@@ -1170,6 +1264,93 @@ public sealed class FreeformRailDialog : AliasControlFormBase
         _definition.ShowContinuityLabels = _showLabelsCheck.Checked == true;
         _definition.AutoUpdateHistory = _createHistoryCheck.Checked == true;
         _definition.G2Metric = (G2MetricMode)System.Math.Clamp(_g2MetricDrop.SelectedIndex, 0, 1);
+    }
+
+    /// <summary>
+    /// Fast drag-time sync updating only Curve Segments range sliders/steppers without re-emitting events.
+    /// </summary>
+    public void SyncDragRangesOnly(RailParameters p)
+    {
+        bool prev = _suppressEvents;
+        _suppressEvents = true;
+        try
+        {
+            SyncRangePairValues(_rail1StartSlider, _rail1StartNum, _rail1EndSlider, _rail1EndNum, p.Rail1RangeStart, p.Rail1RangeEnd);
+            SyncRangePairValues(_rail2StartSlider, _rail2StartNum, _rail2EndSlider, _rail2EndNum, p.Rail2RangeStart, p.Rail2RangeEnd);
+            SyncRangePairValues(_gen1StartSlider, _gen1StartNum, _gen1EndSlider, _gen1EndNum, p.Gen1RangeStart, p.Gen1RangeEnd);
+        }
+        finally
+        {
+            _suppressEvents = prev;
+        }
+    }
+
+    private void WireRangePair(Slider sSlider, NumericStepper sNum, Slider eSlider, NumericStepper eNum)
+    {
+        const double gap = RailParameters.MinCurveSegmentGap;
+        sSlider.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            double v = System.Math.Clamp(sSlider.Value / 1000.0, 0.0, System.Math.Max(0.0, eNum.Value - gap));
+            sNum.Value = v;
+            sSlider.Value = (int)System.Math.Round(v * 1000.0);
+            _suppressEvents = false;
+            EmitSliderDragging();
+        };
+        sSlider.MouseUp += (_, _) => _sliderSettleGuard.CompleteNow();
+        sNum.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            double v = System.Math.Clamp(sNum.Value, 0.0, System.Math.Max(0.0, eNum.Value - gap));
+            sNum.Value = v;
+            sSlider.Value = System.Math.Clamp((int)System.Math.Round(v * 1000.0), sSlider.MinValue, sSlider.MaxValue);
+            _suppressEvents = false;
+            EmitStepperChanged();
+        };
+
+        eSlider.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            double v = System.Math.Clamp(eSlider.Value / 1000.0, System.Math.Min(1.0, sNum.Value + gap), 1.0);
+            eNum.Value = v;
+            eSlider.Value = (int)System.Math.Round(v * 1000.0);
+            _suppressEvents = false;
+            EmitSliderDragging();
+        };
+        eSlider.MouseUp += (_, _) => _sliderSettleGuard.CompleteNow();
+        eNum.ValueChanged += (_, _) =>
+        {
+            if (_suppressEvents) return;
+            _suppressEvents = true;
+            double v = System.Math.Clamp(eNum.Value, System.Math.Min(1.0, sNum.Value + gap), 1.0);
+            eNum.Value = v;
+            eSlider.Value = System.Math.Clamp((int)System.Math.Round(v * 1000.0), eSlider.MinValue, eSlider.MaxValue);
+            _suppressEvents = false;
+            EmitStepperChanged();
+        };
+    }
+
+    private static void SyncRangePairValues(
+        Slider sSlider, NumericStepper sNum, Slider eSlider, NumericStepper eNum, double start, double end)
+    {
+        double s = ClampRangeStart(start);
+        double e = ClampRangeEnd(s, end);
+        sNum.Value = s;
+        sSlider.Value = System.Math.Clamp((int)System.Math.Round(s * 1000.0), sSlider.MinValue, sSlider.MaxValue);
+        eNum.Value = e;
+        eSlider.Value = System.Math.Clamp((int)System.Math.Round(e * 1000.0), eSlider.MinValue, eSlider.MaxValue);
+    }
+
+    private static double ClampRangeStart(double s) =>
+        double.IsFinite(s) ? System.Math.Clamp(s, 0.0, 1.0 - RailParameters.MinCurveSegmentGap) : 0.0;
+
+    private static double ClampRangeEnd(double s, double e)
+    {
+        double start = ClampRangeStart(s);
+        return double.IsFinite(e) ? System.Math.Clamp(e, start + RailParameters.MinCurveSegmentGap, 1.0) : 1.0;
     }
 
     private void EmitChanged()

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using FreeformBlend.Core.Align;
+using FreeformBlend.Core.Math;
 using FreeformBlend.Core.Models;
 
 namespace FreeformBlend.Core.Rail;
@@ -85,6 +86,7 @@ public sealed record RailEdgeSettings
 public sealed record RailParameters
 {
     public const int MaxGenerationCount = 32;
+    public const double MinCurveSegmentGap = 0.02;
 
     /// <summary>Number of generation curves (1, 2, or 2+ up to 32).</summary>
     public int GenerationCount { get; init; } = 1;
@@ -94,6 +96,16 @@ public sealed record RailParameters
 
     /// <summary>When true in 2+ multi-gen mode, reparameterize interior generation curves by uniform arc-length.</summary>
     public bool RebuildInteriorGens { get; init; } = false;
+
+    /// <summary>When true in 1-Gen mode, restrict Rail (and Mono-Rail Gen 1) to partial [Start..End] arc-length ranges.</summary>
+    public bool CurveSegments { get; init; } = false;
+
+    public double Rail1RangeStart { get; init; } = 0.0;
+    public double Rail1RangeEnd { get; init; } = 1.0;
+    public double Rail2RangeStart { get; init; } = 0.0;
+    public double Rail2RangeEnd { get; init; } = 1.0;
+    public double Gen1RangeStart { get; init; } = 0.0;
+    public double Gen1RangeEnd { get; init; } = 1.0;
 
     // Per-boundary continuity, collinear, and rebuild settings
     public RailEdgeSettings Gen1 { get; init; } = new() { Continuity = RailEdgeContinuity.G2 };
@@ -148,6 +160,23 @@ public sealed record RailParameters
     public bool HasGen2 => EffectiveGenerationCount >= 2;
     public bool HasMultiGen => EffectiveGenerationCount >= 3;
     public bool HasRail2 => EffectiveRailCount >= 2;
+    public bool HasEffectiveCurveSegments => CurveSegments && !HasGen2;
+
+    public double EffectiveRail1RangeStart => HasEffectiveCurveSegments ? ClampStart(Rail1RangeStart) : 0.0;
+    public double EffectiveRail1RangeEnd => HasEffectiveCurveSegments ? ClampEnd(Rail1RangeStart, Rail1RangeEnd) : 1.0;
+    public double EffectiveRail2RangeStart => (HasEffectiveCurveSegments && IsBiRail) ? ClampStart(Rail2RangeStart) : 0.0;
+    public double EffectiveRail2RangeEnd => (HasEffectiveCurveSegments && IsBiRail) ? ClampEnd(Rail2RangeStart, Rail2RangeEnd) : 1.0;
+    public double EffectiveGen1RangeStart => (HasEffectiveCurveSegments && IsMonoRail) ? ClampStart(Gen1RangeStart) : 0.0;
+    public double EffectiveGen1RangeEnd => (HasEffectiveCurveSegments && IsMonoRail) ? ClampEnd(Gen1RangeStart, Gen1RangeEnd) : 1.0;
+
+    private static double ClampStart(double s) =>
+        double.IsFinite(s) ? System.Math.Clamp(s, 0.0, 1.0 - MinCurveSegmentGap) : 0.0;
+
+    private static double ClampEnd(double s, double e)
+    {
+        double start = ClampStart(s);
+        return double.IsFinite(e) ? System.Math.Clamp(e, start + MinCurveSegmentGap, 1.0) : 1.0;
+    }
 
     /// <summary>Returns whether the 0-based boundary slot (0=Gen1, 1=Gen2, 2=Rail1, 3=Rail2) is active.</summary>
     public bool IsBoundaryActive(int slotIndex) => slotIndex switch
@@ -309,6 +338,15 @@ public sealed class RailBoundaryInput
 
     /// <summary>Optional physical Rail 2 normalized length fractions for skewed Bi-Rail parameter synchronization.</summary>
     public IReadOnlyList<double> InteriorGenRail2U { get; init; } = Array.Empty<double>();
+
+    /// <summary>True when Curve Segments trimmed the start of the rail(s), detaching Gen 1 from the original boundary.</summary>
+    public bool Gen1DetachedByRange { get; init; } = false;
+
+    /// <summary>True when Mono-Rail Curve Segments trimmed Gen 1 away from its original Rail 1 attachment.</summary>
+    public bool Rail1DetachedByRange { get; init; } = false;
+
+    /// <summary>Original full-Gen 1 attachment point on Rail 1 so trimming Gen 1 keeps the strip at its exact offset.</summary>
+    public Vec3? MonoCustomGen1Pivot { get; init; } = null;
 
     /// <summary>Returns the boundary input for 0-based slot (0=Gen1, 1=Gen2, 2=Rail1, 3=Rail2).</summary>
     public EdgeBoundaryInput? GetBoundary(int slotIndex) => slotIndex switch

@@ -222,6 +222,13 @@ public sealed class RailDefinition
         d.Set("GenerationCount", p.EffectiveGenerationCount);
         d.Set("RailCount", p.EffectiveRailCount);
         d.Set("RebuildInteriorGens", p.RebuildInteriorGens);
+        d.Set("CurveSegments", p.CurveSegments);
+        d.Set("Rail1RangeStart", p.Rail1RangeStart);
+        d.Set("Rail1RangeEnd", p.Rail1RangeEnd);
+        d.Set("Rail2RangeStart", p.Rail2RangeStart);
+        d.Set("Rail2RangeEnd", p.Rail2RangeEnd);
+        d.Set("Gen1RangeStart", p.Gen1RangeStart);
+        d.Set("Gen1RangeEnd", p.Gen1RangeEnd);
 
         WriteEdgeSettings(d, "Gen1", p.Gen1);
         WriteEdgeSettings(d, "Gen2", p.Gen2);
@@ -316,6 +323,13 @@ public sealed class RailDefinition
                 GenerationCount = genCount,
                 RailCount = railCount,
                 RebuildInteriorGens = d.GetBool("RebuildInteriorGens", false),
+                CurveSegments = d.GetBool("CurveSegments", false),
+                Rail1RangeStart = ClampFinite(d.GetDouble("Rail1RangeStart", 0.0), 0.0, 1.0 - RailParameters.MinCurveSegmentGap, 0.0),
+                Rail1RangeEnd = ClampFinite(d.GetDouble("Rail1RangeEnd", 1.0), RailParameters.MinCurveSegmentGap, 1.0, 1.0),
+                Rail2RangeStart = ClampFinite(d.GetDouble("Rail2RangeStart", 0.0), 0.0, 1.0 - RailParameters.MinCurveSegmentGap, 0.0),
+                Rail2RangeEnd = ClampFinite(d.GetDouble("Rail2RangeEnd", 1.0), RailParameters.MinCurveSegmentGap, 1.0, 1.0),
+                Gen1RangeStart = ClampFinite(d.GetDouble("Gen1RangeStart", 0.0), 0.0, 1.0 - RailParameters.MinCurveSegmentGap, 0.0),
+                Gen1RangeEnd = ClampFinite(d.GetDouble("Gen1RangeEnd", 1.0), RailParameters.MinCurveSegmentGap, 1.0, 1.0),
                 Gen1 = ReadEdgeSettings(d, "Gen1"),
                 Gen2 = ReadEdgeSettings(d, "Gen2"),
                 Rail1 = ReadEdgeSettings(d, "Rail1"),
