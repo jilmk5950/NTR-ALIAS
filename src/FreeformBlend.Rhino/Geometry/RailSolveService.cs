@@ -24,6 +24,9 @@ public sealed class RailSolveOutput : IDisposable
     /// <summary>Trimmed oriented active boundary curves indexed by slot (0=Gen1, 1=Gen2, 2=Rail1, 3=Rail2).</summary>
     public required Curve?[] BoundaryCurves { get; init; }
 
+    /// <summary>Trimmed oriented display curves for interior generation curves in 2+ multi-gen mode.</summary>
+    public Curve?[] InteriorGenCurves { get; init; } = Array.Empty<Curve?>();
+
     /// <summary>3D midpoint anchors for viewport continuity pills (0=Gen1..3=Rail2).</summary>
     public required Point3d[] BoundaryMidpoints { get; init; }
 
@@ -39,6 +42,8 @@ public sealed class RailSolveOutput : IDisposable
         Brep.Dispose();
         for (int i = 0; i < BoundaryCurves.Length; i++)
             BoundaryCurves[i]?.Dispose();
+        for (int i = 0; i < InteriorGenCurves.Length; i++)
+            InteriorGenCurves[i]?.Dispose();
     }
 }
 
@@ -52,17 +57,22 @@ public sealed class RailSampledInputCache : IDisposable
     public required RailResolvedTopology Topology { get; init; }
     public required RailBoundaryInput BoundaryInput { get; init; }
     public required Curve?[] BoundaryCurves { get; init; }
+    public required Curve?[] InteriorGenCurves { get; init; }
     public required bool[] BoundaryActive { get; init; }
     public required bool[] BoundaryHasSurface { get; init; }
     public required int SamplesU { get; init; }
     public required int SamplesV { get; init; }
     public required int GenerationCount { get; init; }
+    public required int InteriorGenCount { get; init; }
+    public required bool RebuildInteriorGens { get; init; }
     public required int RailCount { get; init; }
 
     public void Dispose()
     {
         for (int i = 0; i < BoundaryCurves.Length; i++)
             BoundaryCurves[i]?.Dispose();
+        for (int i = 0; i < InteriorGenCurves.Length; i++)
+            InteriorGenCurves[i]?.Dispose();
     }
 }
 
@@ -108,11 +118,14 @@ public static class RailSolveService
         var p = def.Parameters;
         bool useCache = cache is not null
             && cache.GenerationCount == p.EffectiveGenerationCount
+            && cache.InteriorGenCount == def.InteriorGenSegments.Count
+            && cache.RebuildInteriorGens == p.RebuildInteriorGens
             && cache.RailCount == p.EffectiveRailCount;
 
         NurbsSurface? nurbs = null;
         Brep? brep = null;
         Curve?[] outputCurves = new Curve?[4];
+        Curve?[] outputInteriorCurves = Array.Empty<Curve?>();
         bool transferred = false;
 
         try
@@ -134,7 +147,7 @@ public static class RailSolveService
                 int maxSegsV = System.Math.Max(
                     activeCache.Topology.Gen1.Segments.Count,
                     activeCache.Topology.Gen2.HasValue ? activeCache.Topology.Gen2.Value.Segments.Count : 1);
-                ComputeRequiredSamples(p, maxSegsU, maxSegsV, isHistoryReplay: false, out requiredU, out requiredV);
+                ComputeRequiredSamples(p, maxSegsU, maxSegsV, p.EffectiveGenerationCount, isHistoryReplay: false, out requiredU, out requiredV);
             }
             else
             {
@@ -164,6 +177,13 @@ public static class RailSolveService
             for (int s = 0; s < 4; s++)
                 outputCurves[s] = activeCache.BoundaryCurves[s]?.DuplicateCurve();
 
+            if (activeCache.InteriorGenCurves.Length > 0)
+            {
+                outputInteriorCurves = new Curve?[activeCache.InteriorGenCurves.Length];
+                for (int m = 0; m < activeCache.InteriorGenCurves.Length; m++)
+                    outputInteriorCurves[m] = activeCache.InteriorGenCurves[m]?.DuplicateCurve();
+            }
+
             double posTol = System.Math.Max(doc.ModelAbsoluteTolerance, 1e-6);
             RailSolveResult solved = RailSolver.Solve(boundaryInput, p, positionTolerance: posTol);
             if (!solved.Success || solved.Surface is null)
@@ -189,6 +209,7 @@ public static class RailSolveService
                 BoundaryInput = boundaryInput,
                 ResolvedTopology = topo,
                 BoundaryCurves = outputCurves,
+                InteriorGenCurves = outputInteriorCurves,
                 BoundaryMidpoints = midpoints,
                 BoundaryActive = active,
                 BoundaryHasSurface = hasSurface
@@ -210,6 +231,8 @@ public static class RailSolveService
                 brep?.Dispose();
                 for (int s = 0; s < 4; s++)
                     outputCurves[s]?.Dispose();
+                for (int m = 0; m < outputInteriorCurves.Length; m++)
+                    outputInteriorCurves[m]?.Dispose();
             }
         }
     }
@@ -218,15 +241,18 @@ public static class RailSolveService
         RailParameters p,
         int maxSegsU,
         int maxSegsV,
+        int genCount,
         bool isHistoryReplay,
         out int samplesU,
         out int samplesV)
     {
+        int multiGenSamples = genCount >= 3 ? System.Math.Min(129, (genCount - 1) * 17 + 1) : 0;
         if (isHistoryReplay)
         {
+            int maxU = genCount >= 3 ? 65 : 49;
             samplesU = !p.ExplicitControl
-                ? System.Math.Clamp(System.Math.Max(33, maxSegsU * 17), 33, 49)
-                : 33;
+                ? System.Math.Clamp(System.Math.Max(33, System.Math.Max(maxSegsU * 17, multiGenSamples)), 33, maxU)
+                : System.Math.Clamp(System.Math.Max(33, multiGenSamples), 33, maxU);
             samplesV = !p.ExplicitControl
                 ? System.Math.Clamp(System.Math.Max(33, maxSegsV * 17), 33, 49)
                 : 33;
@@ -237,8 +263,8 @@ public static class RailSolveService
         int explicitVCount = System.Math.Clamp(p.VDegree, 1, 9) + System.Math.Clamp(p.VSpans, 1, SingleSpanBlendSolver.MaxExplicitSpans);
 
         samplesU = !p.ExplicitControl
-            ? System.Math.Clamp(System.Math.Max(65, maxSegsU * 25), 65, 129)
-            : System.Math.Clamp(System.Math.Max(33, System.Math.Max(maxSegsU * 17, explicitUCount * 3 + 1)), 33, 129);
+            ? System.Math.Clamp(System.Math.Max(65, System.Math.Max(maxSegsU * 25, multiGenSamples)), 65, 129)
+            : System.Math.Clamp(System.Math.Max(33, System.Math.Max(maxSegsU * 17, System.Math.Max(explicitUCount * 3 + 1, multiGenSamples))), 33, 129);
 
         samplesV = !p.ExplicitControl
             ? System.Math.Clamp(System.Math.Max(65, maxSegsV * 25), 65, 129)
@@ -257,6 +283,8 @@ public static class RailSolveService
 
         var contexts = new SampledBoundaryContext?[4];
         var curves = new Curve?[4];
+        Curve?[] interiorCurves = Array.Empty<Curve?>();
+        SampledBoundaryContext?[] interiorContexts = Array.Empty<SampledBoundaryContext?>();
         bool transferred = false;
 
         try
@@ -275,7 +303,7 @@ public static class RailSolveService
                 topo.Gen1.Segments.Count,
                 topo.Gen2.HasValue ? topo.Gen2.Value.Segments.Count : 1);
 
-            ComputeRequiredSamples(p, maxSegsU, maxSegsV, isHistoryReplay, out int samplesU, out int samplesV);
+            ComputeRequiredSamples(p, maxSegsU, maxSegsV, topo.InteriorGens.Length + (topo.Gen2.HasValue ? 2 : 1), isHistoryReplay, out int samplesU, out int samplesV);
 
             Point3d[] interiorRefs =
             [
@@ -334,15 +362,119 @@ public static class RailSolveService
                 curves[s] = ExtractTrimmedOrientedCurve(ctx, spec);
             }
 
+            int intCount = topo.InteriorGens.Length;
+            EdgeBoundaryInput[] interiorInputs = Array.Empty<EdgeBoundaryInput>();
+            double[] interiorU = Array.Empty<double>();
+            double[] interiorMonoAttachV = Array.Empty<double>();
+            double[] interiorR1U = Array.Empty<double>();
+            double[] interiorR2U = Array.Empty<double>();
+
+            EdgeBoundaryInput rail1Input = WithAdjacentTangents(contexts[2]!.BoundaryInput, startInward[2], endInward[2]);
+            EdgeBoundaryInput? rail2Input = contexts[3] is not null ? WithAdjacentTangents(contexts[3]!.BoundaryInput, startInward[3], endInward[3]) : null;
+
+            if (intCount > 0)
+            {
+                interiorCurves = new Curve?[intCount];
+                interiorInputs = new EdgeBoundaryInput[intCount];
+                interiorU = new double[intCount];
+                interiorMonoAttachV = new double[intCount];
+                interiorR1U = new double[intCount];
+                interiorR2U = new double[intCount];
+
+                for (int m = 0; m < intCount; m++)
+                {
+                    var ispec = topo.InteriorGens[m];
+                    EdgeBoundaryInput intInput = SampleInteriorGenCurve(
+                        doc, ispec.Edge, samplesV, p.RebuildInteriorGens, out interiorCurves[m]);
+
+                    // Verify start-to-end orientation against sampled Rail 1 (and Rail 2 for Bi-Rail).
+                    if (intInput.Samples.Length >= 2 && p.IsBiRail && rail2Input is not null)
+                    {
+                        ProjectPointToSampledEdgeParam(rail1Input, intInput.Samples[0].Position, out double dStartR1);
+                        ProjectPointToSampledEdgeParam(rail1Input, intInput.Samples[^1].Position, out double dEndR1);
+                        if (dEndR1 < dStartR1)
+                        {
+                            intInput = ReverseEdgeSamples(intInput);
+                            interiorCurves[m]?.Reverse();
+                        }
+                    }
+
+                    interiorInputs[m] = intInput;
+                    interiorMonoAttachV[m] = ispec.MonoAttachV;
+
+                    // Re-project interior gen endpoints onto the actual sampled rails so parameters match native UV / curve domain.
+                    if (intInput.Samples.Length >= 2)
+                    {
+                        if (p.IsBiRail && rail2Input is not null)
+                        {
+                            interiorR1U[m] = ProjectPointToSampledEdgeParam(rail1Input, intInput.Samples[0].Position, out _);
+                            interiorR2U[m] = ProjectPointToSampledEdgeParam(rail2Input, intInput.Samples[^1].Position, out _);
+                            interiorU[m] = 0.5 * (interiorR1U[m] + interiorR2U[m]);
+                        }
+                        else
+                        {
+                            double mv = System.Math.Clamp(ispec.MonoAttachV, 0.0, 1.0);
+                            int aIdx = System.Math.Clamp((int)System.Math.Round(mv * (intInput.Samples.Length - 1)), 0, intInput.Samples.Length - 1);
+                            double projU = ProjectPointToSampledEdgeParam(rail1Input, intInput.Samples[aIdx].Position, out _);
+                            interiorU[m] = projU;
+                            interiorR1U[m] = projU;
+                            interiorR2U[m] = projU;
+                        }
+                    }
+                    else
+                    {
+                        interiorU[m] = ispec.UOnRail;
+                        interiorR1U[m] = ispec.UOnRail1;
+                        interiorR2U[m] = ispec.UOnRail2;
+                    }
+                }
+
+                // Fallback to resolver arc-length fractions if re-projected parameters are not strictly increasing in (0.005, 0.995).
+                if (!AreStrictlyIncreasingInRange(interiorU, 0.005, 0.995) ||
+                    (p.IsBiRail && (!AreStrictlyIncreasingInRange(interiorR1U, 0.005, 0.995) || !AreStrictlyIncreasingInRange(interiorR2U, 0.005, 0.995))))
+                {
+                    for (int m = 0; m < intCount; m++)
+                    {
+                        interiorU[m] = topo.InteriorGens[m].UOnRail;
+                        interiorR1U[m] = topo.InteriorGens[m].UOnRail1;
+                        interiorR2U[m] = topo.InteriorGens[m].UOnRail2;
+                    }
+                }
+
+                // Pre-synchronize Bi-Rail sample U coordinates so deviation combs and solver agree identically.
+                if (p.IsBiRail && rail2Input is not null)
+                {
+                    var canonU = new double[intCount + 2];
+                    var r1U = new double[intCount + 2];
+                    var r2U = new double[intCount + 2];
+                    canonU[0] = 0.0; canonU[^1] = 1.0;
+                    r1U[0] = 0.0; r1U[^1] = 1.0;
+                    r2U[0] = 0.0; r2U[^1] = 1.0;
+                    for (int m = 0; m < intCount; m++)
+                    {
+                        canonU[m + 1] = interiorU[m];
+                        r1U[m + 1] = interiorR1U[m];
+                        r2U[m + 1] = interiorR2U[m];
+                    }
+                    rail1Input = RailSolver.SynchronizeBiRailEdgeSamples(rail1Input, canonU, r1U);
+                    rail2Input = RailSolver.SynchronizeBiRailEdgeSamples(rail2Input, canonU, r2U);
+                }
+            }
+
             var boundaryInput = new RailBoundaryInput
             {
                 Gen1 = WithAdjacentTangents(contexts[0]!.BoundaryInput, startInward[0], endInward[0]),
                 Gen2 = contexts[1] is not null ? WithAdjacentTangents(contexts[1]!.BoundaryInput, startInward[1], endInward[1]) : null,
-                Rail1 = WithAdjacentTangents(contexts[2]!.BoundaryInput, startInward[2], endInward[2]),
-                Rail2 = contexts[3] is not null ? WithAdjacentTangents(contexts[3]!.BoundaryInput, startInward[3], endInward[3]) : null,
+                Rail1 = rail1Input,
+                Rail2 = rail2Input,
                 MonoGen1AttachV = topo.MonoGen1AttachV,
                 MonoRail1AttachU = topo.MonoRail1AttachU,
-                MonoGen2AttachV = topo.MonoGen2AttachV
+                MonoGen2AttachV = topo.MonoGen2AttachV,
+                InteriorGens = interiorInputs,
+                InteriorGenU = interiorU,
+                InteriorGenMonoAttachV = interiorMonoAttachV,
+                InteriorGenRail1U = Array.Empty<double>(),
+                InteriorGenRail2U = Array.Empty<double>()
             };
 
             built = new RailSampledInputCache
@@ -350,11 +482,14 @@ public static class RailSolveService
                 Topology = topo,
                 BoundaryInput = boundaryInput,
                 BoundaryCurves = curves,
+                InteriorGenCurves = interiorCurves,
                 BoundaryActive = active,
                 BoundaryHasSurface = hasSurface,
                 SamplesU = samplesU,
                 SamplesV = samplesV,
                 GenerationCount = p.EffectiveGenerationCount,
+                InteriorGenCount = def.InteriorGenSegments.Count,
+                RebuildInteriorGens = p.RebuildInteriorGens,
                 RailCount = p.EffectiveRailCount
             };
 
@@ -370,11 +505,15 @@ public static class RailSolveService
         {
             for (int s = 0; s < 4; s++)
                 contexts[s]?.Dispose();
+            for (int m = 0; m < interiorContexts.Length; m++)
+                interiorContexts[m]?.Dispose();
 
             if (!transferred)
             {
                 for (int s = 0; s < 4; s++)
                     curves[s]?.Dispose();
+                for (int m = 0; m < interiorCurves.Length; m++)
+                    interiorCurves[m]?.Dispose();
             }
         }
     }
@@ -481,6 +620,184 @@ public static class RailSolveService
 
     private static Vec3? TryToUnitVec3(Vector3d v) =>
         v.IsValid && v.Unitize() ? RhinoEdgeSampler.ToVec3(v) : null;
+
+    private static EdgeBoundaryInput SampleInteriorGenCurve(
+        RhinoDoc doc,
+        ResolvedRailEdgeSpec spec,
+        int sampleCount,
+        bool rebuildByArcLength,
+        out Curve? displayCurve)
+    {
+        displayCurve = null;
+        var ordered = BoundaryChainSampler.OrderSegments(doc, spec.Segments, out Curve? joined);
+        if (ordered.Count == 0 || joined is null || !joined.IsValid)
+        {
+            joined?.Dispose();
+            using var fallbackCtx = SampleEdge(doc, spec, sampleCount, flipTangent: false, oppositeMidPoint: null);
+            return fallbackCtx.BoundaryInput;
+        }
+
+        Curve active = joined;
+        try
+        {
+            if (spec.IsTrimmed)
+            {
+                if (!active.NormalizedLengthParameter(spec.RangeStart, out double t0))
+                    t0 = active.Domain.ParameterAt(spec.RangeStart);
+                if (!active.NormalizedLengthParameter(spec.RangeEnd, out double t1))
+                    t1 = active.Domain.ParameterAt(spec.RangeEnd);
+
+                if (t1 > t0 + 1e-9)
+                {
+                    Curve? trimmed = active.Trim(t0, t1);
+                    if (trimmed is not null)
+                    {
+                        active.Dispose();
+                        active = trimmed;
+                    }
+                }
+            }
+
+            if (spec.FlipDirection)
+                active.Reverse();
+
+            ExactBoundaryCurve? exact = null;
+            if (!rebuildByArcLength)
+            {
+                using NurbsCurve? nurbs = active.ToNurbsCurve();
+                if (nurbs is not null && nurbs.Degree >= 1 && nurbs.SpanCount >= 1)
+                {
+                    exact = new ExactBoundaryCurve
+                    {
+                        Degree = nurbs.Degree,
+                        Spans = nurbs.SpanCount,
+                        IsUniform = false,
+                        ControlPoints = Array.Empty<Vec3>()
+                    };
+                }
+            }
+
+            var samples = new EdgeSample[sampleCount];
+            for (int i = 0; i < sampleCount; i++)
+            {
+                double uNorm = (double)i / (sampleCount - 1);
+                double t;
+                if (rebuildByArcLength)
+                {
+                    if (!active.NormalizedLengthParameter(uNorm, out t))
+                        t = active.Domain.ParameterAt(uNorm);
+                }
+                else
+                {
+                    // Native curve domain parameter faithfully preserves non-uniform knot/CV parameterization.
+                    t = active.Domain.ParameterAt(uNorm);
+                }
+
+                Point3d pt = active.PointAt(t);
+                Vector3d tan = active.TangentAt(t);
+                if (!tan.Unitize())
+                    tan = Vector3d.XAxis;
+
+                samples[i] = new EdgeSample(
+                    NormalizedU: uNorm,
+                    Position: RhinoEdgeSampler.ToVec3(pt),
+                    EdgeTangent: RhinoEdgeSampler.ToVec3(tan),
+                    CrossTangent: Vec3.YAxis,
+                    SurfaceNormal: Vec3.ZAxis,
+                    KappaEE: 0.0,
+                    KappaEC: 0.0,
+                    KappaCC: 0.0,
+                    HasSurface: false);
+            }
+
+            displayCurve = active;
+            active = null!;
+            return new EdgeBoundaryInput
+            {
+                Samples = samples,
+                ExactCurve = exact
+            };
+        }
+        finally
+        {
+            active?.Dispose();
+        }
+    }
+
+    private static EdgeBoundaryInput ReverseEdgeSamples(EdgeBoundaryInput src)
+    {
+        int n = src.Samples.Length;
+        var rev = new EdgeSample[n];
+        for (int i = 0; i < n; i++)
+        {
+            var s = src.Samples[n - 1 - i];
+            rev[i] = s with
+            {
+                NormalizedU = 1.0 - System.Math.Clamp(s.NormalizedU, 0.0, 1.0),
+                EdgeTangent = -s.EdgeTangent
+            };
+        }
+        return new EdgeBoundaryInput
+        {
+            Samples = rev,
+            UntrimmedStrip = src.UntrimmedStrip,
+            ExactCurve = src.ExactCurve,
+            AdjacentStartTangent = src.AdjacentStartTangent,
+            AdjacentEndTangent = src.AdjacentEndTangent
+        };
+    }
+
+    private static double ProjectPointToSampledEdgeParam(EdgeBoundaryInput edge, Vec3 pt, out double minDist)
+    {
+        var samples = edge.Samples;
+        int n = samples.Length;
+        if (n == 0)
+        {
+            minDist = double.MaxValue;
+            return 0.0;
+        }
+        if (n == 1)
+        {
+            minDist = Vec3.Distance(pt, samples[0].Position);
+            return System.Math.Clamp(samples[0].NormalizedU, 0.0, 1.0);
+        }
+
+        double bestDistSq = double.MaxValue;
+        double bestU = 0.0;
+        for (int i = 0; i < n - 1; i++)
+        {
+            Vec3 a = samples[i].Position;
+            Vec3 b = samples[i + 1].Position;
+            Vec3 ab = b - a;
+            double abLenSq = ab.LengthSquared;
+            double t = abLenSq > 1e-18
+                ? System.Math.Clamp(Vec3.Dot(pt - a, ab) / abLenSq, 0.0, 1.0)
+                : 0.0;
+            Vec3 proj = a + ab * t;
+            double dSq = (pt - proj).LengthSquared;
+            if (dSq < bestDistSq)
+            {
+                bestDistSq = dSq;
+                bestU = samples[i].NormalizedU + (samples[i + 1].NormalizedU - samples[i].NormalizedU) * t;
+            }
+        }
+
+        minDist = System.Math.Sqrt(bestDistSq);
+        return System.Math.Clamp(bestU, 0.0, 1.0);
+    }
+
+    private static bool AreStrictlyIncreasingInRange(double[] values, double minVal, double maxVal)
+    {
+        double prev = minVal;
+        for (int i = 0; i < values.Length; i++)
+        {
+            double v = values[i];
+            if (!double.IsFinite(v) || v <= prev + 1e-4 || v >= maxVal)
+                return false;
+            prev = v;
+        }
+        return true;
+    }
 
     private static Point3d EvaluateSurfacePoint(BSplineSurfaceData surface, double u, double v, Point3d fallback)
     {

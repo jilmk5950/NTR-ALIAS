@@ -589,6 +589,149 @@ public static class BoundaryPickerHelper
         }
     }
 
+    /// <summary>Result code for optional multi-boundary sequential picking.</summary>
+    public enum OptionalBoundaryPickResult
+    {
+        Cancelled = 0,
+        Picked = 1,
+        Finished = 2,
+        Undo = 3,
+        DeselectExisting = 4
+    }
+
+    /// <summary>
+    /// Interactively picks one optional boundary (single edge/curve or continuous chain) for multi-section
+    /// commands (e.g. FreeformRail 2+ mode), supporting Go/Enter finish, Undo, and click-to-deselect existing keys.
+    /// </summary>
+    public static OptionalBoundaryPickResult TryPickOptionalBoundaryChain(
+        RhinoDoc doc,
+        string commandName,
+        string sideLabel,
+        ref bool chainEdges,
+        ref bool autoCos,
+        MultiBoundaryPreviewConduit? previewConduit,
+        HashSet<(Guid, int)>? forbiddenKeys,
+        HashSet<(Guid, int)>? toggleableKeys,
+        bool allowFinish,
+        bool allowUndo,
+        out List<BoundarySegmentRef> segments,
+        out bool forcePickSupport,
+        out (Guid, int) toggledKey)
+    {
+        segments = new List<BoundarySegmentRef>();
+        forcePickSupport = false;
+        toggledKey = (Guid.Empty, -1);
+        double gapTol = System.Math.Max(doc.ModelAbsoluteTolerance * 20.0, 0.05);
+
+        while (true)
+        {
+            using var goSeed = new GetObject();
+            goSeed.SetCommandPrompt(allowFinish
+                ? $"Select {sideLabel} edge or curve (Enter/Go to continue)"
+                : $"Select {sideLabel} edge or curve");
+            goSeed.GeometryFilter = ObjectType.EdgeFilter | ObjectType.Curve;
+            goSeed.SubObjectSelect = true;
+            goSeed.EnablePreSelect(false, true);
+            goSeed.DeselectAllBeforePostSelect = true;
+            goSeed.AcceptNothing(allowFinish);
+
+            var optChain = new OptionToggle(chainEdges, "No", "Yes");
+            var optAutoCos = new OptionToggle(autoCos, "No", "Yes");
+            var optPickSup = new OptionToggle(forcePickSupport, "No", "Yes");
+            goSeed.AddOptionToggle("ChainEdges", ref optChain);
+            goSeed.AddOptionToggle("AutoCOS", ref optAutoCos);
+            goSeed.AddOptionToggle("PickSupport", ref optPickSup);
+            int optGoIdx = allowFinish ? goSeed.AddOption("Go") : -1;
+            int optUndoIdx = allowUndo ? goSeed.AddOption("Undo") : -1;
+
+            var res = goSeed.Get();
+            if (res == GetResult.Cancel)
+                return OptionalBoundaryPickResult.Cancelled;
+
+            if (res == GetResult.Nothing)
+                return allowFinish ? OptionalBoundaryPickResult.Finished : OptionalBoundaryPickResult.Cancelled;
+
+            if (res == GetResult.Option)
+            {
+                chainEdges = optChain.CurrentValue;
+                autoCos = optAutoCos.CurrentValue;
+                forcePickSupport = optPickSup.CurrentValue;
+                int optIdx = goSeed.OptionIndex();
+                if (optIdx == optGoIdx)
+                    return OptionalBoundaryPickResult.Finished;
+                if (optIdx == optUndoIdx)
+                    return OptionalBoundaryPickResult.Undo;
+                continue;
+            }
+
+            if (res != GetResult.Object || goSeed.ObjectCount == 0)
+                return OptionalBoundaryPickResult.Cancelled;
+
+            chainEdges = optChain.CurrentValue;
+            autoCos = optAutoCos.CurrentValue;
+            forcePickSupport = optPickSup.CurrentValue;
+            var seed = ExtractSegmentRef(goSeed.Object(0));
+            doc.Objects.UnselectAll();
+
+            var key = (seed.ObjectId, seed.EdgeIndex);
+            if (toggleableKeys is not null && toggleableKeys.Contains(key))
+            {
+                toggledKey = key;
+                return OptionalBoundaryPickResult.DeselectExisting;
+            }
+
+            if (forbiddenKeys is not null && forbiddenKeys.Contains(key))
+            {
+                RhinoApp.WriteLine($"{commandName}: Boundaries cannot share the same edge or curve.");
+                doc.Views.Redraw();
+                continue;
+            }
+
+            var initialSegs = chainEdges
+                ? FilterForbidden(BoundaryChainSampler.AutoChainTangentEdges(doc, seed, gapTol, angleToleranceDeg: 18.0), forbiddenKeys)
+                : new List<BoundarySegmentRef> { seed };
+
+            if (!TryOrderAndValidateChain(doc, initialSegs, out var currentChain, out _, out _, out string err))
+            {
+                RhinoApp.WriteLine($"{commandName}: {err}");
+                doc.Views.Redraw();
+                continue;
+            }
+
+            if (!chainEdges || currentChain.Count == 1)
+            {
+                segments = currentChain;
+                return OptionalBoundaryPickResult.Picked;
+            }
+
+            // Preview multi-segment chain for confirmation.
+            previewConduit?.SetActiveChain(doc, currentChain);
+            doc.Views.Redraw();
+            RhinoApp.WriteLine($"{commandName}: {sideLabel} auto-chained {currentChain.Count} segment(s). Press Enter to accept.");
+
+            using var goConfirm = new GetObject();
+            goConfirm.SetCommandPrompt($"Press Enter to accept {sideLabel} ({currentChain.Count} seg)");
+            goConfirm.GeometryFilter = ObjectType.EdgeFilter | ObjectType.Curve;
+            goConfirm.SubObjectSelect = true;
+            goConfirm.EnablePreSelect(false, true);
+            goConfirm.DeselectAllBeforePostSelect = true;
+            goConfirm.AcceptNothing(true);
+            int optClear = goConfirm.AddOption("Clear");
+
+            var cRes = goConfirm.Get();
+            previewConduit?.SetActiveChain(doc, Array.Empty<BoundarySegmentRef>());
+            doc.Views.Redraw();
+
+            if (cRes == GetResult.Cancel)
+                return OptionalBoundaryPickResult.Cancelled;
+            if (cRes == GetResult.Option && goConfirm.OptionIndex() == optClear)
+                continue;
+
+            segments = currentChain;
+            return OptionalBoundaryPickResult.Picked;
+        }
+    }
+
     /// <summary>
     /// Extracts a <see cref="BoundarySegmentRef"/> from a Rhino <see cref="ObjRef"/> (surface edge, extrusion edge, or curve).
     /// </summary>

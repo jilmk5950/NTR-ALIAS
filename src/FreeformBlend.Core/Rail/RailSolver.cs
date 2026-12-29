@@ -34,7 +34,8 @@ public static class RailSolver
 
     // Coupled optimization weights (aligned with SquareSolver stability ratios).
     private const double WeightG1 = 4.0e4;
-    private const double WeightG2 = 6.0e3;
+    private const double WeightG2 = 3.0e4;
+    private const double WeightInteriorGenG0 = 6.0e3;
     private const double WeightCollinearLateral = 120.0;
     private const double WeightCollinearLongitudinal = 30.0;
     private const double WeightInwardAnchor = 25.0;
@@ -55,7 +56,17 @@ public static class RailSolver
     ];
 
     /// <summary>
-    /// Solves a pure non-rational Alias-style Rail surface for 1/2 Generation curves and 1/2 Rail curves.
+    /// Remaps a Bi-Rail boundary's sample <see cref="EdgeSample.NormalizedU"/> values through the inverse
+    /// of a strictly-monotone Fritsch-Carlson PCHIP map <c>canonicalU -> railU</c>.
+    /// </summary>
+    public static EdgeBoundaryInput SynchronizeBiRailEdgeSamples(
+        EdgeBoundaryInput railEdge,
+        IReadOnlyList<double> canonicalU,
+        IReadOnlyList<double> railU) =>
+        RailSweepBuilder.SynchronizeBiRailEdgeSamples(railEdge, canonicalU, railU);
+
+    /// <summary>
+    /// Solves a pure non-rational Alias-style Rail surface for 1/2/2+ Generation curves and 1/2 Rail curves.
     /// </summary>
     public static RailSolveResult Solve(
         RailBoundaryInput input,
@@ -71,9 +82,88 @@ public static class RailSolver
         if (input.Rail1 == null || input.Rail1.Samples == null || input.Rail1.Samples.Length < 2)
             return Fail("Rail 1 must contain at least 2 samples.");
         if (parameters.HasGen2 && (input.Gen2 == null || input.Gen2.Samples == null || input.Gen2.Samples.Length < 2))
-            return Fail("Gen 2 is required when Generation Curves is set to 2.");
+            return Fail("Gen 2 is required when Generation Curves is set to 2 or more.");
         if (parameters.HasRail2 && (input.Rail2 == null || input.Rail2.Samples == null || input.Rail2.Samples.Length < 2))
             return Fail("Rail 2 is required when Rail Curves is set to 2.");
+
+        int intCount = input.InteriorGens?.Count ?? 0;
+        if (parameters.HasMultiGen && intCount == 0)
+            return Fail("At least one interior generation curve is required in 2+ multi-gen mode.");
+        if (intCount > 0)
+        {
+            if (input.InteriorGenU == null || input.InteriorGenU.Count != intCount)
+                return Fail("InteriorGenU must have the same count as InteriorGens.");
+
+            double prevU = 0.0;
+            for (int m = 0; m < intCount; m++)
+            {
+                var ig = input.InteriorGens![m];
+                if (ig == null || ig.Samples == null || ig.Samples.Length < 2)
+                    return Fail($"Interior generation curve {m + 1} must contain at least 2 samples.");
+
+                double um = input.InteriorGenU[m];
+                if (!double.IsFinite(um) || um <= 0.001 || um >= 0.999 || um <= prevU + 1e-4)
+                    return Fail("Interior generation curve U parameters must be strictly increasing in (0, 1).");
+                prevU = um;
+            }
+
+            // Ensure GenerationCount reflects actual interior gen count when called directly from tests/services.
+            if (parameters.EffectiveGenerationCount < intCount + 2)
+                parameters = parameters with { GenerationCount = intCount + 2 };
+
+            // Synchronize skewed Bi-Rail rail samples to canonical U if physical rail fractions are provided.
+            if (parameters.IsBiRail && input.Rail2 != null)
+            {
+                bool syncR1 = input.InteriorGenRail1U != null && input.InteriorGenRail1U.Count == intCount;
+                bool syncR2 = input.InteriorGenRail2U != null && input.InteriorGenRail2U.Count == intCount;
+                if (syncR1 || syncR2)
+                {
+                    var canonU = new double[intCount + 2];
+                    canonU[0] = 0.0;
+                    canonU[^1] = 1.0;
+                    for (int m = 0; m < intCount; m++)
+                        canonU[m + 1] = input.InteriorGenU[m];
+
+                    EdgeBoundaryInput r1Synced = input.Rail1;
+                    if (syncR1)
+                    {
+                        var r1U = new double[intCount + 2];
+                        r1U[0] = 0.0;
+                        r1U[^1] = 1.0;
+                        for (int m = 0; m < intCount; m++)
+                            r1U[m + 1] = input.InteriorGenRail1U![m];
+                        r1Synced = RailSweepBuilder.SynchronizeBiRailEdgeSamples(input.Rail1, canonU, r1U);
+                    }
+
+                    EdgeBoundaryInput r2Synced = input.Rail2;
+                    if (syncR2)
+                    {
+                        var r2U = new double[intCount + 2];
+                        r2U[0] = 0.0;
+                        r2U[^1] = 1.0;
+                        for (int m = 0; m < intCount; m++)
+                            r2U[m + 1] = input.InteriorGenRail2U![m];
+                        r2Synced = RailSweepBuilder.SynchronizeBiRailEdgeSamples(input.Rail2, canonU, r2U);
+                    }
+
+                    input = new RailBoundaryInput
+                    {
+                        Gen1 = input.Gen1,
+                        Gen2 = input.Gen2,
+                        Rail1 = r1Synced,
+                        Rail2 = r2Synced,
+                        MonoGen1AttachV = input.MonoGen1AttachV,
+                        MonoRail1AttachU = input.MonoRail1AttachU,
+                        MonoGen2AttachV = input.MonoGen2AttachV,
+                        InteriorGens = input.InteriorGens ?? Array.Empty<EdgeBoundaryInput>(),
+                        InteriorGenU = input.InteriorGenU ?? Array.Empty<double>(),
+                        InteriorGenMonoAttachV = input.InteriorGenMonoAttachV ?? Array.Empty<double>(),
+                        InteriorGenRail1U = input.InteriorGenRail1U ?? Array.Empty<double>(),
+                        InteriorGenRail2U = input.InteriorGenRail2U ?? Array.Empty<double>()
+                    };
+                }
+            }
+        }
 
         var slots = new EdgeBoundaryInput?[] { input.Gen1, input.Gen2, input.Rail1, input.Rail2 };
         var isActive = new bool[4];
@@ -82,9 +172,20 @@ public static class RailSolver
         var warnings = new List<string>();
 
         // Determine if Rail 1 sits on the v = 0 boundary (true for Bi-Rail and edge-attached Mono-Rail).
+        bool interiorAttachOnV0 = true;
+        for (int m = 0; m < intCount; m++)
+        {
+            double mv = m < input.InteriorGenMonoAttachV.Count ? input.InteriorGenMonoAttachV[m] : 0.0;
+            if (System.Math.Abs(mv) > BoundaryAttachThreshold)
+            {
+                interiorAttachOnV0 = false;
+                break;
+            }
+        }
         bool rail1OnV0 = parameters.IsBiRail
             || (System.Math.Abs(input.MonoGen1AttachV) <= BoundaryAttachThreshold
-                && (!parameters.HasGen2 || System.Math.Abs(input.MonoGen2AttachV) <= BoundaryAttachThreshold));
+                && (!parameters.HasGen2 || System.Math.Abs(input.MonoGen2AttachV) <= BoundaryAttachThreshold)
+                && interiorAttachOnV0);
 
         // When Mono-Rail uses FixedCurve = Gen and curves are separated, Rail 1 is shifted in space so
         // its original curve position/support surface no longer lies at the original coordinates.
@@ -165,13 +266,13 @@ public static class RailSolver
                 input, slots, effCont, parameters,
                 uDeg, BSplineBasis.CreateClampedUniformKnots(uDeg, uSpans),
                 vDeg, BSplineBasis.CreateClampedUniformKnots(vDeg, vSpans),
-                alignMonoToRailSurface, sweepCache: null,
+                alignMonoToRailSurface, monoGenShifted, positionTolerance, sweepCache: null,
                 maxGnIter: MaxGaussNewtonIterations,
                 warnings);
         }
 
         return SolveAutoRefined(
-            input, slots, effCont, parameters, minUDeg, minVDeg, positionTolerance, alignMonoToRailSurface, warnings);
+            input, slots, effCont, parameters, minUDeg, minVDeg, positionTolerance, alignMonoToRailSurface, monoGenShifted, warnings);
     }
 
     private static RailSolveResult SolveAutoRefined(
@@ -183,6 +284,7 @@ public static class RailSolver
         int minVDeg,
         double positionTolerance,
         bool alignMonoToRailSurface,
+        bool monoGenShifted,
         List<string> warnings)
     {
         bool uRebuilt = (effCont[2] != RailEdgeContinuity.Free && parameters.Rail1.Rebuild)
@@ -190,7 +292,11 @@ public static class RailSolver
         bool vRebuilt = (effCont[0] != RailEdgeContinuity.Free && parameters.Gen1.Rebuild)
                      || (effCont[1] != RailEdgeContinuity.Free && parameters.Gen2.Rebuild);
 
-        // U runs along Rails (slots 2 & 3); V runs along Gens (slots 0 & 1).
+        int intCount = input.InteriorGens?.Count ?? 0;
+        if (intCount > 0)
+            minUDeg = System.Math.Max(minUDeg, intCount >= 2 ? 3 : 2);
+
+        // U runs along Rails (slots 2 & 3); V runs along Gens (slots 0 & 1 + interior gens).
         InferAxisStructure(
             slots[2], effCont[2], parameters.Rail1.Rebuild,
             slots[3], effCont[3], parameters.Rail2.Rebuild,
@@ -201,6 +307,37 @@ public static class RailSolver
             slots[1], effCont[1], parameters.Gen2.Rebuild,
             minVDeg, vRebuilt, out int baseVDeg, out int baseVSpans);
 
+        if (intCount > 0)
+        {
+            if (!parameters.RebuildInteriorGens)
+            {
+                for (int m = 0; m < intCount; m++)
+                {
+                    var ig = input.InteriorGens![m];
+                    if (ig.ExactCurve != null)
+                    {
+                        baseVDeg = System.Math.Clamp(System.Math.Max(baseVDeg, ig.ExactCurve.Degree), 1, 9);
+                        if (!vRebuilt)
+                            baseVSpans = System.Math.Clamp(System.Math.Max(baseVSpans, ig.ExactCurve.Spans), 1, MaxAutoInitialSpans);
+                    }
+                }
+            }
+
+            int minAutoUCvs = RequiredRowsForSlot(effCont[0]) + RequiredRowsForSlot(effCont[1]) + intCount;
+            baseUSpans = System.Math.Clamp(System.Math.Max(baseUSpans, System.Math.Max(1, minAutoUCvs - baseUDeg)), 1, MaxAutoInitialSpans);
+
+            // When both rails enforce G1/G2 with interior sections, reserve at least one free interior V row.
+            if (effCont[2] >= RailEdgeContinuity.G1 && effCont[3] >= RailEdgeContinuity.G1)
+            {
+                int minAutoVCvs = RequiredRowsForSlot(effCont[2]) + RequiredRowsForSlot(effCont[3]) + 1;
+                baseVSpans = System.Math.Clamp(System.Math.Max(baseVSpans, System.Math.Max(1, minAutoVCvs - baseVDeg)), 1, MaxAutoInitialSpans);
+            }
+        }
+
+        int effectiveMaxAutoCvs = intCount > 0
+            ? System.Math.Max(MaxAutoTotalCvs, (RequiredRowsForSlot(effCont[0]) + RequiredRowsForSlot(effCont[1]) + intCount + 4) * 9)
+            : MaxAutoTotalCvs;
+
         double[] curUKnots = BSplineBasis.CreateClampedUniformKnots(baseUDeg, baseUSpans);
         double[] curVKnots = BSplineBasis.CreateClampedUniformKnots(baseVDeg, baseVSpans);
 
@@ -209,9 +346,13 @@ public static class RailSolver
 
         var best = SolveFixedKnots(
             input, slots, effCont, parameters, baseUDeg, curUKnots, baseVDeg, curVKnots,
-            alignMonoToRailSurface, sweepCache, maxGnIter: MaxAutoProbeGaussNewtonIterations, warnings);
+            alignMonoToRailSurface, monoGenShifted, positionTolerance, sweepCache, maxGnIter: MaxAutoProbeGaussNewtonIterations, warnings);
         if (!best.Success || best.Surface == null)
             return best;
+
+        // Capture a bounding envelope from the kinematic sweep grid so ill-conditioned knot insertions never explode CVs.
+        ComputeGridBounds(sweepCache.GridPts, out Vec3 envMin, out Vec3 envMax, out double envDiag);
+        double envMargin = System.Math.Max(envDiag * 3.0, 1.0);
 
         double g0Tol = System.Math.Max(positionTolerance, 1e-6);
         double bestScore = ComputeWorstToleranceScore(best, effCont, g0Tol, out bool uNeedsRefine, out bool vNeedsRefine);
@@ -236,7 +377,7 @@ public static class RailSolver
             int nextNU = curNU + (canInsertU ? 1 : 0);
             int nextNV = curNV + (canInsertV ? 1 : 0);
 
-            if (nextNU * nextNV > MaxAutoTotalCvs)
+            if (nextNU * nextNV > effectiveMaxAutoCvs)
             {
                 if (canInsertU && canInsertV)
                 {
@@ -247,9 +388,9 @@ public static class RailSolver
                         SlotToleranceRatio(curResult.Gen1Metrics, effCont[0], g0Tol),
                         SlotToleranceRatio(curResult.Gen2Metrics, effCont[1], g0Tol));
 
-                    if (uWorst >= vWorst && (curNU + 1) * curNV <= MaxAutoTotalCvs)
+                    if (uWorst >= vWorst && (curNU + 1) * curNV <= effectiveMaxAutoCvs)
                         canInsertV = false;
-                    else if ((curNV + 1) * curNU <= MaxAutoTotalCvs)
+                    else if ((curNV + 1) * curNU <= effectiveMaxAutoCvs)
                         canInsertU = false;
                     else
                         break;
@@ -265,13 +406,38 @@ public static class RailSolver
             int nextUInserted = uInserted;
             int nextVInserted = vInserted;
 
+            double worstIntRatio = 0.0;
+            double worstIntU = 0.5;
+            double worstIntV = 0.5;
+            if (intCount > 0)
+            {
+                FindWorstInteriorGenError(
+                    curResult.Surface!, input, parameters, monoGenShifted, positionTolerance, g0Tol,
+                    out worstIntRatio, out worstIntU, out worstIntV);
+            }
+
             if (canInsertU)
             {
                 double tWorstU = FindWorstAxisParameter(
                     curResult.Surface!,
                     slots[2], SlotSides[2], effCont[2],
                     slots[3], SlotSides[3], effCont[3],
-                    g0Tol);
+                    g0Tol, out double bestURatio);
+                if (worstIntRatio > bestURatio)
+                {
+                    bestURatio = worstIntRatio;
+                    tWorstU = worstIntU;
+                }
+                double r0Cross = SlotCrossToleranceRatio(curResult.Gen1Metrics, effCont[0]);
+                double r1Cross = SlotCrossToleranceRatio(curResult.Gen2Metrics, effCont[1]);
+                if (r0Cross > bestURatio)
+                {
+                    bestURatio = r0Cross;
+                    tWorstU = 0.05;
+                }
+                if (r1Cross > bestURatio)
+                    tWorstU = 0.95;
+
                 double tInsU = ComputeInsertionKnot(curUKnots, baseUDeg, tWorstU, parameters.InsertAtMidpoint);
                 nextUKnots = InsertSimpleKnot(curUKnots, tInsU);
                 nextUInserted++;
@@ -283,7 +449,22 @@ public static class RailSolver
                     curResult.Surface!,
                     slots[0], SlotSides[0], effCont[0],
                     slots[1], SlotSides[1], effCont[1],
-                    g0Tol);
+                    g0Tol, out double bestVRatio);
+                if (worstIntRatio > bestVRatio)
+                {
+                    bestVRatio = worstIntRatio;
+                    tWorstV = worstIntV;
+                }
+                double r2Cross = SlotCrossToleranceRatio(curResult.Rail1Metrics, effCont[2]);
+                double r3Cross = SlotCrossToleranceRatio(curResult.Rail2Metrics, effCont[3]);
+                if (r2Cross > bestVRatio)
+                {
+                    bestVRatio = r2Cross;
+                    tWorstV = 0.05;
+                }
+                if (r3Cross > bestVRatio)
+                    tWorstV = 0.95;
+
                 double tInsV = ComputeInsertionKnot(curVKnots, baseVDeg, tWorstV, parameters.InsertAtMidpoint);
                 nextVKnots = InsertSimpleKnot(curVKnots, tInsV);
                 nextVInserted++;
@@ -291,8 +472,8 @@ public static class RailSolver
 
             var cand = SolveFixedKnots(
                 input, slots, effCont, parameters, baseUDeg, nextUKnots, baseVDeg, nextVKnots,
-                alignMonoToRailSurface, sweepCache, maxGnIter: MaxAutoProbeGaussNewtonIterations, warnings);
-            if (!cand.Success || cand.Surface == null)
+                alignMonoToRailSurface, monoGenShifted, positionTolerance, sweepCache, maxGnIter: MaxAutoProbeGaussNewtonIterations, warnings);
+            if (!cand.Success || cand.Surface == null || !IsControlNetBounded(cand.Surface, envMin, envMax, envMargin))
                 break;
 
             double candScore = ComputeWorstToleranceScore(cand, effCont, g0Tol, out bool nextUNeeds, out bool nextVNeeds);
@@ -346,6 +527,8 @@ public static class RailSolver
                 Rail1Metrics = best.Rail1Metrics,
                 Rail2Metrics = best.Rail2Metrics,
                 EffectiveContinuities = (RailEdgeContinuity[])effCont.Clone(),
+                MaxInteriorGenError = best.MaxInteriorGenError,
+                InteriorGenErrors = best.InteriorGenErrors,
                 Warnings = finalWarnings.ToArray()
             };
         }
@@ -363,6 +546,8 @@ public static class RailSolver
         int vDeg,
         double[] vKnots,
         bool alignMonoToRailSurface,
+        bool monoGenShifted,
+        double positionTolerance,
         RailSweepBuilder.SweepGridCache? sweepCache,
         int maxGnIter,
         List<string> warnings)
@@ -440,11 +625,13 @@ public static class RailSolver
                                 || effCont[2] >= RailEdgeContinuity.G1
                                 || effCont[3] >= RailEdgeContinuity.G1;
         bool hasFairing = parameters.FairingWeight > 1e-6;
+        bool hasInteriorGens = input.InteriorGens is { Count: > 0 };
 
-        if (anyHigherContinuity || hasFairing)
+        if (anyHigherContinuity || hasFairing || hasInteriorGens)
         {
             bool optOk = OptimizeFreeCvs(
-                cps, priorCps, locked, slots, effCont, parameters, uDeg, uKnots, vDeg, vKnots, maxGnIter);
+                cps, priorCps, locked, input, slots, effCont, parameters, uDeg, uKnots, vDeg, vKnots,
+                monoGenShifted, positionTolerance, maxGnIter);
             if (!optOk)
                 return Fail("Rail coupled continuity solver failed to converge to a finite solution.");
         }
@@ -464,6 +651,14 @@ public static class RailSolver
         var m2 = slots[2] != null ? ContinuityAnalyzer.AnalyzeSingleBoundary(surface, slots[2]!.Samples, SlotSides[2]) : new BoundaryContinuityMetrics();
         var m3 = slots[3] != null ? ContinuityAnalyzer.AnalyzeSingleBoundary(surface, slots[3]!.Samples, SlotSides[3]) : new BoundaryContinuityMetrics();
 
+        double maxInteriorErr = 0.0;
+        double[] interiorErrs = Array.Empty<double>();
+        if (hasInteriorGens)
+        {
+            interiorErrs = EvaluateInteriorGenErrors(
+                surface, input, parameters, monoGenShifted, positionTolerance, out maxInteriorErr);
+        }
+
         return new RailSolveResult
         {
             Success = true,
@@ -477,6 +672,8 @@ public static class RailSolver
             Rail1Metrics = m2,
             Rail2Metrics = m3,
             EffectiveContinuities = (RailEdgeContinuity[])effCont.Clone(),
+            MaxInteriorGenError = maxInteriorErr,
+            InteriorGenErrors = interiorErrs,
             Warnings = warnings.ToArray()
         };
     }
@@ -485,6 +682,7 @@ public static class RailSolver
         Vec3[,] cps,
         Vec3[,] priorCps,
         bool[,] locked,
+        RailBoundaryInput input,
         EdgeBoundaryInput?[] slots,
         RailEdgeContinuity[] effCont,
         RailParameters parameters,
@@ -492,6 +690,8 @@ public static class RailSolver
         double[] uKnots,
         int vDeg,
         double[] vKnots,
+        bool monoGenShifted,
+        double positionTolerance,
         int maxGnIter)
     {
         int nU = cps.GetLength(0);
@@ -578,6 +778,15 @@ public static class RailSolver
 
         // 1. Sweep-relative thin-plate regularization + optional absolute fairing + anti-Runge D3.
         AccumulateRegularization(hBase, gBase, cps, priorCps, varIndex, uSpans, vSpans, grevilleU, grevilleV, wAbsFair, anchorWeight);
+
+        // 1b. Interior generation curve G0 positional constraints for 2+ multi-gen mode.
+        if (input.InteriorGens is { Count: > 0 })
+        {
+            AccumulateInteriorGenG0(
+                hBase, gBase, cps, locked, varIndex,
+                input, parameters, uDeg, uKnots, vDeg, vKnots,
+                effCont, monoGenShifted, positionTolerance);
+        }
 
         // 2. Linear G1 tangent-plane constraints + Collinear / Inward anchors on each active G1/G2 boundary.
         for (int s = 0; s < 4; s++)
@@ -692,9 +901,7 @@ public static class RailSolver
                 return false;
             }
 
-            double alpha = iter == 0 ? 0.75 : GaussNewtonDamping;
-            double maxDelta = 0.0;
-
+            double maxRawStep = 0.0;
             for (int k = 0; k < freeCount; k++)
             {
                 int i = freeU[k];
@@ -702,6 +909,22 @@ public static class RailSolver
                 var target = new Vec3(sol[3 * k], sol[3 * k + 1], sol[3 * k + 2]);
                 if (!double.IsFinite(target.X) || !double.IsFinite(target.Y) || !double.IsFinite(target.Z))
                     return false;
+                double d = (target - cps[i, j]).Length;
+                if (d > maxRawStep)
+                    maxRawStep = d;
+            }
+
+            // Use full Newton steps once close to convergence so flat G2 rails hit < 1e-5 curvature error cleanly.
+            double alpha = (iter > 0 && maxRawStep <= 0.15 * patchScale)
+                ? 1.0
+                : (iter == 0 ? 0.85 : 0.75);
+            double maxDelta = 0.0;
+
+            for (int k = 0; k < freeCount; k++)
+            {
+                int i = freeU[k];
+                int j = freeV[k];
+                var target = new Vec3(sol[3 * k], sol[3 * k + 1], sol[3 * k + 2]);
 
                 Vec3 step = (target - cps[i, j]) * alpha;
                 double stepLen = step.Length;
@@ -1042,8 +1265,11 @@ public static class RailSolver
             if (termCount == 0)
                 continue;
 
-            // Normalize equation scale by c22 so weight stays consistent across degrees/spans.
-            double normScale = 1.0 / System.Math.Max(System.Math.Abs(c22), 1.0);
+            // Scale G2 residual by 1 / s1Len (matching physical curvature sensitivity as c22 grows with spans),
+            // capped so |c22 * normScale| <= 250 to preserve SPD conditioning.
+            double rawNormScale = 1.0 / System.Math.Max(s1Len, 1e-3);
+            double maxAllowedScale = 250.0 / System.Math.Max(System.Math.Abs(c22), 1.0);
+            double normScale = System.Math.Min(rawNormScale, maxAllowedScale);
             for (int idx = 0; idx < termCount; idx++)
                 termCoeff[idx] *= normScale;
 
@@ -1543,7 +1769,7 @@ public static class RailSolver
             return BSplineBasis.FitCurvePinnedEnds(tParams, pts, deg, knots, fairingWeight: 2e-5, autoD3Weight: 1e-4);
         }
 
-        double autoD3 = deg >= 6 ? 1e-7 : 0.0;
+        double autoD3 = deg >= 6 ? (spans > 1 ? 1e-5 : 1e-7) : 0.0;
         return BSplineBasis.FitCurvePinnedEnds(tParams, pts, deg, knots, fairingWeight: 0.0, autoD3Weight: autoD3);
     }
 
@@ -1669,6 +1895,293 @@ public static class RailSolver
         spans = axisRebuilt ? 1 : System.Math.Clamp(maxNaturalSpans, 1, MaxAutoInitialSpans);
     }
 
+    private static int RequiredRowsForSlot(RailEdgeContinuity c) => c switch
+    {
+        RailEdgeContinuity.Free => 0,
+        RailEdgeContinuity.G0 => 1,
+        RailEdgeContinuity.G1 => 2,
+        RailEdgeContinuity.G2 => 3,
+        _ => 1
+    };
+
+    private static Vec3 ComputeInteriorGenMonoShift(
+        RailBoundaryInput input,
+        RailParameters parameters,
+        int m,
+        double uM,
+        bool monoGenShifted,
+        double positionTolerance)
+    {
+        if (!monoGenShifted || !parameters.IsMonoRail || parameters.FixedCurve != RailFixedCurve.Rail)
+            return Vec3.Zero;
+
+        double attachV = m < input.InteriorGenMonoAttachV.Count ? input.InteriorGenMonoAttachV[m] : 0.0;
+        Vec3 railPt = EvaluateEdgeSample(input.Rail1, uM).Position;
+        Vec3 genPt = EvaluateEdgeSample(input.InteriorGens[m], attachV).Position;
+        Vec3 delta = railPt - genPt;
+        return delta.Length > System.Math.Max(positionTolerance * 2.0, 1e-4) ? delta : Vec3.Zero;
+    }
+
+    private static void AccumulateInteriorGenG0(
+        double[,] h,
+        double[] g,
+        Vec3[,] cps,
+        bool[,] locked,
+        int[,] varIndex,
+        RailBoundaryInput input,
+        RailParameters parameters,
+        int uDeg,
+        double[] uKnots,
+        int vDeg,
+        double[] vKnots,
+        RailEdgeContinuity[] effCont,
+        bool monoGenShifted,
+        double positionTolerance)
+    {
+        int nU = cps.GetLength(0);
+        int nV = cps.GetLength(1);
+        int intCount = input.InteriorGens.Count;
+        int vCount = System.Math.Clamp(System.Math.Max(nV * 3, 17), 17, 41);
+
+        var vParams = new double[vCount];
+        for (int s = 0; s < vCount; s++)
+            vParams[s] = (double)s / (vCount - 1);
+
+        bool lockRail1 = effCont[2] != RailEdgeContinuity.Free;
+        bool lockRail2 = effCont[3] != RailEdgeContinuity.Free;
+        bool rail1HighCont = effCont[2] >= RailEdgeContinuity.G1;
+        bool rail2HighCont = effCont[3] >= RailEdgeContinuity.G1;
+        double taperEndZone = 0.15;
+
+        Span<double> nUbuf = uDeg + 1 <= 32 ? stackalloc double[uDeg + 1] : new double[uDeg + 1];
+        Span<double> nVbuf = vDeg + 1 <= 32 ? stackalloc double[vDeg + 1] : new double[vDeg + 1];
+
+        int maxTerms = (uDeg + 1) * (vDeg + 1);
+        var termVar = new int[maxTerms];
+        var termCoeff = new double[maxTerms];
+
+        double wSample = WeightInteriorGenG0 * nV / vCount;
+
+        for (int m = 0; m < intCount; m++)
+        {
+            double uM = System.Math.Clamp(input.InteriorGenU[m], 0.0, 1.0);
+            int uSpan = BSplineBasis.FindSpan(nU, uDeg, uKnots, uM);
+            BSplineBasis.EvaluateBasisDerivativesInto(uSpan, uM, uDeg, uKnots, 0, nUbuf);
+            int uStart = uSpan - uDeg;
+
+            Vec3 shift = ComputeInteriorGenMonoShift(input, parameters, m, uM, monoGenShifted, positionTolerance);
+            Vec3[] targets = RailSweepBuilder.SampleCurvePositions(input.InteriorGens[m], vParams, useArcLength: parameters.RebuildInteriorGens);
+
+            for (int s = 0; s < vCount; s++)
+            {
+                if (s == 0 && lockRail1) continue;
+                if (s == vCount - 1 && lockRail2) continue;
+
+                double v = vParams[s];
+                double wTaper = 1.0;
+                if (rail1HighCont && v < taperEndZone)
+                    wTaper = System.Math.Min(wTaper, SmoothStepTaper(v / taperEndZone, 0.0));
+                if (rail2HighCont && v > 1.0 - taperEndZone)
+                    wTaper = System.Math.Min(wTaper, SmoothStepTaper((1.0 - v) / taperEndZone, 0.0));
+                double wEff = wSample * wTaper;
+                if (wEff <= 1e-12) continue;
+
+                int vSpan = BSplineBasis.FindSpan(nV, vDeg, vKnots, v);
+                BSplineBasis.EvaluateBasisDerivativesInto(vSpan, v, vDeg, vKnots, 0, nVbuf);
+                int vStart = vSpan - vDeg;
+
+                Vec3 rhs = targets[s] + shift;
+                int termCount = 0;
+
+                for (int a = 0; a <= uDeg; a++)
+                {
+                    double nu = nUbuf[a];
+                    if (System.Math.Abs(nu) <= 1e-15) continue;
+                    int iu = uStart + a;
+
+                    for (int b = 0; b <= vDeg; b++)
+                    {
+                        double nv = nVbuf[b];
+                        double coeff = nu * nv;
+                        if (System.Math.Abs(coeff) <= 1e-15) continue;
+                        int iv = vStart + b;
+
+                        if (locked[iu, iv])
+                        {
+                            rhs = rhs - cps[iu, iv] * coeff;
+                        }
+                        else
+                        {
+                            termVar[termCount] = varIndex[iu, iv];
+                            termCoeff[termCount] = coeff;
+                            termCount++;
+                        }
+                    }
+                }
+
+                for (int p = 0; p < termCount; p++)
+                {
+                    int vp = termVar[p];
+                    double cp = termCoeff[p];
+                    double wcp = wEff * cp;
+                    int bp = 3 * vp;
+                    g[bp] += wcp * rhs.X;
+                    g[bp + 1] += wcp * rhs.Y;
+                    g[bp + 2] += wcp * rhs.Z;
+
+                    for (int q = 0; q < termCount; q++)
+                    {
+                        int bq = 3 * termVar[q];
+                        double wcpq = wcp * termCoeff[q];
+                        h[bp, bq] += wcpq;
+                        h[bp + 1, bq + 1] += wcpq;
+                        h[bp + 2, bq + 2] += wcpq;
+                    }
+                }
+            }
+        }
+    }
+
+    private static double[] EvaluateInteriorGenErrors(
+        BSplineSurfaceData surface,
+        RailBoundaryInput input,
+        RailParameters parameters,
+        bool monoGenShifted,
+        double positionTolerance,
+        out double maxError)
+    {
+        int intCount = input.InteriorGens.Count;
+        var errors = new double[intCount];
+        maxError = 0.0;
+
+        const int evalCount = 33;
+        var vParams = new double[evalCount];
+        for (int s = 0; s < evalCount; s++)
+            vParams[s] = (double)s / (evalCount - 1);
+
+        for (int m = 0; m < intCount; m++)
+        {
+            double uM = System.Math.Clamp(input.InteriorGenU[m], 0.0, 1.0);
+            Vec3 shift = ComputeInteriorGenMonoShift(input, parameters, m, uM, monoGenShifted, positionTolerance);
+            Vec3[] targets = RailSweepBuilder.SampleCurvePositions(input.InteriorGens[m], vParams, useArcLength: parameters.RebuildInteriorGens);
+
+            double maxM = 0.0;
+            for (int s = 0; s < evalCount; s++)
+            {
+                BSplineBasis.EvaluateSurface(surface, uM, vParams[s], out Vec3 pt, out _, out _, out _, out _, out _);
+                double d = Vec3.Distance(pt, targets[s] + shift);
+                if (d > maxM)
+                    maxM = d;
+            }
+            errors[m] = maxM;
+            if (maxM > maxError)
+                maxError = maxM;
+        }
+
+        return errors;
+    }
+
+    private static void FindWorstInteriorGenError(
+        BSplineSurfaceData surface,
+        RailBoundaryInput input,
+        RailParameters parameters,
+        bool monoGenShifted,
+        double positionTolerance,
+        double g0Tol,
+        out double worstRatio,
+        out double worstU,
+        out double worstV)
+    {
+        worstRatio = 0.0;
+        worstU = 0.5;
+        worstV = 0.5;
+        int intCount = input.InteriorGens.Count;
+        if (intCount == 0)
+            return;
+
+        const int evalCount = 33;
+        var vParams = new double[evalCount];
+        for (int s = 0; s < evalCount; s++)
+            vParams[s] = (double)s / (evalCount - 1);
+
+        for (int m = 0; m < intCount; m++)
+        {
+            double uM = System.Math.Clamp(input.InteriorGenU[m], 0.0, 1.0);
+            Vec3 shift = ComputeInteriorGenMonoShift(input, parameters, m, uM, monoGenShifted, positionTolerance);
+            Vec3[] targets = RailSweepBuilder.SampleCurvePositions(input.InteriorGens[m], vParams, useArcLength: parameters.RebuildInteriorGens);
+
+            for (int s = 0; s < evalCount; s++)
+            {
+                BSplineBasis.EvaluateSurface(surface, uM, vParams[s], out Vec3 pt, out _, out _, out _, out _, out _);
+                double ratio = Vec3.Distance(pt, targets[s] + shift) / g0Tol;
+                if (ratio > worstRatio)
+                {
+                    worstRatio = ratio;
+                    worstU = uM;
+                    worstV = vParams[s];
+                }
+            }
+        }
+    }
+
+    private static void ComputeGridBounds(Vec3[,] gridPts, out Vec3 minPt, out Vec3 maxPt, out double diagonal)
+    {
+        double minX = double.MaxValue, minY = double.MaxValue, minZ = double.MaxValue;
+        double maxX = double.MinValue, maxY = double.MinValue, maxZ = double.MinValue;
+        int nU = gridPts.GetLength(0);
+        int nV = gridPts.GetLength(1);
+        for (int i = 0; i < nU; i++)
+        {
+            for (int j = 0; j < nV; j++)
+            {
+                Vec3 p = gridPts[i, j];
+                if (p.X < minX) minX = p.X;
+                if (p.Y < minY) minY = p.Y;
+                if (p.Z < minZ) minZ = p.Z;
+                if (p.X > maxX) maxX = p.X;
+                if (p.Y > maxY) maxY = p.Y;
+                if (p.Z > maxZ) maxZ = p.Z;
+            }
+        }
+        minPt = new Vec3(minX, minY, minZ);
+        maxPt = new Vec3(maxX, maxY, maxZ);
+        diagonal = Vec3.Distance(minPt, maxPt);
+    }
+
+    private static bool IsControlNetBounded(BSplineSurfaceData surface, Vec3 minPt, Vec3 maxPt, double margin)
+    {
+        double x0 = minPt.X - margin, y0 = minPt.Y - margin, z0 = minPt.Z - margin;
+        double x1 = maxPt.X + margin, y1 = maxPt.Y + margin, z1 = maxPt.Z + margin;
+        for (int i = 0; i < surface.UCount; i++)
+        {
+            for (int j = 0; j < surface.VCount; j++)
+            {
+                Vec3 p = surface.ControlPoints[i, j];
+                if (!double.IsFinite(p.X) || !double.IsFinite(p.Y) || !double.IsFinite(p.Z))
+                    return false;
+                if (p.X < x0 || p.X > x1 || p.Y < y0 || p.Y > y1 || p.Z < z0 || p.Z > z1)
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    private static double SlotCrossToleranceRatio(BoundaryContinuityMetrics m, RailEdgeContinuity cont)
+    {
+        if (cont < RailEdgeContinuity.G1)
+            return 0.0;
+
+        double ratio = m.MaxTangentAngleDeg / 0.1;
+        if (cont >= RailEdgeContinuity.G2 && m.MaxCurvatureAbsoluteError > FlatCurvatureAbsoluteTolerance)
+        {
+            double g2Ratio = m.MaxCurvatureAliasError / 0.05;
+            if (m.MaxCurvatureAliasError >= 0.99)
+                g2Ratio += m.MaxCurvatureAbsoluteError / 1.0e-4;
+            ratio = System.Math.Max(ratio, g2Ratio);
+        }
+        return ratio;
+    }
+
     private static double ComputeWorstToleranceScore(
         RailSolveResult result,
         RailEdgeContinuity[] effCont,
@@ -1680,12 +2193,19 @@ public static class RailSolver
         double r1 = SlotToleranceRatio(result.Gen2Metrics, effCont[1], g0Tol);
         double r2 = SlotToleranceRatio(result.Rail1Metrics, effCont[2], g0Tol);
         double r3 = SlotToleranceRatio(result.Rail2Metrics, effCont[3], g0Tol);
+        double rInt = result.InteriorGenErrors.Count > 0 ? result.MaxInteriorGenError / g0Tol : 0.0;
 
-        // Rail 1/2 errors run along U; Gen 1/2 errors run along V.
-        uNeedsRefine = r2 > 1.0 || r3 > 1.0;
-        vNeedsRefine = r0 > 1.0 || r1 > 1.0;
+        // Rail G1/G2 act along V; Gen G1/G2 act along U. Include cross-derivative failures on the opposite axis.
+        double r0Cross = SlotCrossToleranceRatio(result.Gen1Metrics, effCont[0]);
+        double r1Cross = SlotCrossToleranceRatio(result.Gen2Metrics, effCont[1]);
+        double r2Cross = SlotCrossToleranceRatio(result.Rail1Metrics, effCont[2]);
+        double r3Cross = SlotCrossToleranceRatio(result.Rail2Metrics, effCont[3]);
 
-        return System.Math.Max(System.Math.Max(r0, r1), System.Math.Max(r2, r3));
+        uNeedsRefine = r2 > 1.0 || r3 > 1.0 || r0Cross > 1.0 || r1Cross > 1.0 || rInt > 1.0;
+        vNeedsRefine = r0 > 1.0 || r1 > 1.0 || r2Cross > 1.0 || r3Cross > 1.0
+            || (rInt > 1.0 && result.Surface != null && result.Surface.VSpans < MaxAutoInitialSpans);
+
+        return System.Math.Max(rInt, System.Math.Max(System.Math.Max(r0, r1), System.Math.Max(r2, r3)));
     }
 
     private static double SlotToleranceRatio(BoundaryContinuityMetrics m, RailEdgeContinuity cont, double g0Tol)
@@ -1697,7 +2217,12 @@ public static class RailSolver
         if (cont >= RailEdgeContinuity.G1)
             ratio = System.Math.Max(ratio, m.MaxTangentAngleDeg / 0.1);
         if (cont >= RailEdgeContinuity.G2 && m.MaxCurvatureAbsoluteError > FlatCurvatureAbsoluteTolerance)
-            ratio = System.Math.Max(ratio, m.MaxCurvatureAliasError / 0.05);
+        {
+            double g2Ratio = m.MaxCurvatureAliasError / 0.05;
+            if (m.MaxCurvatureAliasError >= 0.99)
+                g2Ratio += m.MaxCurvatureAbsoluteError / 1.0e-4;
+            ratio = System.Math.Max(ratio, g2Ratio);
+        }
 
         return ratio;
     }
@@ -1710,10 +2235,12 @@ public static class RailSolver
         EdgeBoundaryInput? edgeB,
         SurfaceBoundarySide sideB,
         RailEdgeContinuity contB,
-        double g0Tol)
+        double g0Tol,
+        out double worstRatio)
     {
         FindWorstBoundaryParameter(surface, edgeA, sideA, contA, g0Tol, out double rA, out double tA);
         FindWorstBoundaryParameter(surface, edgeB, sideB, contB, g0Tol, out double rB, out double tB);
+        worstRatio = System.Math.Max(rA, rB);
         return rA >= rB ? tA : tB;
     }
 
@@ -1787,6 +2314,17 @@ public static class RailSolver
     {
         int nCtrl = knots.Length - deg - 1;
         int span = BSplineBasis.FindSpan(nCtrl, deg, knots, worstT);
+
+        // When worstT sits on an existing interior knot (common for interior generation curves),
+        // split the wider adjacent span so refinement balances both sides symmetrically.
+        if (span > deg && System.Math.Abs(worstT - knots[span]) <= 1e-4)
+        {
+            double leftWidth = knots[span] - knots[span - 1];
+            double rightWidth = knots[span + 1] - knots[span];
+            if (leftWidth >= rightWidth - 1e-9)
+                span--;
+        }
+
         double t0 = knots[span];
         double t1 = knots[span + 1];
         if (insertAtMidpoint)

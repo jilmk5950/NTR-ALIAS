@@ -151,12 +151,13 @@
       "editCommand": "FreeformRailEdit",
       "icon": "FreeformRail",
       "aliasRef": "Alias 2026 — Surfaces > Swept Surfaces > Rail",
-      "status": "phase1_done",
-      "phase": "Phase 1 已交付",
-      "progress": 65,
+      "status": "in_progress",
+      "phase": "Phase 2 进行中 (P2-S1 已交付)",
+      "progress": 72,
       "summary": "Alias 风格单轨/双轨扫掠曲面命令（U=导轨、V=截面），采用两阶段架构（扫掠运动学初值网 + SPD/Gauss-Newton 四边连续性耦合优化），全部输出纯非有理 B 样条。",
       "completed": [
         "Phase 1 四种核心组合闭环：1/2 Generation × 1/2 Rail（1G1R / 2G1R / 1G2R / 2G2R）",
+        "P2-S1 2+ 多截面扫掠：顺序拾取（Go/Enter/Undo/反选）、自动按轨排序与交叉校验、Rebuild Interior Gen. Curves、斜交双轨 PCHIP 参数同步与内截面 G0 诊断",
         "Mono-Rail：Natural (双反射 RMF) / Parallel、Fixed Curve (Rail/Gen)、Rotate/Scale Xform 与 2-Gen Blend Control",
         "Bi-Rail：Transform Control (Scale / Non-Prop Scale)、Proportional 轨线重建与 2-Gen Blend Control",
         "动态 2–4 行 Continuity Table（Free/G0/G1/G2 + Collinear + Rebuild + 表头批量切换）、Explicit Control 与 Auto 单节点插点",
@@ -164,7 +165,6 @@
         "完整 UserDictionary 持久化、原生 ReplayHistory、FreeformRailEdit 查询编辑与 RUI 工具栏接入"
       ],
       "backlog": [
-        "[P2-S1] 2+ 多截面顺序拾取与 Rebuild Interior Gen. Curves",
         "[P2-S2] Curve Segments 局部范围视口拖拽（1 Gen 专属，接入 CurveDragOsnapHelper）",
         "[P2-S3] View 投影平面扫掠（Mono-Rail & Bi-Rail）",
         "[P2-S4] Bi-Rail 刚体旋转控制（Rotate no-Trim & Rotate & Trim）",
@@ -173,7 +173,8 @@
       "knownIssues": [],
       "docs": [
         { "label": "需求与演进路线图", "path": "docs/FreeformRail-Roadmap.md" },
-        { "label": "Phase 1 手工测试表", "path": "docs/FreeformRail-Phase1-Manual-Test-Plan.docx" }
+        { "label": "Phase 1 手工测试表", "path": "docs/FreeformRail-Phase1-Manual-Test-Plan.docx" },
+        { "label": "P2-S1 多截面手工测试表", "path": "docs/FreeformRail-P2-S1-Manual-Test-Plan.docx" }
       ],
       "filePatterns": [
         "Rail"

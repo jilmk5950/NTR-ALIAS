@@ -75,6 +75,14 @@ internal static class RailSweepBuilder
         Vec3[]? gen2Pts = parameters.HasGen2 && input.Gen2 is not null
             ? SampleCurvePositions(input.Gen2, vGrid, useArcLength: gen2Rebuild)
             : null;
+        Vec3[][] interiorGenPts = Array.Empty<Vec3[]>();
+        if (input.InteriorGens is { Count: > 0 })
+        {
+            interiorGenPts = new Vec3[input.InteriorGens.Count][];
+            for (int m = 0; m < input.InteriorGens.Count; m++)
+                interiorGenPts[m] = SampleCurvePositions(input.InteriorGens[m], vGrid, useArcLength: parameters.RebuildInteriorGens);
+        }
+
         bool rail1UseArc = rail1Rebuild || proportionalRails;
         Vec3[] rail1Pts = SampleCurvePositions(input.Rail1, uGrid, useArcLength: rail1UseArc);
         Vec3[]? rail2Pts = parameters.HasRail2 && input.Rail2 is not null
@@ -82,8 +90,8 @@ internal static class RailSweepBuilder
             : null;
 
         Vec3[,] gridPts = parameters.IsMonoRail
-            ? BuildMonoRailGrid(input, parameters, uGrid, vGrid, gen1Pts, gen2Pts, rail1Pts, alignMonoToRailSurface, rail1UseArc)
-            : BuildBiRailGrid(parameters, uGrid, vGrid, gen1Pts, gen2Pts, rail1Pts, rail2Pts!);
+            ? BuildMonoRailGrid(input, parameters, uGrid, vGrid, gen1Pts, gen2Pts, interiorGenPts, rail1Pts, alignMonoToRailSurface, rail1UseArc)
+            : BuildBiRailGrid(input, parameters, uGrid, vGrid, gen1Pts, gen2Pts, interiorGenPts, rail1Pts, rail2Pts!);
 
         return new SweepGridCache
         {
@@ -115,6 +123,269 @@ internal static class RailSweepBuilder
         return 3.0 * c1 * u * omu * omu + 3.0 * c2 * u * u * omu + u * u * u;
     }
 
+    /// <summary>
+    /// Resamples a Bi-Rail boundary onto uniform canonical <c>u</c> parameters by evaluating the original
+    /// samples through a smooth strictly-monotone warp <c>s = tau(u)</c> mapping <c>canonicalU -> railU</c>.
+    /// For a single interior section (k == 3), prefers an exact C-infinity quadratic Bezier warp when
+    /// monotone (eliminating C1 PCHIP kinks on high-degree straight rails); otherwise uses Fritsch-Carlson PCHIP.
+    /// </summary>
+    public static EdgeBoundaryInput SynchronizeBiRailEdgeSamples(
+        EdgeBoundaryInput railEdge,
+        System.Collections.Generic.IReadOnlyList<double> canonicalU,
+        System.Collections.Generic.IReadOnlyList<double> railU)
+    {
+        int k = canonicalU.Count;
+        if (k < 3 || railU.Count != k || railEdge.Samples is not { Length: >= 2 })
+            return railEdge;
+
+        double maxDelta = 0.0;
+        for (int i = 0; i < k; i++)
+            maxDelta = System.Math.Max(maxDelta, System.Math.Abs(railU[i] - canonicalU[i]));
+        if (maxDelta <= 1e-4)
+            return railEdge;
+
+        var x = new double[k];
+        var y = new double[k];
+        for (int i = 0; i < k; i++)
+        {
+            x[i] = System.Math.Clamp(canonicalU[i], 0.0, 1.0);
+            y[i] = System.Math.Clamp(railU[i], 0.0, 1.0);
+            if (i > 0 && (x[i] <= x[i - 1] + 1e-9 || y[i] <= y[i - 1] + 1e-9))
+                return railEdge;
+        }
+        x[0] = 0.0; x[k - 1] = 1.0;
+        y[0] = 0.0; y[k - 1] = 1.0;
+
+        bool useQuadBezier = false;
+        double quadC = 0.5;
+        if (k == 3)
+        {
+            double denom = 2.0 * x[1] * (1.0 - x[1]);
+            if (denom > 1e-9)
+            {
+                double c = (y[1] - x[1] * x[1]) / denom;
+                if (c >= 0.05 && c <= 0.95)
+                {
+                    useQuadBezier = true;
+                    quadC = c;
+                }
+            }
+        }
+
+        // Precompute Fritsch-Carlson monotone cubic Hermite slopes for fallback / k >= 4.
+        double[]? h = null;
+        double[]? m = null;
+        if (!useQuadBezier)
+        {
+            h = new double[k - 1];
+            var d = new double[k - 1];
+            for (int i = 0; i < k - 1; i++)
+            {
+                h[i] = x[i + 1] - x[i];
+                d[i] = (y[i + 1] - y[i]) / h[i];
+            }
+
+            m = new double[k];
+            m[0] = ClampEndSlope(d[0], d[1], h[0], h[1]);
+            m[k - 1] = ClampEndSlope(d[k - 2], d[k - 3], h[k - 2], h[k - 3]);
+            for (int i = 1; i < k - 1; i++)
+            {
+                double w1 = 2.0 * h[i] + h[i - 1];
+                double w2 = h[i] + 2.0 * h[i - 1];
+                m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i]);
+            }
+        }
+
+        double EvalTau(double u)
+        {
+            if (u <= 0.0) return 0.0;
+            if (u >= 1.0) return 1.0;
+            if (useQuadBezier)
+                return System.Math.Clamp(2.0 * quadC * u * (1.0 - u) + u * u, 0.0, 1.0);
+
+            int seg = 0;
+            while (seg < k - 2 && x[seg + 1] < u)
+                seg++;
+            double hi = h![seg];
+            double t = (u - x[seg]) / hi;
+            double t2 = t * t;
+            double t3 = t2 * t;
+            double h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+            double h10 = t3 - 2.0 * t2 + t;
+            double h01 = -2.0 * t3 + 3.0 * t2;
+            double h11 = t3 - t2;
+            return System.Math.Clamp(h00 * y[seg] + h10 * hi * m![seg] + h01 * y[seg + 1] + h11 * hi * m[seg + 1], 0.0, 1.0);
+        }
+
+        EdgeSample[] src = railEdge.Samples;
+        int n = src.Length;
+        var resampled = new EdgeSample[n];
+        int cursor = 0;
+
+        for (int i = 0; i < n; i++)
+        {
+            double u = (double)i / (n - 1);
+            if (i == 0)
+            {
+                resampled[i] = src[0] with { NormalizedU = 0.0 };
+                continue;
+            }
+            if (i == n - 1)
+            {
+                resampled[i] = src[n - 1] with { NormalizedU = 1.0 };
+                continue;
+            }
+
+            double s = EvalTau(u);
+            while (cursor < n - 2 && src[cursor + 1].NormalizedU < s)
+                cursor++;
+
+            EdgeSample a = src[cursor];
+            EdgeSample b = src[cursor + 1];
+            double s0 = a.NormalizedU;
+            double s1 = b.NormalizedU;
+            double f = s1 > s0 + 1e-12 ? System.Math.Clamp((s - s0) / (s1 - s0), 0.0, 1.0) : 0.0;
+
+            Vec3 pos = Vec3.Lerp(a.Position, b.Position, f);
+            Vec3 eTan = Vec3.Lerp(a.EdgeTangent, b.EdgeTangent, f).UnitizeOrDefault(a.EdgeTangent);
+            Vec3 cTan = Vec3.Lerp(a.CrossTangent, b.CrossTangent, f).UnitizeOrDefault(a.CrossTangent);
+            Vec3 norm = Vec3.Lerp(a.SurfaceNormal, b.SurfaceNormal, f).UnitizeOrDefault(a.SurfaceNormal);
+            bool hasSurf = a.HasSurface && b.HasSurface;
+            Vec3? isoCross = a.IsoCrossDirection.HasValue && b.IsoCrossDirection.HasValue
+                ? Vec3.Lerp(a.IsoCrossDirection.Value, b.IsoCrossDirection.Value, f).UnitizeOrDefault(a.IsoCrossDirection.Value)
+                : (a.IsoCrossDirection ?? b.IsoCrossDirection);
+
+            resampled[i] = new EdgeSample(
+                NormalizedU: u,
+                Position: pos,
+                EdgeTangent: eTan,
+                CrossTangent: cTan,
+                SurfaceNormal: norm,
+                KappaEE: a.KappaEE + (b.KappaEE - a.KappaEE) * f,
+                KappaEC: a.KappaEC + (b.KappaEC - a.KappaEC) * f,
+                KappaCC: a.KappaCC + (b.KappaCC - a.KappaCC) * f,
+                HasSurface: hasSurf,
+                CrossCurvatureRate: a.CrossCurvatureRate + (b.CrossCurvatureRate - a.CrossCurvatureRate) * f,
+                IsoCrossDirection: isoCross);
+        }
+
+        return new EdgeBoundaryInput
+        {
+            Samples = resampled,
+            UntrimmedStrip = null,
+            ExactCurve = null,
+            AdjacentStartTangent = railEdge.AdjacentStartTangent,
+            AdjacentEndTangent = railEdge.AdjacentEndTangent
+        };
+    }
+
+    private static double ClampEndSlope(double d0, double d1, double h0, double h1)
+    {
+        double s = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+        if (s <= 0.0)
+            return 0.0;
+        if (s > 3.0 * d0)
+            return 3.0 * d0;
+        return s;
+    }
+
+    private static Vec3[,] InterpolateSectionProfiles(
+        double[] sectionU,
+        Vec3[][] profiles,
+        double[] targetU)
+    {
+        int k = sectionU.Length;
+        int nv = profiles[0].Length;
+        int nu = targetU.Length;
+        int p = System.Math.Min(3, k - 1);
+
+        var knots = new double[k + p + 1];
+        for (int i = 0; i <= p; i++)
+            knots[i] = 0.0;
+        for (int i = k; i <= k + p; i++)
+            knots[i] = 1.0;
+        for (int j = 1; j <= k - p - 1; j++)
+        {
+            double sum = 0.0;
+            for (int r = j; r < j + p; r++)
+                sum += sectionU[r];
+            knots[j + p] = sum / p;
+        }
+
+        var mat = new double[k, k];
+        var rhs = new double[k, nv * 3];
+        Span<double> basis = stackalloc double[p + 1];
+
+        for (int m = 0; m < k; m++)
+        {
+            double u = System.Math.Clamp(sectionU[m], 0.0, 1.0);
+            int span = BSplineBasis.FindSpan(k, p, knots, u);
+            BSplineBasis.EvaluateBasisDerivativesInto(span, u, p, knots, 0, basis);
+            int start = span - p;
+            for (int r = 0; r <= p; r++)
+                mat[m, start + r] += basis[r];
+
+            Vec3[] prof = profiles[m];
+            for (int j = 0; j < nv; j++)
+            {
+                rhs[m, j * 3] = prof[j].X;
+                rhs[m, j * 3 + 1] = prof[j].Y;
+                rhs[m, j * 3 + 2] = prof[j].Z;
+            }
+        }
+
+        double[,] ctrl = DenseLinearSolver.SolveMultiRhs(mat, rhs);
+        var result = new Vec3[nu, nv];
+        for (int i = 0; i < nu; i++)
+        {
+            double u = System.Math.Clamp(targetU[i], 0.0, 1.0);
+            int span = BSplineBasis.FindSpan(k, p, knots, u);
+            BSplineBasis.EvaluateBasisDerivativesInto(span, u, p, knots, 0, basis);
+            int start = span - p;
+
+            for (int j = 0; j < nv; j++)
+            {
+                double x = 0.0, y = 0.0, z = 0.0;
+                int colX = j * 3;
+                for (int r = 0; r <= p; r++)
+                {
+                    double n = basis[r];
+                    int row = start + r;
+                    x += n * ctrl[row, colX];
+                    y += n * ctrl[row, colX + 1];
+                    z += n * ctrl[row, colX + 2];
+                }
+                result[i, j] = new Vec3(x, y, z);
+            }
+        }
+
+        return result;
+    }
+
+    private static OrthonormalFrame EvaluateFrameAtU(OrthonormalFrame[] frames, double[] uGrid, double u)
+    {
+        int n = frames.Length;
+        u = System.Math.Clamp(u, 0.0, 1.0);
+        if (n == 1 || u <= 0.0)
+            return frames[0];
+        if (u >= 1.0)
+            return frames[n - 1];
+
+        int idx = 0;
+        while (idx < n - 2 && uGrid[idx + 1] < u)
+            idx++;
+
+        double u0 = uGrid[idx];
+        double u1 = uGrid[idx + 1];
+        double frac = u1 > u0 + 1e-12 ? System.Math.Clamp((u - u0) / (u1 - u0), 0.0, 1.0) : 0.0;
+
+        Vec3 t = Vec3.Lerp(frames[idx].T, frames[idx + 1].T, frac).UnitizeOrDefault(frames[idx].T);
+        Vec3 vCand = Vec3.Lerp(frames[idx].V, frames[idx + 1].V, frac).ProjectOntoPlane(t);
+        Vec3 v = vCand.UnitizeOrDefault(BuildPerpendicular(t));
+        Vec3 uAxis = Vec3.Cross(v, t).UnitizeOrDefault(BuildPerpendicular(t));
+        return new OrthonormalFrame(t, uAxis, v);
+    }
+
     private static Vec3[,] BuildMonoRailGrid(
         RailBoundaryInput input,
         RailParameters parameters,
@@ -122,6 +393,7 @@ internal static class RailSweepBuilder
         double[] vGrid,
         Vec3[] gen1Pts,
         Vec3[]? gen2Pts,
+        Vec3[][] interiorGenPts,
         Vec3[] rail1Pts,
         bool alignMonoToRailSurface,
         bool rail1UseArcLength)
@@ -186,6 +458,68 @@ internal static class RailSweepBuilder
         if (!parameters.HasGen2 || gen2Pts is null)
             return sweepA;
 
+        // 2+ Multi-Gen Mono-Rail: interpolate all K sections smoothly in local sweep frames.
+        if (interiorGenPts.Length > 0)
+        {
+            int kCount = interiorGenPts.Length + 2;
+            var sectionU = new double[kCount];
+            var profiles = new Vec3[kCount][];
+            sectionU[0] = 0.0;
+            sectionU[kCount - 1] = 1.0;
+
+            for (int m = 0; m < kCount; m++)
+            {
+                Vec3[] secPts;
+                double secAttachV;
+                if (m == 0)
+                {
+                    secPts = gen1Pts;
+                    secAttachV = input.MonoGen1AttachV;
+                }
+                else if (m == kCount - 1)
+                {
+                    secPts = gen2Pts;
+                    secAttachV = input.MonoGen2AttachV;
+                }
+                else
+                {
+                    int im = m - 1;
+                    sectionU[m] = input.InteriorGenU[im];
+                    secPts = interiorGenPts[im];
+                    secAttachV = im < input.InteriorGenMonoAttachV.Count ? input.InteriorGenMonoAttachV[im] : 0.0;
+                }
+
+                Vec3 attachPt = EvaluatePolylineAtFrac(secPts, secAttachV);
+                OrthonormalFrame fSec = EvaluateFrameAtU(frames, uGrid, sectionU[m]);
+                var local = new Vec3[nv];
+                for (int j = 0; j < nv; j++)
+                {
+                    Vec3 off = secPts[j] - attachPt;
+                    local[j] = parameters.MonoSweepMode == MonoRailSweepMode.Parallel
+                        ? off
+                        : new Vec3(Vec3.Dot(off, fSec.T), Vec3.Dot(off, fSec.U), Vec3.Dot(off, fSec.V));
+                }
+                profiles[m] = local;
+            }
+
+            Vec3[,] interpLocal = InterpolateSectionProfiles(sectionU, profiles, uGrid);
+            var multiResult = new Vec3[nu, nv];
+            for (int i = 0; i < nu; i++)
+            {
+                Vec3 origin = effRail[i];
+                OrthonormalFrame fi = frames[i];
+                for (int j = 0; j < nv; j++)
+                {
+                    Vec3 q = interpLocal[i, j];
+                    Vec3 worldOff = parameters.MonoSweepMode == MonoRailSweepMode.Parallel
+                        ? q
+                        : fi.T * q.X + fi.U * q.Y + fi.V * q.Z;
+                    multiResult[i, j] = origin + worldOff;
+                }
+            }
+            return multiResult;
+        }
+
         // 2-Gen Mono-Rail: also sweep Gen 2 backward from u = 1 (end of rail) and blend smoothly.
         Vec3 gen2AttachPt = EvaluatePolylineAtFrac(gen2Pts, input.MonoGen2AttachV);
         OrthonormalFrame frame1 = frames[nu - 1];
@@ -213,11 +547,13 @@ internal static class RailSweepBuilder
     }
 
     private static Vec3[,] BuildBiRailGrid(
+        RailBoundaryInput input,
         RailParameters parameters,
         double[] uGrid,
         double[] vGrid,
         Vec3[] gen1Pts,
         Vec3[]? gen2Pts,
+        Vec3[][] interiorGenPts,
         Vec3[] rail1Pts,
         Vec3[] rail2Pts)
     {
@@ -252,6 +588,90 @@ internal static class RailSweepBuilder
         OrthonormalFrame[] framesFromStart = BuildBiRailFrames(chords, avgTans, anchorIndex: 0);
 
         bool nonProp = parameters.TransformControl == BiRailTransformControl.NonPropScale;
+
+        // 2+ Multi-Gen Bi-Rail: interpolate all K sections in chord-aligned local coordinates.
+        if (interiorGenPts.Length > 0 && gen2Pts is not null)
+        {
+            int kCount = interiorGenPts.Length + 2;
+            var sectionU = new double[kCount];
+            var profiles = new Vec3[kCount][];
+            sectionU[0] = 0.0;
+            sectionU[kCount - 1] = 1.0;
+
+            for (int m = 0; m < kCount; m++)
+            {
+                Vec3[] secPts;
+                if (m == 0)
+                    secPts = gen1Pts;
+                else if (m == kCount - 1)
+                    secPts = gen2Pts;
+                else
+                {
+                    int im = m - 1;
+                    sectionU[m] = input.InteriorGenU[im];
+                    secPts = interiorGenPts[im];
+                }
+
+                Vec3 g0 = secPts[0];
+                Vec3 g1 = secPts[nv - 1];
+                Vec3 gChord = g1 - g0;
+                double gLen = gChord.Length;
+                var local = new Vec3[nv];
+
+                if (gLen <= 1e-10)
+                {
+                    for (int j = 0; j < nv; j++)
+                        local[j] = new Vec3((double)j / (nv - 1), 0.0, 0.0);
+                }
+                else
+                {
+                    Vec3 gDir = gChord / gLen;
+                    OrthonormalFrame fSec = EvaluateFrameAtU(framesFromStart, uGrid, sectionU[m]);
+                    Vec3 zRef = fSec.V.ProjectOntoPlane(gDir).UnitizeOrDefault(BuildPerpendicular(gDir));
+                    Vec3 yRef = Vec3.Cross(zRef, gDir).UnitizeOrDefault(BuildPerpendicular(gDir));
+                    double invTrans = nonProp ? 1.0 : 1.0 / gLen;
+
+                    for (int j = 0; j < nv; j++)
+                    {
+                        Vec3 delta = secPts[j] - g0;
+                        local[j] = new Vec3(
+                            Vec3.Dot(delta, gDir) / gLen,
+                            Vec3.Dot(delta, yRef) * invTrans,
+                            Vec3.Dot(delta, zRef) * invTrans);
+                    }
+                    local[0] = new Vec3(0.0, 0.0, 0.0);
+                    local[nv - 1] = new Vec3(1.0, 0.0, 0.0);
+                }
+
+                profiles[m] = local;
+            }
+
+            Vec3[,] interpLocal = InterpolateSectionProfiles(sectionU, profiles, uGrid);
+            var multiGrid = new Vec3[nu, nv];
+            for (int i = 0; i < nu; i++)
+            {
+                Vec3 r1 = rail1Pts[i];
+                Vec3 r2 = rail2Pts[i];
+                double len = chordLens[i];
+                double transScale = nonProp ? 1.0 : len;
+                OrthonormalFrame fi = framesFromStart[i];
+
+                for (int j = 0; j < nv; j++)
+                {
+                    if (j == 0)
+                        multiGrid[i, j] = r1;
+                    else if (j == nv - 1)
+                        multiGrid[i, j] = r2;
+                    else
+                    {
+                        Vec3 q = interpLocal[i, j];
+                        multiGrid[i, j] = r1 + fi.T * (len * q.X) + fi.U * (transScale * q.Y) + fi.V * (transScale * q.Z);
+                    }
+                }
+            }
+            return multiGrid;
+        }
+
         Vec3[,] sweepA = SweepSingleGenAcrossBiRail(gen1Pts, rail1Pts, rail2Pts, chordLens, framesFromStart, anchorIdx: 0, nonProp);
 
         if (!parameters.HasGen2 || gen2Pts is null)
@@ -957,7 +1377,7 @@ internal static class RailSweepBuilder
         return srcParam;
     }
 
-    private static Vec3[] SampleCurvePositions(EdgeBoundaryInput edge, double[] targetParams, bool useArcLength)
+    internal static Vec3[] SampleCurvePositions(EdgeBoundaryInput edge, double[] targetParams, bool useArcLength)
     {
         var samples = edge.Samples;
         int m = samples.Length;

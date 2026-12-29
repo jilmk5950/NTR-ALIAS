@@ -30,6 +30,7 @@ public sealed class RailDefinition
     public Guid OwnerObjectId { get; set; } = Guid.Empty;
 
     public List<BoundarySegmentRef> Gen1Segments { get; set; } = new();
+    public List<List<BoundarySegmentRef>> InteriorGenSegments { get; set; } = new();
     public List<BoundarySegmentRef> Gen2Segments { get; set; } = new();
     public List<BoundarySegmentRef> Rail1Segments { get; set; } = new();
     public List<BoundarySegmentRef> Rail2Segments { get; set; } = new();
@@ -94,6 +95,17 @@ public sealed class RailDefinition
             }
         }
 
+        for (int m = 0; m < InteriorGenSegments.Count; m++)
+        {
+            foreach (var seg in InteriorGenSegments[m])
+            {
+                if (seg.ObjectId != Guid.Empty && seg.ObjectId != OwnerObjectId && seen.Add(seg.ObjectId))
+                    ids.Add(seg.ObjectId);
+                if (seg.SupportObjectId != Guid.Empty && seg.SupportObjectId != OwnerObjectId && seen.Add(seg.SupportObjectId))
+                    ids.Add(seg.SupportObjectId);
+            }
+        }
+
         return ids;
     }
 
@@ -108,6 +120,15 @@ public sealed class RailDefinition
                 continue;
 
             foreach (var seg in GetBoundarySegments(s))
+            {
+                if (seg.ObjectId == objectId || seg.SupportObjectId == objectId)
+                    return true;
+            }
+        }
+
+        for (int m = 0; m < InteriorGenSegments.Count; m++)
+        {
+            foreach (var seg in InteriorGenSegments[m])
             {
                 if (seg.ObjectId == objectId || seg.SupportObjectId == objectId)
                     return true;
@@ -136,33 +157,52 @@ public sealed class RailDefinition
             }
         }
 
+        for (int m = 0; m < InteriorGenSegments.Count; m++)
+        {
+            foreach (var seg in InteriorGenSegments[m])
+            {
+                if (seg.ObjectId != Guid.Empty && objectIds.Contains(seg.ObjectId))
+                    return true;
+                if (seg.SupportObjectId != Guid.Empty && objectIds.Contains(seg.SupportObjectId))
+                    return true;
+            }
+        }
+
         return false;
     }
 
-    public RailDefinition Clone() => new()
+    public RailDefinition Clone()
     {
-        OwnerObjectId = OwnerObjectId,
-        Gen1Segments = new List<BoundarySegmentRef>(Gen1Segments),
-        Gen2Segments = new List<BoundarySegmentRef>(Gen2Segments),
-        Rail1Segments = new List<BoundarySegmentRef>(Rail1Segments),
-        Rail2Segments = new List<BoundarySegmentRef>(Rail2Segments),
-        Parameters = Parameters with
+        var intClone = new List<List<BoundarySegmentRef>>(InteriorGenSegments.Count);
+        for (int m = 0; m < InteriorGenSegments.Count; m++)
+            intClone.Add(new List<BoundarySegmentRef>(InteriorGenSegments[m]));
+
+        return new RailDefinition
         {
-            Gen1 = Parameters.Gen1 with { },
-            Gen2 = Parameters.Gen2 with { },
-            Rail1 = Parameters.Rail1 with { },
-            Rail2 = Parameters.Rail2 with { }
-        },
-        UsesNativeHistory = UsesNativeHistory,
-        AutoUpdateHistory = AutoUpdateHistory,
-        ShowControlPolygon = ShowControlPolygon,
-        ShowContinuityLabels = ShowContinuityLabels,
-        ShowDeviationComb = ShowDeviationComb,
-        CombScale = CombScale,
-        G2Metric = G2Metric,
-        DragUpdate = DragUpdate,
-        DragSensitivity = DragSensitivity
-    };
+            OwnerObjectId = OwnerObjectId,
+            Gen1Segments = new List<BoundarySegmentRef>(Gen1Segments),
+            InteriorGenSegments = intClone,
+            Gen2Segments = new List<BoundarySegmentRef>(Gen2Segments),
+            Rail1Segments = new List<BoundarySegmentRef>(Rail1Segments),
+            Rail2Segments = new List<BoundarySegmentRef>(Rail2Segments),
+            Parameters = Parameters with
+            {
+                Gen1 = Parameters.Gen1 with { },
+                Gen2 = Parameters.Gen2 with { },
+                Rail1 = Parameters.Rail1 with { },
+                Rail2 = Parameters.Rail2 with { }
+            },
+            UsesNativeHistory = UsesNativeHistory,
+            AutoUpdateHistory = AutoUpdateHistory,
+            ShowControlPolygon = ShowControlPolygon,
+            ShowContinuityLabels = ShowContinuityLabels,
+            ShowDeviationComb = ShowDeviationComb,
+            CombScale = CombScale,
+            G2Metric = G2Metric,
+            DragUpdate = DragUpdate,
+            DragSensitivity = DragSensitivity
+        };
+    }
 
     public ArchivableDictionary ToDictionary()
     {
@@ -171,6 +211,9 @@ public sealed class RailDefinition
         d.Set("OwnerObjectId", OwnerObjectId);
 
         WriteSegments(d, "Gen1Seg", Gen1Segments);
+        d.Set("InteriorGenCount", InteriorGenSegments.Count);
+        for (int m = 0; m < InteriorGenSegments.Count; m++)
+            WriteSegments(d, $"IntGen{m}Seg", InteriorGenSegments[m]);
         WriteSegments(d, "Gen2Seg", Gen2Segments);
         WriteSegments(d, "Rail1Seg", Rail1Segments);
         WriteSegments(d, "Rail2Seg", Rail2Segments);
@@ -178,6 +221,7 @@ public sealed class RailDefinition
         var p = Parameters;
         d.Set("GenerationCount", p.EffectiveGenerationCount);
         d.Set("RailCount", p.EffectiveRailCount);
+        d.Set("RebuildInteriorGens", p.RebuildInteriorGens);
 
         WriteEdgeSettings(d, "Gen1", p.Gen1);
         WriteEdgeSettings(d, "Gen2", p.Gen2);
@@ -223,10 +267,18 @@ public sealed class RailDefinition
         if (d is null)
             return false;
 
-        int genCount = System.Math.Clamp(d.GetInteger("GenerationCount", 1), 1, 2);
+        int genCount = System.Math.Clamp(d.GetInteger("GenerationCount", 1), 1, RailParameters.MaxGenerationCount);
         int railCount = System.Math.Clamp(d.GetInteger("RailCount", 2), 1, 2);
 
         var g1Segs = ReadSegments(d, "Gen1Seg");
+        int intGenCount = System.Math.Clamp(d.GetInteger("InteriorGenCount", 0), 0, RailParameters.MaxGenerationCount - 2);
+        var intGenSegs = new List<List<BoundarySegmentRef>>(intGenCount);
+        for (int m = 0; m < intGenCount; m++)
+        {
+            var segs = ReadSegments(d, $"IntGen{m}Seg");
+            if (segs.Count > 0)
+                intGenSegs.Add(segs);
+        }
         var g2Segs = ReadSegments(d, "Gen2Seg");
         var r1Segs = ReadSegments(d, "Rail1Seg");
         var r2Segs = ReadSegments(d, "Rail2Seg");
@@ -235,6 +287,10 @@ public sealed class RailDefinition
             return false;
         if (genCount >= 2 && g2Segs.Count == 0)
             return false;
+        if (genCount >= 3 && intGenSegs.Count == 0)
+            return false;
+        if (intGenSegs.Count > 0)
+            genCount = intGenSegs.Count + 2;
         if (railCount >= 2 && r2Segs.Count == 0)
             return false;
 
@@ -242,6 +298,7 @@ public sealed class RailDefinition
         {
             OwnerObjectId = d.GetGuid("OwnerObjectId", Guid.Empty),
             Gen1Segments = g1Segs,
+            InteriorGenSegments = intGenSegs,
             Gen2Segments = g2Segs,
             Rail1Segments = r1Segs,
             Rail2Segments = r2Segs,
@@ -258,6 +315,7 @@ public sealed class RailDefinition
             {
                 GenerationCount = genCount,
                 RailCount = railCount,
+                RebuildInteriorGens = d.GetBool("RebuildInteriorGens", false),
                 Gen1 = ReadEdgeSettings(d, "Gen1"),
                 Gen2 = ReadEdgeSettings(d, "Gen2"),
                 Rail1 = ReadEdgeSettings(d, "Rail1"),

@@ -84,11 +84,16 @@ public sealed record RailEdgeSettings
 /// </summary>
 public sealed record RailParameters
 {
-    /// <summary>Number of generation curves (Phase 1: 1 or 2).</summary>
+    public const int MaxGenerationCount = 32;
+
+    /// <summary>Number of generation curves (1, 2, or 2+ up to 32).</summary>
     public int GenerationCount { get; init; } = 1;
 
     /// <summary>Number of rail curves (1 = Mono-Rail, 2 = Bi-Rail).</summary>
     public int RailCount { get; init; } = 2;
+
+    /// <summary>When true in 2+ multi-gen mode, reparameterize interior generation curves by uniform arc-length.</summary>
+    public bool RebuildInteriorGens { get; init; } = false;
 
     // Per-boundary continuity, collinear, and rebuild settings
     public RailEdgeSettings Gen1 { get; init; } = new() { Continuity = RailEdgeContinuity.G2 };
@@ -136,11 +141,12 @@ public sealed record RailParameters
     /// <summary>Diagnostic continuity check mode for viewport comb display.</summary>
     public AlignContinuityCheckType ContinuityCheck { get; init; } = AlignContinuityCheckType.ToolDefined;
 
-    public int EffectiveGenerationCount => System.Math.Clamp(GenerationCount, 1, 2);
+    public int EffectiveGenerationCount => System.Math.Clamp(GenerationCount, 1, MaxGenerationCount);
     public int EffectiveRailCount => System.Math.Clamp(RailCount, 1, 2);
     public bool IsMonoRail => EffectiveRailCount == 1;
     public bool IsBiRail => EffectiveRailCount == 2;
     public bool HasGen2 => EffectiveGenerationCount >= 2;
+    public bool HasMultiGen => EffectiveGenerationCount >= 3;
     public bool HasRail2 => EffectiveRailCount >= 2;
 
     /// <summary>Returns whether the 0-based boundary slot (0=Gen1, 1=Gen2, 2=Rail1, 3=Rail2) is active.</summary>
@@ -285,9 +291,24 @@ public sealed class RailBoundaryInput
     public double MonoRail1AttachU { get; init; } = 0.0;
 
     /// <summary>
-    /// For 2-Gen Mono-Rail: normalized V attachment fraction along Gen 2 where Rail 1 connects (default 0.0).
+    /// For 2-Gen / Multi-Gen Mono-Rail: normalized V attachment fraction along Gen 2 (end gen) where Rail 1 connects (default 0.0).
     /// </summary>
     public double MonoGen2AttachV { get; init; } = 0.0;
+
+    /// <summary>Interior generation curves strictly between Gen 1 (u = 0) and Gen 2 (u = 1) for 2+ multi-gen mode.</summary>
+    public IReadOnlyList<EdgeBoundaryInput> InteriorGens { get; init; } = Array.Empty<EdgeBoundaryInput>();
+
+    /// <summary>Strictly increasing canonical U parameters in (0, 1) corresponding to <see cref="InteriorGens"/>.</summary>
+    public IReadOnlyList<double> InteriorGenU { get; init; } = Array.Empty<double>();
+
+    /// <summary>Optional per-interior-gen normalized V attachment fraction along Rail 1 in Mono-Rail mode.</summary>
+    public IReadOnlyList<double> InteriorGenMonoAttachV { get; init; } = Array.Empty<double>();
+
+    /// <summary>Optional physical Rail 1 normalized length fractions for skewed Bi-Rail parameter synchronization.</summary>
+    public IReadOnlyList<double> InteriorGenRail1U { get; init; } = Array.Empty<double>();
+
+    /// <summary>Optional physical Rail 2 normalized length fractions for skewed Bi-Rail parameter synchronization.</summary>
+    public IReadOnlyList<double> InteriorGenRail2U { get; init; } = Array.Empty<double>();
 
     /// <summary>Returns the boundary input for 0-based slot (0=Gen1, 1=Gen2, 2=Rail1, 3=Rail2).</summary>
     public EdgeBoundaryInput? GetBoundary(int slotIndex) => slotIndex switch
@@ -328,6 +349,9 @@ public sealed class RailSolveResult
         RailEdgeContinuity.Free,
         RailEdgeContinuity.Free
     ];
+
+    public double MaxInteriorGenError { get; init; } = 0.0;
+    public IReadOnlyList<double> InteriorGenErrors { get; init; } = Array.Empty<double>();
 
     public IReadOnlyList<string> Warnings { get; init; } = Array.Empty<string>();
 

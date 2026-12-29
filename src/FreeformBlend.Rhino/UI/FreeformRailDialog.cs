@@ -51,6 +51,7 @@ public sealed class FreeformRailDialog : AliasControlFormBase
 
     private readonly BoundaryRowControls[] _rows = new BoundaryRowControls[4];
     private readonly BoundaryDiagRow[] _diagRows = new BoundaryDiagRow[4];
+    private readonly BoundaryDiagRow _interiorDiagRow;
     private readonly Panel _boundaryDiagPanel = new();
     private readonly bool[] _slotHasSurface = new bool[4];
     private readonly SliderSettleGuard _sliderSettleGuard;
@@ -65,8 +66,14 @@ public sealed class FreeformRailDialog : AliasControlFormBase
     public bool IsPreSelectionMode => _preSelectionMode;
 
     // Curve counts
-    private readonly DropDown _genCountDrop = ControlWindowPrimitives.CreateCompactDropDown("1", "2");
+    private readonly DropDown _genCountDrop = ControlWindowPrimitives.CreateCompactDropDown("1", "2", "2+");
     private readonly DropDown _railCountDrop = ControlWindowPrimitives.CreateCompactDropDown("1 (Mono-Rail)", "2 (Bi-Rail)");
+
+    // 2+ Multi-Gen options
+    private readonly Panel _multiGenPanel = new();
+    private readonly CheckBox _rebuildInteriorGensCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Rebuild Interior Gen. Curves",
+        "Reparameterize interior generation curves by uniform arc-length in 2+ multi-gen mode");
 
     // Mono-Rail controls
     private readonly Panel _monoSectionPanel = new();
@@ -268,6 +275,51 @@ public sealed class FreeformRailDialog : AliasControlFormBase
             };
         }
 
+        // 5th footer diagnostic row summarizing interior generation G0 deviation in 2+ mode.
+        var intEdgeLbl = new Label
+        {
+            Text = "Int",
+            Font = ControlWindowPrimitives.SectionFont,
+            TextColor = Color.FromArgb(135, 200, 245),
+            Width = 38,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var intMetricsLbl = new Label
+        {
+            Font = ControlWindowPrimitives.DiagFont,
+            TextColor = ControlWindowPrimitives.MutedTextColor,
+            Wrap = WrapMode.None,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var intResultLbl = new Label
+        {
+            Font = ControlWindowPrimitives.SectionFont,
+            Width = 30,
+            TextAlignment = TextAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        _interiorDiagRow = new BoundaryDiagRow
+        {
+            RowContainer = new Panel
+            {
+                Visible = false,
+                Content = new TableLayout
+                {
+                    Spacing = new Size(4, 0),
+                    Rows =
+                    {
+                        new TableRow(
+                            new TableCell(intEdgeLbl, false),
+                            new TableCell(intMetricsLbl, true),
+                            new TableCell(intResultLbl, false))
+                    }
+                }
+            },
+            EdgeLabel = intEdgeLbl,
+            MetricsLabel = intMetricsLbl,
+            ResultLabel = intResultLbl
+        };
+
         _allDropDowns =
         [
             _genCountDrop, _railCountDrop,
@@ -290,6 +342,7 @@ public sealed class FreeformRailDialog : AliasControlFormBase
             _rows[1].CollinearCheck, _rows[1].RebuildCheck,
             _rows[2].CollinearCheck, _rows[2].RebuildCheck,
             _rows[3].CollinearCheck, _rows[3].RebuildCheck,
+            _rebuildInteriorGensCheck,
             _explicitControlCheck, _insertAtMidpointCheck,
             _showDeviationCombCheck, _showCvHullCheck, _showLabelsCheck, _createHistoryCheck
         ];
@@ -438,6 +491,9 @@ public sealed class FreeformRailDialog : AliasControlFormBase
         for (int i = 0; i < 4; i++)
             bodyStack.Items.Add(_rows[i].RowContainer);
 
+        _multiGenPanel.Content = _rebuildInteriorGensCheck;
+        bodyStack.Items.Add(_multiGenPanel);
+
         // 3. Mono-Rail Settings
         _monoXformPanel.Content = new StackLayout
         {
@@ -550,6 +606,7 @@ public sealed class FreeformRailDialog : AliasControlFormBase
         };
         for (int i = 0; i < 4; i++)
             diagStack.Items.Add(_diagRows[i].RowContainer);
+        diagStack.Items.Add(_interiorDiagRow.RowContainer);
         _boundaryDiagPanel.Content = diagStack;
         _boundaryDiagPanel.Visible = false;
 
@@ -629,6 +686,7 @@ public sealed class FreeformRailDialog : AliasControlFormBase
 
         _monoSweepModeDrop.SelectedIndexChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
         _fixedCurveDrop.SelectedIndexChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
+        _rebuildInteriorGensCheck.CheckedChanged += (_, _) => { if (!_suppressEvents) EmitChanged(); };
 
         _rotateXformSlider.ValueChanged += (_, _) =>
         {
@@ -796,8 +854,9 @@ public sealed class FreeformRailDialog : AliasControlFormBase
         try
         {
             var p = _definition.Parameters;
-            _genCountDrop.SelectedIndex = p.EffectiveGenerationCount == 2 ? 1 : 0;
+            _genCountDrop.SelectedIndex = p.EffectiveGenerationCount >= 3 ? 2 : (p.EffectiveGenerationCount == 2 ? 1 : 0);
             _railCountDrop.SelectedIndex = p.EffectiveRailCount == 2 ? 1 : 0;
+            _rebuildInteriorGensCheck.Checked = p.RebuildInteriorGens;
 
             for (int i = 0; i < 4; i++)
             {
@@ -881,6 +940,7 @@ public sealed class FreeformRailDialog : AliasControlFormBase
                 _rows[i].StatusBadge.TextColor = ControlWindowPrimitives.MutedTextColor;
                 _diagRows[i].RowContainer.Visible = false;
             }
+            _interiorDiagRow.RowContainer.Visible = false;
             return;
         }
 
@@ -955,6 +1015,26 @@ public sealed class FreeformRailDialog : AliasControlFormBase
             diagRow.MetricsLabel.TextColor = pass ? ControlWindowPrimitives.MutedTextColor : Color.FromArgb(205, 45, 45);
         }
 
+        if (_definition.Parameters.HasMultiGen && result.InteriorGenErrors.Count > 0)
+        {
+            anyEvaluated = true;
+            bool intPass = result.MaxInteriorGenError <= g0Tol;
+            if (!intPass)
+                allPass = false;
+
+            var intStatusColor = intPass ? Color.FromArgb(30, 150, 65) : Color.FromArgb(205, 45, 45);
+            _interiorDiagRow.RowContainer.Visible = true;
+            _interiorDiagRow.EdgeLabel.Text = $"Int×{result.InteriorGenErrors.Count}";
+            _interiorDiagRow.MetricsLabel.Text = $"Max G0={result.MaxInteriorGenError:F4}";
+            _interiorDiagRow.MetricsLabel.TextColor = intPass ? ControlWindowPrimitives.MutedTextColor : Color.FromArgb(205, 45, 45);
+            _interiorDiagRow.ResultLabel.Text = intPass ? "✓" : "✗";
+            _interiorDiagRow.ResultLabel.TextColor = intStatusColor;
+        }
+        else
+        {
+            _interiorDiagRow.RowContainer.Visible = false;
+        }
+
         string checkPrefix = checkMode == AlignContinuityCheckType.ToolDefined ? string.Empty : $"[{checkMode}] ";
         string cornerSuffix = warningArrowCount > 0 ? $" ({warningArrowCount} corner warning)" : string.Empty;
 
@@ -991,7 +1071,8 @@ public sealed class FreeformRailDialog : AliasControlFormBase
 
     private void UpdateConditionalVisibility()
     {
-        bool hasGen2 = _genCountDrop.SelectedIndex == 1;
+        bool hasGen2 = _genCountDrop.SelectedIndex >= 1;
+        bool isMultiGen = _genCountDrop.SelectedIndex == 2;
         bool isBiRail = _railCountDrop.SelectedIndex == 1;
         bool isMono = !isBiRail;
 
@@ -999,6 +1080,13 @@ public sealed class FreeformRailDialog : AliasControlFormBase
         _rows[1].RowContainer.Visible = hasGen2;
         _rows[2].RowContainer.Visible = true;
         _rows[3].RowContainer.Visible = isBiRail;
+
+        string genEndLabel = isMultiGen
+            ? (_preSelectionMode ? "Gen Last" : $"Gen {_definition.Parameters.EffectiveGenerationCount}")
+            : "Gen 2";
+        _rows[1].BoundaryLabel.Text = genEndLabel;
+        _diagRows[1].EdgeLabel.Text = genEndLabel;
+        _multiGenPanel.Visible = isMultiGen;
 
         for (int i = 0; i < 4; i++)
         {
@@ -1013,7 +1101,7 @@ public sealed class FreeformRailDialog : AliasControlFormBase
         bool anyRailRebuild = (_rows[2].RebuildCheck.Checked == true) || (isBiRail && _rows[3].RebuildCheck.Checked == true);
         _biSweepModeDrop.Enabled = isBiRail && anyRailRebuild;
 
-        _genBlendPanel.Visible = hasGen2;
+        _genBlendPanel.Visible = _genCountDrop.SelectedIndex == 1;
 
         bool explicitOn = _explicitControlCheck.Checked == true;
         _uDegreeNum.Enabled = explicitOn;
@@ -1030,13 +1118,19 @@ public sealed class FreeformRailDialog : AliasControlFormBase
     private void SyncDefinitionFromControls()
     {
         var p = _definition.Parameters;
-        int genCount = _genCountDrop.SelectedIndex == 1 ? 2 : 1;
+        int genCount = _genCountDrop.SelectedIndex switch
+        {
+            2 => System.Math.Max(p.EffectiveGenerationCount, 3),
+            1 => 2,
+            _ => 1
+        };
         int railCount = _railCountDrop.SelectedIndex == 1 ? 2 : 1;
 
         p = p with
         {
             GenerationCount = genCount,
-            RailCount = railCount
+            RailCount = railCount,
+            RebuildInteriorGens = _rebuildInteriorGensCheck.Checked == true
         };
 
         for (int i = 0; i < 4; i++)

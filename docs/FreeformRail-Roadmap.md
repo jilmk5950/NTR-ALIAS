@@ -1,6 +1,6 @@
 # FreeformRail（单轨 / 双轨扫掠曲面）需求与演进路线图
 
-> **文档状态**：Phase 1 已交付（Release 0 警告构建 + 全量单元测试通过，待 Rhino 9 实机验收）  
+> **文档状态**：Phase 2 进行中（`P2-S1` `2+` 多截面已完成构建与单测，待 Rhino 9 实机验收）  
 > **参考规范**：Autodesk Alias 2026 — Surfaces > Swept Surfaces > Rail（`GUID-C4F46F9E-6B57-4012-A4D5-2D74719F8322`）
 
 ---
@@ -54,9 +54,9 @@
   - Rhino 9 中预选工作流、实时 Zebra/EMap、右键确认、多位数输入防抖、Query Edit 与父级 History 自动重放均正常工作。
 
 ### 2.2 Phase 2 [中阶造型增强 — `2+` 多截面 + `Curve Segments` + `View` 扫掠 + 刚体双轨旋转]
-- **P2-S1 — `2+` 多截面（Multi-Generation Curves）**：
-  - 支持顺序拾取 ≥3 条截面并回车/`Go` 确认（支持反选取消），自动按轨线参数排序并校验乱序/交叉；
-  - 支持 `Rebuild Interior Gen. Curves` 与沿轨多截面平滑跨轨插值（兼容 1 Rail 与 2 Rails）。
+- **P2-S1 — `2+` 多截面（Multi-Generation Curves）** [已完成]：
+  - 支持顺序拾取 ≥3 条截面并回车/`Go` 确认（支持 `Undo` 与点击反选取消），自动按轨线参数排序并校验乱序/交叉；
+  - 支持 `Rebuild Interior Gen. Curves` 与沿轨多截面全局 C² B 样条插值 + 内截面 G0 耦合精修（兼容 1 Rail 与 2 Rails，斜交双轨 PCHIP 参数同步）。
 - **P2-S2 — `Curve Segments` 局部范围裁剪（仅 `1 Gen`）**：
   - 复用 `CurveDragOsnapHelper`，在视口提供沿 Rail（及可选 Gen）的蓝色双向滑动起止箭头与面板数值同步，完整持久化至 `RailDefinition`。
 - **P2-S3 — `View` 投影平面扫掠（Mono-Rail & Bi-Rail）**：

@@ -71,6 +71,24 @@ public sealed class FreeformRailEditCommand : Command
             }
         }
 
+        for (int m = 0; m < definition.InteriorGenSegments.Count; m++)
+        {
+            foreach (var seg in definition.InteriorGenSegments[m])
+            {
+                if (doc.Objects.FindId(seg.ObjectId) is null)
+                {
+                    RhinoApp.WriteLine($"FreeformRailEdit: Interior Gen {m + 2} parent boundary no longer exists in the document.");
+                    return Result.Failure;
+                }
+
+                if (seg.SupportObjectId != System.Guid.Empty && doc.Objects.FindId(seg.SupportObjectId) is null)
+                {
+                    RhinoApp.WriteLine($"FreeformRailEdit: Interior Gen {m + 2} COS support surface no longer exists in the document.");
+                    return Result.Failure;
+                }
+            }
+        }
+
         RailEditSession.Start(doc, definition, existingRailId: rhObj.Id);
         return Result.Success;
     }

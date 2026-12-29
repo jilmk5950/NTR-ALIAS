@@ -33,7 +33,17 @@ public readonly record struct RailCornerWarning(
     string Label);
 
 /// <summary>
-/// Resolved canonical Rail topology for 1/2 Generation curves and 1/2 Rail curves:
+/// Resolved topology metadata for one interior generation curve strictly between Gen 1 (u = 0) and Gen 2 (u = 1).
+/// </summary>
+public readonly record struct ResolvedInteriorGenSpec(
+    ResolvedRailEdgeSpec Edge,
+    double UOnRail,
+    double UOnRail1,
+    double UOnRail2,
+    double MonoAttachV);
+
+/// <summary>
+/// Resolved canonical Rail topology for 1/2/2+ Generation curves and 1/2 Rail curves:
 ///   Slot 0 = Gen 1  (u = 0, v: 0 -> 1)
 ///   Slot 1 = Gen 2  (u = 1, v: 0 -> 1, null when GenerationCount == 1)
 ///   Slot 2 = Rail 1 (v = 0, u: 0 -> 1)
@@ -45,6 +55,9 @@ public sealed class RailResolvedTopology
     public ResolvedRailEdgeSpec? Gen2 { get; init; }
     public required ResolvedRailEdgeSpec Rail1 { get; init; }
     public ResolvedRailEdgeSpec? Rail2 { get; init; }
+
+    public ResolvedInteriorGenSpec[] InteriorGens { get; init; } = Array.Empty<ResolvedInteriorGenSpec>();
+    public bool WasReordered { get; init; } = false;
 
     public double MonoGen1AttachV { get; init; } = 0.0;
     public double MonoRail1AttachU { get; init; } = 0.0;
@@ -98,6 +111,7 @@ public static class RailBoundaryResolver
 
         var p = def.Parameters;
         bool hasGen2 = p.HasGen2;
+        bool hasMultiGen = p.HasMultiGen || def.InteriorGenSegments.Count > 0;
         bool hasRail2 = p.HasRail2;
 
         if (def.Gen1Segments.Count == 0 || def.Rail1Segments.Count == 0)
@@ -107,13 +121,28 @@ public static class RailBoundaryResolver
         }
         if (hasGen2 && def.Gen2Segments.Count == 0)
         {
-            error = "Gen 2 is required when Generation Curves is set to 2.";
+            error = "Gen 2 is required when Generation Curves is set to 2 or more.";
+            return false;
+        }
+        if (hasMultiGen && def.InteriorGenSegments.Count == 0)
+        {
+            error = "At least one interior generation curve is required in 2+ multi-gen mode.";
             return false;
         }
         if (hasRail2 && def.Rail2Segments.Count == 0)
         {
             error = "Rail 2 is required when Rail Curves is set to 2.";
             return false;
+        }
+
+        double docTol = System.Math.Max(doc.ModelAbsoluteTolerance, 1e-6);
+        double intersectTol = System.Math.Max(docTol * 5.0, 1e-3);
+        double warningTol = System.Math.Max(docTol * 0.1, 1e-6);
+
+        if (hasMultiGen)
+        {
+            return ResolveMultiGenTopology(
+                doc, def, hasRail2, intersectTol, warningTol, out topology, out error);
         }
 
         Curve? g1Crv = null, g2Crv = null, r1Crv = null, r2Crv = null;
@@ -127,10 +156,6 @@ public static class RailBoundaryResolver
                 return false;
             if (hasRail2 && !TryExtractChainCurve(doc, def.Rail2Segments, "Rail 2", out r2Crv, out error))
                 return false;
-
-            double docTol = System.Math.Max(doc.ModelAbsoluteTolerance, 1e-6);
-            double intersectTol = System.Math.Max(docTol * 5.0, 1e-3);
-            double warningTol = System.Math.Max(docTol * 0.1, 1e-6);
 
             if (!hasRail2 && !hasGen2)
             {
@@ -397,6 +422,338 @@ public static class RailBoundaryResolver
         return true;
     }
 
+    private static bool ResolveMultiGenTopology(
+        RhinoDoc doc,
+        RailDefinition def,
+        bool hasRail2,
+        double intersectTol,
+        double warningTol,
+        out RailResolvedTopology? topology,
+        out string? error)
+    {
+        topology = null;
+        error = null;
+
+        int intCount = def.InteriorGenSegments.Count;
+        int totalGens = intCount + 2;
+        var allGenSegs = new List<BoundarySegmentRef>[totalGens];
+        allGenSegs[0] = def.Gen1Segments;
+        for (int m = 0; m < intCount; m++)
+            allGenSegs[m + 1] = def.InteriorGenSegments[m];
+        allGenSegs[totalGens - 1] = def.Gen2Segments;
+
+        var genCurves = new Curve?[totalGens];
+        Curve? r1Crv = null, r2Crv = null;
+        try
+        {
+            for (int k = 0; k < totalGens; k++)
+            {
+                if (!TryExtractChainCurve(doc, allGenSegs[k], $"Gen {k + 1}", out genCurves[k], out error))
+                    return false;
+            }
+            if (!TryExtractChainCurve(doc, def.Rail1Segments, "Rail 1", out r1Crv, out error))
+                return false;
+            if (hasRail2 && !TryExtractChainCurve(doc, def.Rail2Segments, "Rail 2", out r2Crv, out error))
+                return false;
+
+            return hasRail2
+                ? ResolveMultiGenBiRail(def, allGenSegs, genCurves!, r1Crv!, r2Crv!, intersectTol, warningTol, out topology, out error)
+                : ResolveMultiGenMonoRail(def, allGenSegs, genCurves!, r1Crv!, intersectTol, warningTol, out topology, out error);
+        }
+        finally
+        {
+            for (int k = 0; k < totalGens; k++)
+                genCurves[k]?.Dispose();
+            r1Crv?.Dispose();
+            r2Crv?.Dispose();
+        }
+    }
+
+    private static bool ResolveMultiGenMonoRail(
+        RailDefinition def,
+        List<BoundarySegmentRef>[] allGenSegs,
+        Curve[] genCurves,
+        Curve r1,
+        double intersectTol,
+        double warningTol,
+        out RailResolvedTopology? topology,
+        out string? error)
+    {
+        topology = null;
+        error = null;
+
+        int kCount = genCurves.Length;
+        var matches = new CurveMatch[kCount];
+        var order = new int[kCount];
+        for (int i = 0; i < kCount; i++)
+        {
+            matches[i] = ComputeBestMatch(genCurves[i], r1, intersectTol);
+            order[i] = i;
+        }
+
+        // Preserve overall travel direction from first picked to last picked generation curve.
+        bool ascending = matches[kCount - 1].FracB >= matches[0].FracB;
+        Array.Sort(order, (a, b) => ascending
+            ? matches[a].FracB.CompareTo(matches[b].FracB)
+            : matches[b].FracB.CompareTo(matches[a].FracB));
+
+        bool wasReordered = false;
+        for (int i = 0; i < kCount; i++)
+        {
+            if (order[i] != i)
+            {
+                wasReordered = true;
+                break;
+            }
+        }
+
+        for (int i = 0; i < kCount - 1; i++)
+        {
+            if (System.Math.Abs(matches[order[i + 1]].FracB - matches[order[i]].FracB) < 0.005)
+            {
+                error = $"Gen {order[i] + 1} and Gen {order[i + 1] + 1} attach at the same location on Rail 1.";
+                return false;
+            }
+        }
+
+        double startB = matches[order[0]].FracB;
+        double endB = matches[order[kCount - 1]].FracB;
+        double spanB = endB - startB;
+        var specR1 = BuildEdgeSpec(2, def.Rail1Segments, r1, startB, endB);
+
+        var specs = new ResolvedRailEdgeSpec[kCount];
+        var attachVs = new double[kCount];
+        var warnings = new List<RailCornerWarning>(kCount);
+        double maxGap = 0.0;
+        Point3d centroidSum = specR1.Midpoint;
+        Vector3d prevChord = Vector3d.Unset;
+
+        for (int i = 0; i < kCount; i++)
+        {
+            int idx = order[i];
+            Curve g = genCurves[idx];
+            CurveMatch m = matches[idx];
+
+            bool flipG = m.FracA > 0.5;
+            double attachV = flipG ? 1.0 - m.FracA : m.FracA;
+            if (attachV < 0.02) attachV = 0.0;
+
+            if (i > 0 && prevChord.IsValid && attachV > 0.15 && attachV < 0.85)
+            {
+                Vector3d curChord = flipG ? g.PointAtStart - g.PointAtEnd : g.PointAtEnd - g.PointAtStart;
+                if (prevChord * curChord < 0.0)
+                {
+                    flipG = !flipG;
+                    attachV = flipG ? 1.0 - m.FracA : m.FracA;
+                }
+            }
+
+            prevChord = flipG ? g.PointAtStart - g.PointAtEnd : g.PointAtEnd - g.PointAtStart;
+            int slotIdx = i == 0 ? 0 : (i == kCount - 1 ? 1 : -1);
+            specs[i] = BuildEdgeSpec(slotIdx, allGenSegs[idx], g, flipG ? 1.0 : 0.0, flipG ? 0.0 : 1.0);
+            attachVs[i] = attachV;
+            centroidSum += specs[i].Midpoint;
+
+            maxGap = System.Math.Max(maxGap, m.Gap);
+            if (m.Gap > warningTol)
+                warnings.Add(new RailCornerWarning(m.Point, m.Gap, $"Gen {i + 1} / Rail 1"));
+        }
+
+        var interiorSpecs = new ResolvedInteriorGenSpec[kCount - 2];
+        for (int m = 0; m < kCount - 2; m++)
+        {
+            double fracB = matches[order[m + 1]].FracB;
+            double uOnRail = System.Math.Clamp((fracB - startB) / spanB, 0.0, 1.0);
+            interiorSpecs[m] = new ResolvedInteriorGenSpec(specs[m + 1], uOnRail, uOnRail, uOnRail, attachVs[m + 1]);
+        }
+
+        topology = new RailResolvedTopology
+        {
+            Gen1 = specs[0],
+            Gen2 = specs[kCount - 1],
+            Rail1 = specR1,
+            InteriorGens = interiorSpecs,
+            WasReordered = wasReordered,
+            MonoGen1AttachV = attachVs[0],
+            MonoGen2AttachV = attachVs[kCount - 1],
+            Centroid = centroidSum / (kCount + 1),
+            CornerWarnings = warnings.ToArray(),
+            MaxCornerGap = maxGap
+        };
+        return true;
+    }
+
+    private static bool ResolveMultiGenBiRail(
+        RailDefinition def,
+        List<BoundarySegmentRef>[] allGenSegs,
+        Curve[] genCurves,
+        Curve r1,
+        Curve r2,
+        double intersectTol,
+        double warningTol,
+        out RailResolvedTopology? topology,
+        out string? error)
+    {
+        topology = null;
+        error = null;
+
+        int kCount = genCurves.Length;
+        double maxLen = System.Math.Max(r1.GetLength(), r2.GetLength());
+        for (int i = 0; i < kCount; i++)
+            maxLen = System.Math.Max(maxLen, genCurves[i].GetLength());
+        double hardGapLimit = System.Math.Max(intersectTol * 100.0, maxLen * 0.25);
+
+        var m1 = new CurveMatch[kCount];
+        var m2 = new CurveMatch[kCount];
+        var order = new int[kCount];
+
+        for (int i = 0; i < kCount; i++)
+        {
+            m1[i] = ComputeBestMatch(genCurves[i], r1, intersectTol);
+            m2[i] = ComputeBestMatch(genCurves[i], r2, intersectTol);
+            if (m1[i].Gap > hardGapLimit) { error = $"Gen {i + 1} and Rail 1 do not intersect (gap = {m1[i].Gap:F4})."; return false; }
+            if (m2[i].Gap > hardGapLimit) { error = $"Gen {i + 1} and Rail 2 do not intersect (gap = {m2[i].Gap:F4})."; return false; }
+            if (System.Math.Abs(m2[i].FracA - m1[i].FracA) < 0.01) { error = $"Gen {i + 1} span between Rail 1 and Rail 2 is degenerate."; return false; }
+            order[i] = i;
+        }
+
+        // Sort generation curves along Rail 1 (preserving overall first->last picked direction).
+        bool ascR1 = m1[kCount - 1].FracB >= m1[0].FracB;
+        Array.Sort(order, (a, b) => ascR1
+            ? m1[a].FracB.CompareTo(m1[b].FracB)
+            : m1[b].FracB.CompareTo(m1[a].FracB));
+
+        bool wasReordered = false;
+        for (int i = 0; i < kCount; i++)
+        {
+            if (order[i] != i)
+            {
+                wasReordered = true;
+                break;
+            }
+        }
+
+        // Verify distinct stations along Rail 1 and Rail 2, plus strict monotonicity on Rail 2.
+        for (int i = 0; i < kCount - 1; i++)
+        {
+            if (System.Math.Abs(m1[order[i + 1]].FracB - m1[order[i]].FracB) < 0.005)
+            {
+                error = $"Gen {order[i] + 1} and Gen {order[i + 1] + 1} meet Rail 1 at the same point.";
+                return false;
+            }
+            if (System.Math.Abs(m2[order[i + 1]].FracB - m2[order[i]].FracB) < 0.005)
+            {
+                error = $"Gen {order[i] + 1} and Gen {order[i + 1] + 1} meet Rail 2 at the same point.";
+                return false;
+            }
+        }
+
+        bool ascR2 = m2[order[kCount - 1]].FracB >= m2[order[0]].FracB;
+        for (int i = 0; i < kCount - 1; i++)
+        {
+            double d2 = m2[order[i + 1]].FracB - m2[order[i]].FracB;
+            if ((ascR2 && d2 <= 0.0) || (!ascR2 && d2 >= 0.0))
+            {
+                error = "Generation curves cross or reverse order between Rail 1 and Rail 2.";
+                return false;
+            }
+        }
+
+        // Check adjacent trimmed generation sub-curves for interior intersections between the two rails.
+        var trimmedSubs = new Curve?[kCount];
+        try
+        {
+            for (int i = 0; i < kCount; i++)
+            {
+                int idx = order[i];
+                Curve g = genCurves[idx];
+                double f0 = System.Math.Min(m1[idx].FracA, m2[idx].FracA);
+                double f1 = System.Math.Max(m1[idx].FracA, m2[idx].FracA);
+                if (!g.NormalizedLengthParameter(f0, out double t0)) t0 = g.Domain.ParameterAt(f0);
+                if (!g.NormalizedLengthParameter(f1, out double t1)) t1 = g.Domain.ParameterAt(f1);
+                trimmedSubs[i] = t1 > t0 + 1e-9 ? g.Trim(t0, t1) : g.DuplicateCurve();
+            }
+
+            for (int i = 0; i < kCount - 1; i++)
+            {
+                if (trimmedSubs[i] is null || trimmedSubs[i + 1] is null)
+                    continue;
+                var events = Intersection.CurveCurve(trimmedSubs[i], trimmedSubs[i + 1], intersectTol, intersectTol);
+                if (events is null)
+                    continue;
+
+                for (int e = 0; e < events.Count; e++)
+                {
+                    var ev = events[e];
+                    if (!ev.IsPoint) continue;
+                    double fa = GetNormalizedLengthFraction(trimmedSubs[i]!, ev.ParameterA);
+                    double fb = GetNormalizedLengthFraction(trimmedSubs[i + 1]!, ev.ParameterB);
+                    if (fa > 0.02 && fa < 0.98 && fb > 0.02 && fb < 0.98 && ev.PointA.DistanceTo(ev.PointB) <= intersectTol)
+                    {
+                        error = "Adjacent generation curves intersect between Rail 1 and Rail 2.";
+                        return false;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            for (int i = 0; i < kCount; i++)
+                trimmedSubs[i]?.Dispose();
+        }
+
+        double r1Start = m1[order[0]].FracB;
+        double r1End = m1[order[kCount - 1]].FracB;
+        double r2Start = m2[order[0]].FracB;
+        double r2End = m2[order[kCount - 1]].FracB;
+
+        var specR1 = BuildEdgeSpec(2, def.Rail1Segments, r1, r1Start, r1End);
+        var specR2 = BuildEdgeSpec(3, def.Rail2Segments, r2, r2Start, r2End);
+
+        var specs = new ResolvedRailEdgeSpec[kCount];
+        var warnings = new List<RailCornerWarning>(kCount * 2);
+        double maxGap = 0.0;
+        Point3d centroidSum = specR1.Midpoint + specR2.Midpoint;
+
+        for (int i = 0; i < kCount; i++)
+        {
+            int idx = order[i];
+            int slotIdx = i == 0 ? 0 : (i == kCount - 1 ? 1 : -1);
+            specs[i] = BuildEdgeSpec(slotIdx, allGenSegs[idx], genCurves[idx], m1[idx].FracA, m2[idx].FracA);
+            centroidSum += specs[i].Midpoint;
+
+            maxGap = System.Math.Max(maxGap, System.Math.Max(m1[idx].Gap, m2[idx].Gap));
+            if (m1[idx].Gap > warningTol) warnings.Add(new RailCornerWarning(m1[idx].Point, m1[idx].Gap, $"Gen {i + 1} / Rail 1"));
+            if (m2[idx].Gap > warningTol) warnings.Add(new RailCornerWarning(m2[idx].Point, m2[idx].Gap, $"Gen {i + 1} / Rail 2"));
+        }
+
+        double r1Span = r1End - r1Start;
+        double r2Span = r2End - r2Start;
+        var interiorSpecs = new ResolvedInteriorGenSpec[kCount - 2];
+        for (int m = 0; m < kCount - 2; m++)
+        {
+            int idx = order[m + 1];
+            double uR1 = System.Math.Clamp((m1[idx].FracB - r1Start) / r1Span, 0.0, 1.0);
+            double uR2 = System.Math.Clamp((m2[idx].FracB - r2Start) / r2Span, 0.0, 1.0);
+            double uCanon = 0.5 * (uR1 + uR2);
+            interiorSpecs[m] = new ResolvedInteriorGenSpec(specs[m + 1], uCanon, uR1, uR2, 0.0);
+        }
+
+        topology = new RailResolvedTopology
+        {
+            Gen1 = specs[0],
+            Gen2 = specs[kCount - 1],
+            Rail1 = specR1,
+            Rail2 = specR2,
+            InteriorGens = interiorSpecs,
+            WasReordered = wasReordered,
+            Centroid = centroidSum / (kCount + 2),
+            CornerWarnings = warnings.ToArray(),
+            MaxCornerGap = maxGap
+        };
+        return true;
+    }
+
     /// <summary>
     /// Probes initial U/V degree and span counts from resolved Rail boundaries (Rails govern U; Gens govern V).
     /// </summary>
@@ -410,6 +767,16 @@ public static class RailBoundaryResolver
     {
         ProbeAxisStructure(doc, topology.Rail1, topology.Rail2, out initialUDegree, out initialUSpans);
         ProbeAxisStructure(doc, topology.Gen1, topology.Gen2, out initialVDegree, out initialVSpans);
+
+        if (topology.InteriorGens.Length > 0)
+        {
+            for (int m = 0; m < topology.InteriorGens.Length; m++)
+            {
+                ProbeAxisStructure(doc, topology.InteriorGens[m].Edge, null, out int dInt, out int spInt);
+                initialVDegree = System.Math.Clamp(System.Math.Max(initialVDegree, dInt), 1, 9);
+                initialVSpans = System.Math.Clamp(System.Math.Max(initialVSpans, spInt), 1, SingleSpanBlendSolver.MaxExplicitSpans);
+            }
+        }
     }
 
     private static void ProbeAxisStructure(

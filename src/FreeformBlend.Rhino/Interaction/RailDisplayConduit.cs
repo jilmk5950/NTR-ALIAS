@@ -381,9 +381,11 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
         return true;
     }
 
-    private static string FormatBoundaryPillLabel(int slotIndex, RailEdgeContinuity effCont, bool passed)
+    private string FormatBoundaryPillLabel(int slotIndex, RailEdgeContinuity effCont, bool passed)
     {
-        string prefix = SlotShortNames[slotIndex];
+        string prefix = (slotIndex == 1 && Definition?.Parameters.HasMultiGen == true)
+            ? $"G{Definition.Parameters.EffectiveGenerationCount}"
+            : SlotShortNames[slotIndex];
         if (effCont == RailEdgeContinuity.Free)
             return $"{prefix}: Free";
 
@@ -438,6 +440,13 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
                     Point3d mid = output.BoundaryMidpoints[i];
                     if (mid.IsValid)
                         bbox.Union(mid);
+                }
+
+                for (int m = 0; m < output.InteriorGenCurves.Length; m++)
+                {
+                    Curve? ic = output.InteriorGenCurves[m];
+                    if (ic is not null)
+                        bbox.Union(ic.GetBoundingBox(false));
                 }
 
                 if (output.ResolvedTopology?.CornerWarnings is { Length: > 0 } warnings)
@@ -536,6 +545,18 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
             bool isHovered = HoveredSlotIndex == i;
             Color col = colors[i % colors.Length];
             display.DrawCurve(crv, col, isHovered ? 4 : 2);
+        }
+
+        // 2b. Interior generation curves (2+ multi-gen mode)
+        if (output.InteriorGenCurves.Length > 0)
+        {
+            Color intCol = Color.FromArgb(135, 200, 245);
+            for (int m = 0; m < output.InteriorGenCurves.Length; m++)
+            {
+                Curve? ic = output.InteriorGenCurves[m];
+                if (ic is not null)
+                    display.DrawCurve(ic, intCol, 2);
+            }
         }
 
         // 3. Deviation combs

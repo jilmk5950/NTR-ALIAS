@@ -416,8 +416,6 @@ public sealed class RailEditSession : IInteractiveToolSession, IDisposable
 
         _currentOutput?.Dispose();
         _currentOutput = null;
-        _sampleCache?.Dispose();
-        _sampleCache = null;
 
         if (RailSolveService.TrySolve(_doc, _definition, out var output, out string? error, ref _sampleCache) && output is not null)
         {
@@ -616,9 +614,13 @@ public sealed class RailEditSession : IInteractiveToolSession, IDisposable
         string modeTag = $"{_definition.Parameters.EffectiveGenerationCount}G×{_definition.Parameters.EffectiveRailCount}R";
         string structTag = _definition.Parameters.ExplicitControl ? "Explicit" : "Auto";
 
+        string intSummary = _definition.Parameters.HasMultiGen
+            ? $", IntG0={res.MaxInteriorGenError:F4}"
+            : string.Empty;
+
         RhinoApp.WriteLine(
             $"FreeformRail [{modeTag} {structTag}] U(deg={srf.UDegree},sp={srf.USpans}) V(deg={srf.VDegree},sp={srf.VSpans}) | " +
-            $"G0={maxG0:F4}, G1={maxG1:F3}°, G2={g2Text}");
+            $"G0={maxG0:F4}, G1={maxG1:F3}°, G2={g2Text}{intSummary}");
 
         foreach (string w in res.Warnings)
             RhinoApp.WriteLine($"FreeformRail Warning: {w}");
@@ -689,6 +691,7 @@ public sealed class RailEditSession : IInteractiveToolSession, IDisposable
         System.Math.Abs(a.ScaleXform - b.ScaleXform) > 1e-9 ||
         a.BiSweepMode != b.BiSweepMode ||
         a.TransformControl != b.TransformControl ||
+        a.RebuildInteriorGens != b.RebuildInteriorGens ||
         System.Math.Abs(a.GenBlendValue - b.GenBlendValue) > 1e-9 ||
         a.ExplicitControl != b.ExplicitControl ||
         a.UDegree != b.UDegree ||

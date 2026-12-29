@@ -90,12 +90,64 @@ public sealed class FreeformRailCommand : Command
 
         try
         {
-            var pickedSlots = new List<BoundarySegmentRef>[4];
-            for (int i = 0; i < 4; i++)
-                pickedSlots[i] = new List<BoundarySegmentRef>();
+            var pickedGens = new List<List<BoundarySegmentRef>>();
+            var pickedGenKeys = new List<HashSet<(Guid, int)>>();
+            var allGenKeys = new HashSet<(Guid, int)>();
+            var railSlots = new List<BoundarySegmentRef>[2];
+            railSlots[0] = new List<BoundarySegmentRef>();
+            railSlots[1] = new List<BoundarySegmentRef>();
 
             var forbiddenKeys = new HashSet<(Guid, int)>();
             using var conduit = new MultiBoundaryPreviewConduit { Enabled = true };
+
+            void RefreshGenConduit()
+            {
+                for (int k = 0; k < RailParameters.MaxGenerationCount; k++)
+                    conduit.ClearLockedBoundary(100 + k);
+                conduit.ClearLockedBoundary(0);
+                conduit.ClearLockedBoundary(1);
+
+                for (int k = 0; k < pickedGens.Count; k++)
+                {
+                    var color = k == 0
+                        ? MultiBoundaryPreviewConduit.DefaultBoundaryColors[0]
+                        : k == pickedGens.Count - 1 && pickedGens.Count >= 2
+                            ? MultiBoundaryPreviewConduit.DefaultBoundaryColors[1]
+                            : System.Drawing.Color.FromArgb(135, 200, 245);
+                    conduit.SetLockedBoundary(doc, 100 + k, pickedGens[k], label: $"G{k + 1}", color: color);
+                }
+                doc.Views.Redraw();
+            }
+
+            void AddGen(List<BoundarySegmentRef> segs)
+            {
+                var ks = new HashSet<(Guid, int)>();
+                foreach (var s in segs)
+                {
+                    if (!s.IsShortPathCos)
+                    {
+                        var key = (s.ObjectId, s.EdgeIndex);
+                        ks.Add(key);
+                        forbiddenKeys.Add(key);
+                        allGenKeys.Add(key);
+                    }
+                }
+                pickedGens.Add(segs);
+                pickedGenKeys.Add(ks);
+            }
+
+            void RemoveGenAt(int idx)
+            {
+                if (idx < 0 || idx >= pickedGens.Count)
+                    return;
+                foreach (var key in pickedGenKeys[idx])
+                {
+                    forbiddenKeys.Remove(key);
+                    allGenKeys.Remove(key);
+                }
+                pickedGens.RemoveAt(idx);
+                pickedGenKeys.RemoveAt(idx);
+            }
 
             try
             {
@@ -105,28 +157,108 @@ public sealed class FreeformRailCommand : Command
                 if (!PickOneSlot(doc, ref _chainEdgesEnabled, ref _autoCosEnabled, conduit, forbiddenKeys,
                         slotIndex: 0, label: "Gen 1", shortBadge: "G1",
                         stepCounter++, () => draftDef.Parameters.EffectiveGenerationCount, () => draftDef.Parameters.EffectiveRailCount,
-                        dialog, host, out pickedSlots[0]))
+                        dialog, host, out var g1Segs))
                 {
                     return Result.Cancel;
                 }
+                AddGen(g1Segs);
 
-                // Pick Gen 2 if GenerationCount == 2 (re-read live from dialog so user can toggle before picking)
-                if (draftDef.Parameters.EffectiveGenerationCount >= 2)
+                int chosenGenMode = draftDef.Parameters.EffectiveGenerationCount;
+                if (chosenGenMode == 2)
                 {
+                    // Exact 2-Gen workflow
                     if (!PickOneSlot(doc, ref _chainEdgesEnabled, ref _autoCosEnabled, conduit, forbiddenKeys,
                             slotIndex: 1, label: "Gen 2", shortBadge: "G2",
                             stepCounter++, () => draftDef.Parameters.EffectiveGenerationCount, () => draftDef.Parameters.EffectiveRailCount,
-                            dialog, host, out pickedSlots[1]))
+                            dialog, host, out var g2Segs))
                     {
                         return Result.Cancel;
                     }
+                    AddGen(g2Segs);
+                }
+                else if (chosenGenMode >= 3)
+                {
+                    // 2+ Multi-Gen sequential picking workflow with Undo and click-to-deselect
+                    RefreshGenConduit();
+                    while (pickedGens.Count < RailParameters.MaxGenerationCount)
+                    {
+                        if (host.CancelledByDialog)
+                            return Result.Cancel;
+
+                        bool allowFinish = pickedGens.Count >= 2;
+                        bool allowUndo = pickedGens.Count > 1;
+                        int nextNum = pickedGens.Count + 1;
+                        string nextLabel = $"Gen {nextNum}";
+
+                        dialog.SetPreSelectionPrompt(allowFinish
+                            ? $"Pick {nextLabel} ({pickedGens.Count} picked — Enter/Go for Rail 1, click existing to deselect)"
+                            : $"Pick {nextLabel} ({pickedGens.Count} picked — select at least 2 generations)");
+
+                        var pickRes = BoundaryPickerHelper.TryPickOptionalBoundaryChain(
+                            doc,
+                            "FreeformRail",
+                            nextLabel,
+                            ref _chainEdgesEnabled,
+                            ref _autoCosEnabled,
+                            conduit,
+                            forbiddenKeys,
+                            toggleableKeys: allGenKeys,
+                            allowFinish: allowFinish,
+                            allowUndo: allowUndo,
+                            out var segs,
+                            out bool forcePickSupport,
+                            out var toggledKey);
+
+                        if (host.CancelledByDialog || pickRes == BoundaryPickerHelper.OptionalBoundaryPickResult.Cancelled)
+                            return Result.Cancel;
+
+                        if (pickRes == BoundaryPickerHelper.OptionalBoundaryPickResult.Finished)
+                            break;
+
+                        if (pickRes == BoundaryPickerHelper.OptionalBoundaryPickResult.Undo)
+                        {
+                            if (pickedGens.Count > 1)
+                            {
+                                RemoveGenAt(pickedGens.Count - 1);
+                                RefreshGenConduit();
+                            }
+                            continue;
+                        }
+
+                        if (pickRes == BoundaryPickerHelper.OptionalBoundaryPickResult.DeselectExisting)
+                        {
+                            if (pickedGens.Count <= 1)
+                            {
+                                RhinoApp.WriteLine("FreeformRail: At least one generation curve must remain selected.");
+                                continue;
+                            }
+                            int removeIdx = pickedGenKeys.FindIndex(ks => ks.Contains(toggledKey));
+                            if (removeIdx >= 0)
+                            {
+                                RemoveGenAt(removeIdx);
+                                RefreshGenConduit();
+                                RhinoApp.WriteLine($"FreeformRail: Removed generation curve ({pickedGens.Count} remaining).");
+                            }
+                            continue;
+                        }
+
+                        segs = CosSupportResolver.ResolveCosSupportsInteractive(
+                            doc, segs, nextLabel, _autoCosEnabled, forcePickSupport, out int cosCount);
+                        if (cosCount > 0)
+                            RhinoApp.WriteLine($"FreeformRail: {nextLabel} detected {cosCount} Curve-on-Surface (COS) segment(s).");
+
+                        AddGen(segs);
+                        RefreshGenConduit();
+                    }
+
+                    stepCounter = pickedGens.Count + 1;
                 }
 
                 // Pick Rail 1 (always required)
                 if (!PickOneSlot(doc, ref _chainEdgesEnabled, ref _autoCosEnabled, conduit, forbiddenKeys,
                         slotIndex: 2, label: "Rail 1", shortBadge: "R1",
-                        stepCounter++, () => draftDef.Parameters.EffectiveGenerationCount, () => draftDef.Parameters.EffectiveRailCount,
-                        dialog, host, out pickedSlots[2]))
+                        stepCounter++, () => System.Math.Max(pickedGens.Count, 1), () => draftDef.Parameters.EffectiveRailCount,
+                        dialog, host, out railSlots[0]))
                 {
                     return Result.Cancel;
                 }
@@ -136,8 +268,8 @@ public sealed class FreeformRailCommand : Command
                 {
                     if (!PickOneSlot(doc, ref _chainEdgesEnabled, ref _autoCosEnabled, conduit, forbiddenKeys,
                             slotIndex: 3, label: "Rail 2", shortBadge: "R2",
-                            stepCounter++, () => draftDef.Parameters.EffectiveGenerationCount, () => draftDef.Parameters.EffectiveRailCount,
-                            dialog, host, out pickedSlots[3]))
+                            stepCounter++, () => System.Math.Max(pickedGens.Count, 1), () => draftDef.Parameters.EffectiveRailCount,
+                            dialog, host, out railSlots[1]))
                     {
                         return Result.Cancel;
                     }
@@ -154,14 +286,21 @@ public sealed class FreeformRailCommand : Command
                 return Result.Cancel;
 
             var definition = dialog.GetCurrentDefinitionSnapshot();
-            definition.Gen1Segments = pickedSlots[0];
-            definition.Gen2Segments = pickedSlots[1];
-            definition.Rail1Segments = pickedSlots[2];
-            definition.Rail2Segments = pickedSlots[3];
+            definition.Gen1Segments = pickedGens[0];
+            definition.InteriorGenSegments = new List<List<BoundarySegmentRef>>();
+            definition.Gen2Segments = new List<BoundarySegmentRef>();
+            if (pickedGens.Count >= 2)
+            {
+                definition.Gen2Segments = pickedGens[^1];
+                for (int k = 1; k < pickedGens.Count - 1; k++)
+                    definition.InteriorGenSegments.Add(pickedGens[k]);
+            }
+            definition.Rail1Segments = railSlots[0];
+            definition.Rail2Segments = railSlots[1];
 
             // Ensure GenerationCount / RailCount strictly match what was actually picked.
-            int finalGenCount = pickedSlots[1].Count > 0 ? 2 : 1;
-            int finalRailCount = pickedSlots[3].Count > 0 ? 2 : 1;
+            int finalGenCount = pickedGens.Count;
+            int finalRailCount = railSlots[1].Count > 0 ? 2 : 1;
             definition.Parameters = definition.Parameters with
             {
                 GenerationCount = finalGenCount,
@@ -172,6 +311,19 @@ public sealed class FreeformRailCommand : Command
             {
                 RhinoApp.WriteLine($"FreeformRail: {topoErr ?? "Could not resolve Rail boundary topology."}");
                 return Result.Failure;
+            }
+
+            // Persist generation curves in canonical rail-sorted order when 2+ mode reordered user picks.
+            if (topology.InteriorGens.Length > 0)
+            {
+                definition.Gen1Segments = topology.Gen1.Segments;
+                definition.Gen2Segments = topology.Gen2!.Value.Segments;
+                definition.InteriorGenSegments.Clear();
+                for (int m = 0; m < topology.InteriorGens.Length; m++)
+                    definition.InteriorGenSegments.Add(topology.InteriorGens[m].Edge.Segments);
+
+                if (topology.WasReordered)
+                    RhinoApp.WriteLine($"FreeformRail: Automatically sorted {finalGenCount} generation curves along the rail.");
             }
 
             RailBoundaryResolver.ProbeInitialStructure(
@@ -283,6 +435,8 @@ public sealed class FreeformRailCommand : Command
 
     private static string BuildStepPrompt(int stepNum, int genCount, int railCount, string label)
     {
+        if (genCount >= 3)
+            return $"Step {stepNum}: Select {label} curve or surface edge(s)";
         int total = genCount + railCount;
         return $"Step {stepNum}/{total}: Select {label} curve or surface edge(s)";
     }

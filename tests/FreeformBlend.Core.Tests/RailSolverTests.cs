@@ -694,4 +694,379 @@ public sealed class RailSolverTests
         Assert.Equal(0.0, res.Rail1Metrics.MaxCurvatureAliasError);
         Assert.Equal(0.0, res.Rail1Metrics.MaxCurvatureRelativeError);
     }
+
+    [Fact]
+    public void MonoRail_MultiGen3_Natural_InterpolatesAllSectionsExactly()
+    {
+        var rail1 = MakeFreeCurve(u => new Vec3(20.0 * u, 0.0, 0.0), count: 33);
+        var gen1 = MakeFreeCurve(v => new Vec3(0.0, 8.0 * v, 1.0 * System.Math.Sin(System.Math.PI * v)), count: 33);
+        var genMid = MakeFreeCurve(v => new Vec3(10.0, 8.0 * v, 3.0 * System.Math.Sin(System.Math.PI * v)), count: 33);
+        var gen2 = MakeFreeCurve(v => new Vec3(20.0, 8.0 * v, 0.5 * System.Math.Sin(System.Math.PI * v)), count: 33);
+
+        var input = new RailBoundaryInput
+        {
+            Gen1 = gen1,
+            Gen2 = gen2,
+            Rail1 = rail1,
+            InteriorGens = [genMid],
+            InteriorGenU = [0.5]
+        };
+
+        var res = RailSolver.Solve(input, new RailParameters
+        {
+            GenerationCount = 3,
+            RailCount = 1,
+            MonoSweepMode = MonoRailSweepMode.Natural,
+            Gen1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            Gen2 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            Rail1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            ExplicitControl = false
+        }, positionTolerance: 0.001);
+
+        Assert.True(res.Success, res.ErrorMessage);
+        Assert.False(res.Surface!.IsRational);
+        Assert.Single(res.InteriorGenErrors);
+        Assert.True(res.MaxInteriorGenError <= 1e-2, $"MaxInteriorGenError={res.MaxInteriorGenError}");
+        Assert.True(res.Gen1Metrics.MaxPositionError <= 1e-3);
+        Assert.True(res.Gen2Metrics.MaxPositionError <= 1e-3);
+        Assert.True(res.Rail1Metrics.MaxPositionError <= 1e-3);
+    }
+
+    [Fact]
+    public void MonoRail_MultiGen4_Parallel_And_RebuildInteriorGens_Succeeds()
+    {
+        var rail1 = MakeFreeCurve(u => new Vec3(30.0 * u, 2.0 * System.Math.Sin(System.Math.PI * u), 0.0), count: 41);
+        var g1 = MakeFreeCurve(v => new Vec3(0.0, 6.0 * v, 0.5 * System.Math.Sin(System.Math.PI * v)), count: 33);
+        var gMid1 = MakeFreeCurve(v => new Vec3(10.0, rail1.Samples[13].Position.Y + 6.0 * v * v, 2.5 * System.Math.Sin(System.Math.PI * v)), count: 33);
+        var gMid2 = MakeFreeCurve(v => new Vec3(20.0, rail1.Samples[27].Position.Y + 6.0 * System.Math.Sqrt(v), 1.5 * System.Math.Sin(System.Math.PI * v)), count: 33);
+        var g4 = MakeFreeCurve(v => new Vec3(30.0, 6.0 * v, 0.2 * System.Math.Sin(System.Math.PI * v)), count: 33);
+
+        double u1 = 1.0 / 3.0;
+        double u2 = 2.0 / 3.0;
+        var input = new RailBoundaryInput
+        {
+            Gen1 = g1,
+            Gen2 = g4,
+            Rail1 = rail1,
+            InteriorGens = [gMid1, gMid2],
+            InteriorGenU = [u1, u2]
+        };
+
+        var res = RailSolver.Solve(input, new RailParameters
+        {
+            GenerationCount = 4,
+            RailCount = 1,
+            MonoSweepMode = MonoRailSweepMode.Parallel,
+            RebuildInteriorGens = true,
+            Gen1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            Gen2 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            Rail1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            ExplicitControl = false
+        }, positionTolerance: 0.005);
+
+        Assert.True(res.Success, res.ErrorMessage);
+        Assert.False(res.Surface!.IsRational);
+        Assert.Equal(2, res.InteriorGenErrors.Count);
+        Assert.True(res.MaxInteriorGenError <= 0.05, $"MaxInteriorGenError={res.MaxInteriorGenError}");
+    }
+
+    [Fact]
+    public void BiRail_MultiGen4_ScaleAndNonPropScale_WithBoundaryG2_InterpolatesAllSections()
+    {
+        static (double Z, double Zx, double Zy, double Zxx, double Zxy, double Zyy) Flat(double x, double y) =>
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+        var rail1 = MakeHeightfieldBoundary(u => (30.0 * u, 0.0), Flat, _ => Vec3.YAxis, count: 49);
+        var rail2 = MakeHeightfieldBoundary(u => (30.0 * u, 10.0 + 4.0 * u), Flat, _ => -Vec3.YAxis, count: 49);
+        var g1 = MakeHeightfieldBoundary(v => (0.0, 10.0 * v), Flat, _ => Vec3.XAxis, count: 33);
+        var gMid1 = MakeFreeCurve(v => new Vec3(10.0, (10.0 + 4.0 / 3.0) * v, 2.0 * System.Math.Sin(System.Math.PI * v)), count: 33);
+        var gMid2 = MakeFreeCurve(v => new Vec3(20.0, (10.0 + 8.0 / 3.0) * v, 1.0 * System.Math.Sin(System.Math.PI * v)), count: 33);
+        var g4 = MakeHeightfieldBoundary(v => (30.0, 14.0 * v), Flat, _ => -Vec3.XAxis, count: 33);
+
+        var input = new RailBoundaryInput
+        {
+            Gen1 = g1,
+            Gen2 = g4,
+            Rail1 = rail1,
+            Rail2 = rail2,
+            InteriorGens = [gMid1, gMid2],
+            InteriorGenU = [1.0 / 3.0, 2.0 / 3.0]
+        };
+
+        foreach (var xform in new[] { BiRailTransformControl.Scale, BiRailTransformControl.NonPropScale })
+        {
+            var res = RailSolver.Solve(input, new RailParameters
+            {
+                GenerationCount = 4,
+                RailCount = 2,
+                TransformControl = xform,
+                Gen1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G2 },
+                Gen2 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G2 },
+                Rail1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+                Rail2 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+                ExplicitControl = false,
+                MaxNewSpans = 10
+            }, positionTolerance: 0.005);
+
+            Assert.True(res.Success, $"{xform}: {res.ErrorMessage}");
+            Assert.False(res.Surface!.IsRational);
+            Assert.Equal(2, res.InteriorGenErrors.Count);
+            Assert.True(res.MaxInteriorGenError <= 0.05, $"{xform} MaxInteriorGenError={res.MaxInteriorGenError}");
+            Assert.True(res.Gen1Metrics.MaxPositionError <= 0.005);
+            Assert.True(res.Gen2Metrics.MaxPositionError <= 0.005);
+            Assert.True(res.Rail1Metrics.MaxPositionError <= 0.005);
+            Assert.True(res.Rail2Metrics.MaxPositionError <= 0.005);
+        }
+    }
+
+    [Fact]
+    public void BiRail_MultiGen3_SkewedInteriorRailParameters_SynchronizesCleanly()
+    {
+        // Skewed interior generation connects Rail 1 at s = 0.35 and Rail 2 at s = 0.65; canonical u = 0.50.
+        var rail1 = MakeFreeCurve(u => new Vec3(20.0 * u, 0.0, 0.0), count: 41);
+        var rail2 = MakeFreeCurve(u => new Vec3(20.0 * u, 10.0, 0.0), count: 41);
+        var g1 = MakeFreeCurve(v => new Vec3(0.0, 10.0 * v, 0.0), count: 33);
+        var gMid = MakeFreeCurve(v => new Vec3(7.0 + 6.0 * v, 10.0 * v, 2.0 * System.Math.Sin(System.Math.PI * v)), count: 33);
+        var g2 = MakeFreeCurve(v => new Vec3(20.0, 10.0 * v, 0.0), count: 33);
+
+        var input = new RailBoundaryInput
+        {
+            Gen1 = g1,
+            Gen2 = g2,
+            Rail1 = rail1,
+            Rail2 = rail2,
+            InteriorGens = [gMid],
+            InteriorGenU = [0.5],
+            InteriorGenRail1U = [0.35],
+            InteriorGenRail2U = [0.65]
+        };
+
+        var res = RailSolver.Solve(input, new RailParameters
+        {
+            GenerationCount = 3,
+            RailCount = 2,
+            TransformControl = BiRailTransformControl.Scale,
+            Gen1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            Gen2 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            Rail1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            Rail2 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            ExplicitControl = false
+        }, positionTolerance: 0.005);
+
+        Assert.True(res.Success, res.ErrorMessage);
+        Assert.False(res.Surface!.IsRational);
+        Assert.True(res.MaxInteriorGenError <= 0.05, $"MaxInteriorGenError={res.MaxInteriorGenError}");
+
+        // Verify surface at (u=0.5, v=0) meets Rail 1 at x=7.0 and at (u=0.5, v=1) meets Rail 2 at x=13.0.
+        BSplineBasis.EvaluateSurface(res.Surface, 0.5, 0.0, out Vec3 pR1, out _, out _, out _, out _, out _);
+        BSplineBasis.EvaluateSurface(res.Surface, 0.5, 1.0, out Vec3 pR2, out _, out _, out _, out _, out _);
+        Assert.True(System.Math.Abs(pR1.X - 7.0) <= 0.05, $"Expected Rail1 x=7.0 at u=0.5, got {pR1.X:F4}");
+        Assert.True(System.Math.Abs(pR2.X - 13.0) <= 0.05, $"Expected Rail2 x=13.0 at u=0.5, got {pR2.X:F4}");
+    }
+
+    [Fact]
+    public void MultiGen_NonMonotonicInteriorU_ReturnsFailure()
+    {
+        var rail1 = MakeFreeCurve(u => new Vec3(20.0 * u, 0.0, 0.0), count: 25);
+        var g1 = MakeFreeCurve(v => new Vec3(0.0, 8.0 * v, 0.0), count: 25);
+        var gMid1 = MakeFreeCurve(v => new Vec3(14.0, 8.0 * v, 1.0), count: 25);
+        var gMid2 = MakeFreeCurve(v => new Vec3(6.0, 8.0 * v, 1.0), count: 25);
+        var g4 = MakeFreeCurve(v => new Vec3(20.0, 8.0 * v, 0.0), count: 25);
+
+        var input = new RailBoundaryInput
+        {
+            Gen1 = g1,
+            Gen2 = g4,
+            Rail1 = rail1,
+            InteriorGens = [gMid1, gMid2],
+            InteriorGenU = [0.7, 0.3]
+        };
+
+        var res = RailSolver.Solve(input, new RailParameters
+        {
+            GenerationCount = 4,
+            RailCount = 1
+        });
+
+        Assert.False(res.Success);
+        Assert.NotNull(res.ErrorMessage);
+    }
+
+    [Fact]
+    public void BiRail_MultiGen3_SkewedDegree7StraightRails_NoCvExplosionAndExactG0()
+    {
+        // T10 regression: skewed interior section (0.35 on Rail 1, 0.65 on Rail 2) on degree-7 straight rails.
+        var rail1 = MakeFreeCurve(u => new Vec3(20.0 * u, 0.0, 0.0), count: 65);
+        var rail2 = MakeFreeCurve(u => new Vec3(20.0 * u, 10.0, 0.0), count: 65);
+        var g1 = MakeFreeCurve(v => new Vec3(0.0, 10.0 * v, 0.0), count: 33);
+        var gMid = MakeFreeCurve(v => new Vec3(7.0 + 6.0 * v, 10.0 * v, 0.0), count: 33);
+        var g2 = MakeFreeCurve(v => new Vec3(20.0, 10.0 * v, 0.0), count: 33);
+
+        var input = new RailBoundaryInput
+        {
+            Gen1 = g1,
+            Gen2 = g2,
+            Rail1 = rail1,
+            Rail2 = rail2,
+            InteriorGens = [gMid],
+            InteriorGenU = [0.5],
+            InteriorGenRail1U = [0.35],
+            InteriorGenRail2U = [0.65]
+        };
+
+        // Explicit Control U=7, V=3
+        var expRes = RailSolver.Solve(input, new RailParameters
+        {
+            GenerationCount = 3,
+            RailCount = 2,
+            Gen1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            Gen2 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            Rail1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            Rail2 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            ExplicitControl = true,
+            UDegree = 7,
+            USpans = 1,
+            VDegree = 3,
+            VSpans = 1
+        }, positionTolerance: 0.001);
+
+        Assert.True(expRes.Success, expRes.ErrorMessage);
+        Assert.True(expRes.Rail1Metrics.MaxPositionError <= 1e-3, $"Explicit Rail1 G0={expRes.Rail1Metrics.MaxPositionError}");
+        Assert.True(expRes.Rail2Metrics.MaxPositionError <= 1e-3, $"Explicit Rail2 G0={expRes.Rail2Metrics.MaxPositionError}");
+        Assert.True(expRes.MaxInteriorGenError <= 1e-2, $"Explicit IntG0={expRes.MaxInteriorGenError}");
+
+        // Auto mode must stay strictly bounded and monotone along both rails (no CV explosion).
+        var autoRes = RailSolver.Solve(input, new RailParameters
+        {
+            GenerationCount = 3,
+            RailCount = 2,
+            Gen1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            Gen2 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            Rail1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            Rail2 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            ExplicitControl = false,
+            MaxNewSpans = 10
+        }, positionTolerance: 0.001);
+
+        Assert.True(autoRes.Success, autoRes.ErrorMessage);
+        var srf = autoRes.Surface!;
+        for (int i = 0; i < srf.UCount; i++)
+        {
+            for (int j = 0; j < srf.VCount; j++)
+            {
+                Vec3 p = srf.ControlPoints[i, j];
+                Assert.InRange(p.X, -1.0, 21.0);
+                Assert.InRange(p.Y, -1.0, 11.0);
+                Assert.InRange(p.Z, -1.0, 1.0);
+            }
+        }
+        Assert.True(autoRes.Rail1Metrics.MaxPositionError <= 1e-3, $"Auto Rail1 G0={autoRes.Rail1Metrics.MaxPositionError}");
+        Assert.True(autoRes.Rail2Metrics.MaxPositionError <= 1e-3, $"Auto Rail2 G0={autoRes.Rail2Metrics.MaxPositionError}");
+        Assert.True(autoRes.MaxInteriorGenError <= 1e-2, $"Auto IntG0={autoRes.MaxInteriorGenError}");
+    }
+
+    [Fact]
+    public void BiRail_MultiGen4_FlatG2RailsWithArchedInteriors_AutoRefinesVAndMeetsG2()
+    {
+        // T11 regression: 4-gen Bi-Rail with flat G2 rails and two arched interior curves in Auto mode.
+        static (double Z, double Zx, double Zy, double Zxx, double Zxy, double Zyy) Flat(double x, double y) =>
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+        var rail1 = MakeHeightfieldBoundary(u => (30.0 * u, 0.0), Flat, _ => Vec3.YAxis, count: 65);
+        var rail2 = MakeHeightfieldBoundary(u => (30.0 * u, 10.0), Flat, _ => -Vec3.YAxis, count: 65);
+        var g1 = MakeHeightfieldBoundary(v => (0.0, 10.0 * v), Flat, _ => Vec3.XAxis, count: 33);
+        var gMid1 = MakeFreeCurve(v => new Vec3(10.0, 10.0 * v, 2.0 * System.Math.Pow(System.Math.Sin(System.Math.PI * v), 3)), count: 33);
+        var gMid2 = MakeFreeCurve(v => new Vec3(20.0, 10.0 * v, 1.5 * System.Math.Pow(System.Math.Sin(System.Math.PI * v), 3)), count: 33);
+        var g4 = MakeHeightfieldBoundary(v => (30.0, 10.0 * v), Flat, _ => -Vec3.XAxis, count: 33);
+
+        var input = new RailBoundaryInput
+        {
+            Gen1 = g1,
+            Gen2 = g4,
+            Rail1 = rail1,
+            Rail2 = rail2,
+            InteriorGens = [gMid1, gMid2],
+            InteriorGenU = [1.0 / 3.0, 2.0 / 3.0]
+        };
+
+        var res = RailSolver.Solve(input, new RailParameters
+        {
+            GenerationCount = 4,
+            RailCount = 2,
+            Gen1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G2 },
+            Gen2 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G2 },
+            Rail1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G2 },
+            Rail2 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G2 },
+            ExplicitControl = false,
+            MaxNewSpans = 10
+        }, positionTolerance: 0.005);
+
+        Assert.True(res.Success, res.ErrorMessage);
+        Assert.True(res.Surface!.VCount >= 7, $"Expected at least 7 V CVs to reserve an interior row, got {res.Surface.VCount}");
+        Assert.True(res.Rail1Metrics.MaxCurvatureAliasError <= 0.05 || res.Rail1Metrics.MaxCurvatureAbsoluteError <= 1e-5,
+            $"Rail1 G2 alias={res.Rail1Metrics.MaxCurvatureAliasError}");
+        Assert.True(res.Rail2Metrics.MaxCurvatureAliasError <= 0.05 || res.Rail2Metrics.MaxCurvatureAbsoluteError <= 1e-5,
+            $"Rail2 G2 alias={res.Rail2Metrics.MaxCurvatureAliasError}");
+        Assert.True(res.MaxInteriorGenError <= 0.05, $"MaxInteriorGenError={res.MaxInteriorGenError}");
+    }
+
+    [Fact]
+    public void BiRail_MultiGen4_RebuildInteriorGens_ChangesNonUniformInteriorParameterization()
+    {
+        // T12 regression: heavily non-uniform interior curve (y = 10 * v^3).
+        var rail1 = MakeFreeCurve(u => new Vec3(30.0 * u, 0.0, 0.0), count: 49);
+        var rail2 = MakeFreeCurve(u => new Vec3(30.0 * u, 10.0, 0.0), count: 49);
+        var g1 = MakeFreeCurve(v => new Vec3(0.0, 10.0 * v, 0.0), count: 33);
+        var gMid1 = MakeFreeCurve(v => new Vec3(10.0, 10.0 * v * v * v, 0.0), count: 33);
+        var gMid2 = MakeFreeCurve(v => new Vec3(20.0, 10.0 * v * v * v, 0.0), count: 33);
+        var g4 = MakeFreeCurve(v => new Vec3(30.0, 10.0 * v, 0.0), count: 33);
+
+        var input = new RailBoundaryInput
+        {
+            Gen1 = g1,
+            Gen2 = g4,
+            Rail1 = rail1,
+            Rail2 = rail2,
+            InteriorGens = [gMid1, gMid2],
+            InteriorGenU = [1.0 / 3.0, 2.0 / 3.0]
+        };
+
+        var resOff = RailSolver.Solve(input, new RailParameters
+        {
+            GenerationCount = 4,
+            RailCount = 2,
+            RebuildInteriorGens = false,
+            Gen1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            Gen2 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            Rail1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            Rail2 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            ExplicitControl = true,
+            UDegree = 3,
+            USpans = 1,
+            VDegree = 3,
+            VSpans = 1
+        });
+
+        var resOn = RailSolver.Solve(input, new RailParameters
+        {
+            GenerationCount = 4,
+            RailCount = 2,
+            RebuildInteriorGens = true,
+            Gen1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            Gen2 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            Rail1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            Rail2 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            ExplicitControl = true,
+            UDegree = 3,
+            USpans = 1,
+            VDegree = 3,
+            VSpans = 1
+        });
+
+        Assert.True(resOff.Success && resOn.Success);
+        BSplineBasis.EvaluateSurface(resOff.Surface!, 1.0 / 3.0, 0.5, out Vec3 pOff, out _, out _, out _, out _, out _);
+        BSplineBasis.EvaluateSurface(resOn.Surface!, 1.0 / 3.0, 0.5, out Vec3 pOn, out _, out _, out _, out _, out _);
+        // Without rebuild, v=0.5 clusters near y = 1.25; with rebuild (arc-length), v=0.5 sits near y = 5.0.
+        Assert.True(pOn.Y - pOff.Y > 2.0, $"Expected Rebuild to move v=0.5 toward arc-length midpoint: pOff.Y={pOff.Y:F3}, pOn.Y={pOn.Y:F3}");
+    }
 }
