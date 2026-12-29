@@ -144,6 +144,15 @@ pwsh -File tools/Update-Workbench.ps1
 - [CONTRIBUTING.zh-CN.md](./CONTRIBUTING.zh-CN.md)（简体中文）
 - [CONTRIBUTING.md](./CONTRIBUTING.md)（English）
 
+## Bug 反馈与需求建议
+
+如果在使用过程中遇到 Bug，或有新的功能需求与改进建议，欢迎通过以下方式反馈：
+
+- **GitHub Issues**：[提交 Issue](https://github.com/jilmk5950/NTR-ALIAS/issues)
+- **电子邮箱**：[zxxchow@gmail.com](mailto:zxxchow@gmail.com)
+
+反馈 Bug 时建议附上 **Rhino 9** 版本号、涉及的命令名称、关键参数，以及截图或最小可复现 `.3dm` 文件以便快速定位。
+
 <a id="sponsor"></a>
 ## 赞助支持 / Buy Me a Coffee
 

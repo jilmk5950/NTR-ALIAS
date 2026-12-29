@@ -144,6 +144,15 @@ Contributions are welcome! Please read the contributing guide before opening an 
 - [CONTRIBUTING.md](./CONTRIBUTING.md) (English)
 - [CONTRIBUTING.zh-CN.md](./CONTRIBUTING.zh-CN.md) (简体中文)
 
+## Bug Reports & Feature Requests
+
+Found a bug or have a feature request? You can reach out through either channel:
+
+- **GitHub Issues**: [Open an Issue](https://github.com/jilmk5950/NTR-ALIAS/issues)
+- **Email**: [zxxchow@gmail.com](mailto:zxxchow@gmail.com)
+
+When reporting a bug, please include your **Rhino 9** version, command name, key parameters, and a minimal `.3dm` file or screenshot if possible.
+
 <a id="sponsor"></a>
 ## Sponsor / Buy Me a Coffee
 
