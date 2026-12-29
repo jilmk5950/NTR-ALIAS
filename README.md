@@ -9,6 +9,7 @@ Alias-style **Class-A surfacing and curve modeling plugin for Rhino 9** (`.NET 8
 ![C#](https://img.shields.io/badge/Language-C%23-239120?style=flat-square)
 ![Commands](https://img.shields.io/badge/Commands-15%20Toolsets%20%C2%B7%2025%20Commands-0EA5E9?style=flat-square)
 ![Tests](https://img.shields.io/badge/Tests-xUnit-10B981?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](./LICENSE)
 
 ---
 
@@ -132,3 +133,16 @@ pwsh -File tools/Update-Workbench.ps1
 - [FreeformDraft — Roadmap](./docs/FreeformDraft-Roadmap.md)
 - [FreeformExtend — Summary](./docs/FreeformExtend-Summary.md)
 - [FreeformSymmetricModeling — Known Issues](./docs/FreeformSymmetricModeling-Known-Issues.md)
+
+---
+
+## Contributing
+
+Contributions are welcome! Please read the contributing guide before opening an issue or pull request:
+
+- [CONTRIBUTING.md](./CONTRIBUTING.md) (English)
+- [CONTRIBUTING.zh-CN.md](./CONTRIBUTING.zh-CN.md) (简体中文)
+
+## License
+
+This project is licensed under the [MIT License](./LICENSE) — Copyright (c) 2026 `jilmk5950`.

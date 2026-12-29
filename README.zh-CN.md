@@ -9,6 +9,7 @@
 ![C#](https://img.shields.io/badge/Language-C%23-239120?style=flat-square)
 ![Commands](https://img.shields.io/badge/Commands-15%20Toolsets%20%C2%B7%2025%20Commands-0EA5E9?style=flat-square)
 ![Tests](https://img.shields.io/badge/Tests-xUnit-10B981?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](./LICENSE)
 
 ---
 
@@ -132,3 +133,16 @@ pwsh -File tools/Update-Workbench.ps1
 - [FreeformDraft — 需求与演进路线图](./docs/FreeformDraft-Roadmap.md)
 - [FreeformExtend — 交付总结与架构记录](./docs/FreeformExtend-Summary.md)
 - [FreeformSymmetricModeling — 已知问题与排查记录](./docs/FreeformSymmetricModeling-Known-Issues.md)
+
+---
+
+## 参与贡献
+
+欢迎提交 Issue 与 Pull Request！开始前请先阅读贡献指南：
+
+- [CONTRIBUTING.zh-CN.md](./CONTRIBUTING.zh-CN.md)（简体中文）
+- [CONTRIBUTING.md](./CONTRIBUTING.md)（English）
+
+## 开源协议
+
+本项目基于 [MIT License](./LICENSE) 开源 — Copyright (c) 2026 `jilmk5950`。
