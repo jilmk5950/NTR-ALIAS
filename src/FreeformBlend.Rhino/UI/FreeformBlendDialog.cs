@@ -44,7 +44,22 @@ public sealed class FreeformBlendDialog : Form
 
         if (active)
         {
-            ApplySideContinuityAvailability(side1HasSurface: true, side2HasSurface: true);
+            bool prev = _suppressEvents;
+            _suppressEvents = true;
+            try
+            {
+                var p = _definition.Parameters;
+                _side1Cont.SelectedIndex = (int)p.Side1Continuity;
+                _side2Cont.SelectedIndex = (int)p.Side2Continuity;
+                _flipSide1Tan.Checked = p.FlipSide1Tangent;
+                _flipSide2Tan.Checked = p.FlipSide2Tangent;
+                ApplySideContinuityAvailability(side1HasSurface: true, side2HasSurface: true);
+                UpdateConditionalVisibility();
+            }
+            finally
+            {
+                _suppressEvents = prev;
+            }
             _spanStatusLabel.TextColor = FreeformBlend.Rhino.Shared.ControlWindowPrimitives.PreSelectionStatusColor;
             _spanStatusLabel.Text = prompt ?? "Select Side 1 edge(s) or curve(s)";
             _cvStatusLabel.Text = string.Empty;
@@ -1248,8 +1263,10 @@ public sealed class FreeformBlendDialog : Form
         _definition = def.Clone();
         var p = _definition.Parameters;
 
-        bool side1HasSurface = def.Side1Segments.Exists(s => s.HasSupportSurface) && (_side1HasSurfaceFromOutput ?? true);
-        bool side2HasSurface = def.Side2Segments.Exists(s => s.HasSupportSurface) && (_side2HasSurfaceFromOutput ?? true);
+        bool side1HasSurface = _preSelectionMode
+            || (def.Side1Segments.Exists(s => s.HasSupportSurface) && (_side1HasSurfaceFromOutput ?? true));
+        bool side2HasSurface = _preSelectionMode
+            || (def.Side2Segments.Exists(s => s.HasSupportSurface) && (_side2HasSurfaceFromOutput ?? true));
         _side1Cont.SelectedIndex = side1HasSurface ? (int)p.Side1Continuity : (int)ContinuityOrder.G0;
         _side2Cont.SelectedIndex = side2HasSurface ? (int)p.Side2Continuity : (int)ContinuityOrder.G0;
         _flipSide1Tan.Checked = side1HasSurface && p.FlipSide1Tangent;

@@ -76,8 +76,7 @@ public sealed class FreeformCurveBlendDialog : Form
         _side1Align.SelectedIndex = AlignmentEnumToIndex(p.Side1Alignment, _side1HasSurface);
         _side2Align.SelectedIndex = AlignmentEnumToIndex(p.Side2Alignment, _side2HasSurface);
         _rebuildCheck.Enabled = supportsRebuild;
-        if (!supportsRebuild)
-            _rebuildCheck.Checked = false;
+        _rebuildCheck.Checked = supportsRebuild && p.Rebuild;
         _rebuildCheck.ToolTip = supportsRebuild
             ? "Rebuild trimmed edge / COS / isoparm input curves to degree 5 before differential sampling"
             : "Available only for trimmed edges, curves-on-surface, or surface isoparms";
@@ -578,8 +577,12 @@ public sealed class FreeformCurveBlendDialog : Form
         _definition = def.Clone();
         var p = _definition.Parameters;
 
-        RefreshAlignmentDropDownIfNeeded(_side1Align, ref _side1HasSurface, def.Side1Anchor.HasSurface);
-        RefreshAlignmentDropDownIfNeeded(_side2Align, ref _side2HasSurface, def.Side2Anchor.HasSurface);
+        bool side1HasSurface = _preSelectionMode || def.Side1Anchor.HasSurface;
+        bool side2HasSurface = _preSelectionMode || def.Side2Anchor.HasSurface;
+        bool supportsRebuild = _preSelectionMode || _definition.SupportsRebuild;
+
+        RefreshAlignmentDropDownIfNeeded(_side1Align, ref _side1HasSurface, side1HasSurface);
+        RefreshAlignmentDropDownIfNeeded(_side2Align, ref _side2HasSurface, side2HasSurface);
 
         _side1Cont.SelectedIndex = (int)p.Side1Continuity;
         _side2Cont.SelectedIndex = (int)p.Side2Continuity;
@@ -600,9 +603,9 @@ public sealed class FreeformCurveBlendDialog : Form
         _side2ShapeNum.Value = System.Math.Clamp(p.Side2Shape, _side2ShapeNum.MinValue, _side2ShapeNum.MaxValue);
         _side2ShapeSlider.Value = (int)System.Math.Clamp(System.Math.Round(_side2ShapeNum.Value * SliderScale), _side2ShapeSlider.MinValue, _side2ShapeSlider.MaxValue);
 
-        _rebuildCheck.Enabled = _definition.SupportsRebuild;
-        _rebuildCheck.Checked = _definition.SupportsRebuild && p.Rebuild;
-        _rebuildCheck.ToolTip = _definition.SupportsRebuild
+        _rebuildCheck.Enabled = supportsRebuild;
+        _rebuildCheck.Checked = supportsRebuild && p.Rebuild;
+        _rebuildCheck.ToolTip = supportsRebuild
             ? "Rebuild trimmed edge / COS / isoparm input curves to degree 5 before differential sampling"
             : "Available only for trimmed edges, curves-on-surface, or surface isoparms";
 

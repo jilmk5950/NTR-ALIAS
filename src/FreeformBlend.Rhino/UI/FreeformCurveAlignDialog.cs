@@ -49,7 +49,17 @@ public sealed class FreeformCurveAlignDialog : AliasControlFormBase
 
         if (active)
         {
-            _masterHasSurface = true;
+            bool prev = _suppressEvents;
+            _suppressEvents = true;
+            try
+            {
+                _masterHasSurface = true;
+                UpdateConditionalVisibility();
+            }
+            finally
+            {
+                _suppressEvents = prev;
+            }
             _statusLabel.TextColor = ControlWindowPrimitives.PreSelectionStatusColor;
             _statusLabel.Text = prompt ?? "Step 2/2: Select master curve, edge, surface, or Isoparm";
             _diagnosticsLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
@@ -207,7 +217,7 @@ public sealed class FreeformCurveAlignDialog : AliasControlFormBase
     public FreeformCurveAlignDialog(CurveAlignDefinition initialDefinition, bool isEditMode)
     {
         _definition = initialDefinition.Clone();
-        _masterHasSurface = _definition.HasMasterSurface;
+        _masterHasSurface = _preSelectionMode || _definition.HasMasterSurface;
         _sliderSettleGuard = ControlWindowPrimitives.AttachSliderSettleTimer(CompleteSliderDrag);
 
         _tanRow = new ScaleRowState { Slider = _tanScaleSlider, Stepper = _tanScaleNum };
@@ -649,7 +659,7 @@ public sealed class FreeformCurveAlignDialog : AliasControlFormBase
     {
         _suppressEvents = true;
         _definition = def.Clone();
-        _masterHasSurface = _definition.HasMasterSurface;
+        _masterHasSurface = _preSelectionMode || _definition.HasMasterSurface;
         var p = _definition.Parameters;
 
         _continuity.SelectedIndex = (int)p.Continuity;

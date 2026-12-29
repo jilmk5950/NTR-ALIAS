@@ -78,8 +78,31 @@ public sealed class FreeformSquareDialog : AliasControlFormBase
         if (edgeHasSurface is null)
             return;
 
-        for (int i = 0; i < 4 && i < edgeHasSurface.Length; i++)
-            _edgeHasSurface[i] = edgeHasSurface[i];
+        bool prevSuppress = _suppressEvents;
+        _suppressEvents = true;
+        try
+        {
+            for (int i = 0; i < 4 && i < edgeHasSurface.Length; i++)
+            {
+                _edgeHasSurface[i] = edgeHasSurface[i];
+                var dd = _edgeRows[i].ContinuityDrop;
+                dd.Items.Clear();
+                dd.Items.Add("Free");
+                dd.Items.Add("G0");
+                if (_edgeHasSurface[i])
+                {
+                    dd.Items.Add("G1");
+                    dd.Items.Add("G2");
+                }
+                dd.ToolTip = _edgeHasSurface[i]
+                    ? $"Edge {i + 1} continuity order"
+                    : $"Edge {i + 1} has no support surface (G1/G2 unavailable)";
+            }
+        }
+        finally
+        {
+            _suppressEvents = prevSuppress;
+        }
     }
 
     public SquareDefinition GetCurrentDefinitionSnapshot()

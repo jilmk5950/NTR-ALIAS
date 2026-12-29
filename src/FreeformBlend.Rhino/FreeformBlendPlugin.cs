@@ -314,8 +314,17 @@ public sealed class FreeformBlendPlugin : PlugIn
         var p = def.Parameters;
         Settings.SetInteger("CurvePref.Side1Continuity", (int)p.Side1Continuity);
         Settings.SetInteger("CurvePref.Side2Continuity", (int)p.Side2Continuity);
-        Settings.SetInteger("CurvePref.Side1Alignment", (int)p.Side1Alignment);
-        Settings.SetInteger("CurvePref.Side2Alignment", (int)p.Side2Alignment);
+        // Do not overwrite a saved SurfaceFlow preference when committing a free-curve input that fell back to CurveFlow.
+        if (!markToolOptionsSaved || def.Side1Anchor.HasSurface || p.Side1Alignment != CurveAlignMode.CurveFlow
+            || Settings.GetInteger("CurvePref.Side1Alignment", (int)CurveAlignMode.CurveFlow) != (int)CurveAlignMode.SurfaceFlow)
+        {
+            Settings.SetInteger("CurvePref.Side1Alignment", (int)p.Side1Alignment);
+        }
+        if (!markToolOptionsSaved || def.Side2Anchor.HasSurface || p.Side2Alignment != CurveAlignMode.CurveFlow
+            || Settings.GetInteger("CurvePref.Side2Alignment", (int)CurveAlignMode.CurveFlow) != (int)CurveAlignMode.SurfaceFlow)
+        {
+            Settings.SetInteger("CurvePref.Side2Alignment", (int)p.Side2Alignment);
+        }
         Settings.SetBool("CurvePref.Planar", p.Planar);
         Settings.SetBool("CurvePref.ClosestPoint", p.ClosestPoint);
         Settings.SetInteger("CurvePref.BlendControl", (int)p.BlendControl);
@@ -726,8 +735,11 @@ public sealed class FreeformBlendPlugin : PlugIn
         Settings.SetBool("CurveFilletPref.HasSavedOptions", markToolOptionsSaved);
         SaveCurveFilletControlOptionsPreferences(def);
 
-        Settings.SetBool("CurveFilletPref.TrimSide1", def.TrimSide1);
-        Settings.SetBool("CurveFilletPref.TrimSide2", def.TrimSide2);
+        // Only persist free-curve trim preferences when the corresponding side is trimmable or resetting to defaults.
+        if (def.CanTrimSide1 || !markToolOptionsSaved)
+            Settings.SetBool("CurveFilletPref.TrimSide1", def.TrimSide1);
+        if (def.CanTrimSide2 || !markToolOptionsSaved)
+            Settings.SetBool("CurveFilletPref.TrimSide2", def.TrimSide2);
 
         var p = def.Parameters;
         Settings.SetInteger("CurveFilletPref.ConstructionType", (int)p.ConstructionType);

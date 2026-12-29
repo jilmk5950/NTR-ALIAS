@@ -736,11 +736,18 @@ public sealed class DraftEditSession : IInteractiveToolSession, IDisposable
                         LivePreviewObjectHelper.ApplyAnalysisModes(_doc, memberId, preservedModes);
                 }
 
-                FreeformBlendPlugin.Instance?.SaveDraftUserPreferences(
-                    _definition,
-                    markToolOptionsSaved: true,
-                    allHaveSupportSurface: _allHaveSupportSurface,
-                    isMultiSegmentInput: _isMultiSegmentInput);
+                if (_isEditMode)
+                {
+                    FreeformBlendPlugin.Instance?.SaveDraftControlOptionsPreferences(_definition);
+                }
+                else
+                {
+                    FreeformBlendPlugin.Instance?.SaveDraftUserPreferences(
+                        _definition,
+                        markToolOptionsSaved: true,
+                        allHaveSupportSurface: _allHaveSupportSurface,
+                        isMultiSegmentInput: _isMultiSegmentInput);
+                }
             }
             finally
             {

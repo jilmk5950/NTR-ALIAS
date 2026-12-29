@@ -41,8 +41,17 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
 
         if (active)
         {
-            _trimSide1Check.Enabled = true;
-            _trimSide2Check.Enabled = true;
+            bool prev = _suppressEvents;
+            _suppressEvents = true;
+            try
+            {
+                UpdateTrimCheckBoxState(_trimSide1Check, true, _definition.TrimSide1, "Side 1 (Pink)");
+                UpdateTrimCheckBoxState(_trimSide2Check, true, _definition.TrimSide2, "Side 2 (Yellow)");
+            }
+            finally
+            {
+                _suppressEvents = prev;
+            }
             _statusLabel.TextColor = ControlWindowPrimitives.PreSelectionStatusColor;
             _statusLabel.Text = prompt ?? "Select first curve or surface edge (Pink)";
             _diagnosticsLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
@@ -789,9 +798,9 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
         _degreeNum.MaxValue = CurveFilletParameters.MaxExplicitDegree;
         _degreeNum.Value = System.Math.Clamp(p.Degree, minDeg, CurveFilletParameters.MaxExplicitDegree);
 
-        // Trim checkboxes: enable ONLY for FreeCurve inputs; disable & uncheck for BrepEdge inputs.
-        UpdateTrimCheckBoxState(_trimSide1Check, _definition.CanTrimSide1, _definition.TrimSide1, "Side 1 (Pink)");
-        UpdateTrimCheckBoxState(_trimSide2Check, _definition.CanTrimSide2, _definition.TrimSide2, "Side 2 (Yellow)");
+        // Trim checkboxes: enable ONLY for FreeCurve inputs (or while pre-selecting); disable & uncheck for BrepEdge inputs.
+        UpdateTrimCheckBoxState(_trimSide1Check, _preSelectionMode || _definition.CanTrimSide1, _definition.TrimSide1, "Side 1 (Pink)");
+        UpdateTrimCheckBoxState(_trimSide2Check, _preSelectionMode || _definition.CanTrimSide2, _definition.TrimSide2, "Side 2 (Yellow)");
 
         _showCombCheck.Checked = _definition.ShowCurvatureComb;
         _combDensityNum.Value = System.Math.Clamp(_definition.CombDensity, 8, 128);
@@ -1352,8 +1361,8 @@ public sealed class FreeformCurveFilletDialog : AliasControlFormBase
             nextParams = nextParams with { Degree = minDeg };
 
         _definition.Parameters = nextParams;
-        _definition.TrimSide1 = _definition.CanTrimSide1 && _trimSide1Check.Checked == true;
-        _definition.TrimSide2 = _definition.CanTrimSide2 && _trimSide2Check.Checked == true;
+        _definition.TrimSide1 = (_preSelectionMode || _definition.CanTrimSide1) && _trimSide1Check.Checked == true;
+        _definition.TrimSide2 = (_preSelectionMode || _definition.CanTrimSide2) && _trimSide2Check.Checked == true;
 
         _definition.ShowCurvatureComb = _showCombCheck.Checked == true;
         _definition.CombDensity = (int)System.Math.Clamp(System.Math.Round(_combDensityNum.Value), 8, 128);

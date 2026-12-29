@@ -57,7 +57,22 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
 
         if (active)
         {
-            _masterHasSurface = true;
+            bool prev = _suppressEvents;
+            _suppressEvents = true;
+            try
+            {
+                _masterHasSurface = true;
+                var p = _definition.Parameters;
+                _continuity.SelectedIndex = (int)p.Continuity;
+                _continuity.Enabled = true;
+                _alignmentType.SelectedIndex = (int)p.AlignmentType;
+                _alignmentType.Enabled = true;
+                UpdateConditionalVisibility();
+            }
+            finally
+            {
+                _suppressEvents = prev;
+            }
             _statusLabel.TextColor = ControlWindowPrimitives.PreSelectionStatusColor;
             _statusLabel.Text = prompt ?? "Step 1/2: Select input surface edge or curve end";
             _diagnosticsLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
@@ -326,7 +341,7 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
     public FreeformAlignDialog(AlignDefinition initialDefinition, bool isEditMode)
     {
         _definition = initialDefinition.Clone();
-        _masterHasSurface = _definition.HasMasterSurface;
+        _masterHasSurface = _preSelectionMode || _definition.HasMasterSurface;
         _sliderSettleGuard = ControlWindowPrimitives.AttachSliderSettleTimer(CompleteSliderDrag);
         _vectorPanel = new VectorOptionsPanel(includeNormalOption: true, labelWidth: 64, extraActionButton: _useCosBtn);
 
@@ -1166,7 +1181,7 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         _isDraggingScaleSlider = false;
         _suppressEvents = true;
         _definition = def.Clone();
-        _masterHasSurface = _definition.HasMasterSurface;
+        _masterHasSurface = _preSelectionMode || _definition.HasMasterSurface;
         if (baseArmLengths.HasValue && IsValidBaseArms(baseArmLengths.Value))
         {
             _baseArmLengths = baseArmLengths.Value;
@@ -1233,8 +1248,8 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         _customFree3DCheck.Checked = p.CustomFree3DCvDrag;
         int editedCvCount = p.CustomCvOffsets?.Count ?? 0;
         _customEditedCountLabel.Text = editedCvCount > 0 ? $"{editedCvCount} edited" : string.Empty;
-        _customSmoothBtn.Enabled = editedCvCount > 0;
-        _customResetBtn.Enabled = editedCvCount > 0;
+        _customSmoothBtn.Enabled = !_preSelectionMode && editedCvCount > 0;
+        _customResetBtn.Enabled = !_preSelectionMode && editedCvCount > 0;
 
         SetSliderAndStepper(_partialStartSlider, _partialStartNum, p.PartialStart, 1000.0);
         SetSliderAndStepper(_partialEndSlider, _partialEndNum, p.PartialEnd, 1000.0);

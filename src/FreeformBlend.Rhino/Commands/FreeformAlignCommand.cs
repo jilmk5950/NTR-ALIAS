@@ -64,6 +64,7 @@ public sealed class FreeformAlignCommand : Command
         }
 
         bool userEditedPartial = false;
+        bool userEditedSurfDialog = false;
         var surfDialog = new FreeformAlignDialog(draftSurfDef, isEditMode: false);
         surfDialog.SetPreSelectionMode(true, "Step 1/2: Select input surface edge or curve end");
 
@@ -71,13 +72,18 @@ public sealed class FreeformAlignCommand : Command
 
         void OnSurfParamsChanged(AlignDefinition updated)
         {
+            userEditedSurfDialog = true;
             if (updated.Parameters.Partial != draftSurfDef.Parameters.Partial)
                 userEditedPartial = true;
             if (updated.Parameters.Continuity != draftSurfDef.Parameters.Continuity)
                 _lastContinuity = updated.Parameters.Continuity;
             draftSurfDef = updated;
         }
-        void OnSurfSliderDragging(AlignDefinition updated) => draftSurfDef = updated;
+        void OnSurfSliderDragging(AlignDefinition updated)
+        {
+            userEditedSurfDialog = true;
+            draftSurfDef = updated;
+        }
         void OnSurfRefreshView()
         {
             if (AlignVectorHelper.TryCaptureActiveViewDirection(doc, out Vec3 v))
@@ -91,6 +97,7 @@ public sealed class FreeformAlignCommand : Command
         }
         void OnSurfReset()
         {
+            userEditedSurfDialog = true;
             draftSurfDef = new AlignDefinition();
             userEditedPartial = false;
             surfDialog.SyncFromDefinition(draftSurfDef);
@@ -164,25 +171,35 @@ public sealed class FreeformAlignCommand : Command
 
                     draftCurveDef = new CurveAlignDefinition();
                     CurveAlignEditSession.ApplyUserPreferences(draftCurveDef);
-                    draftCurveDef.ShowControlPolygon = draftSurfDef.ShowControlPolygon;
-                    draftCurveDef.EnableProxyDisplay = draftSurfDef.EnableProxyDisplay;
-                    draftCurveDef.G2Metric = draftSurfDef.G2Metric;
-                    draftCurveDef.DragUpdate = draftSurfDef.DragUpdate;
-                    draftCurveDef.DragSensitivity = draftSurfDef.DragSensitivity;
-                    draftCurveDef.CreateHistory = draftSurfDef.CreateHistory;
-                    draftCurveDef.Parameters = draftCurveDef.Parameters with
+                    if (userEditedSurfDialog)
                     {
-                        Continuity = continuityChosenOnCommandLine ? _lastContinuity : draftSurfDef.Parameters.Continuity,
-                        LockPositionCv = draftSurfDef.Parameters.LockPositionRow,
-                        Blending = draftSurfDef.Parameters.Blending,
-                        ExtraCvs = draftSurfDef.Parameters.ExtraCvRows,
-                        BlendFactor = draftSurfDef.Parameters.BlendFactor,
-                        OppositeEndLock = draftSurfDef.Parameters.OppositeEdgeLock,
-                        ExplicitControl = draftSurfDef.Parameters.ExplicitControl,
-                        ModifyMode = draftSurfDef.Parameters.ModifyMode,
-                        ContinuityCheck = draftSurfDef.Parameters.ContinuityCheck,
-                        MakeNonRational = draftSurfDef.Parameters.MakeNonRational
-                    };
+                        draftCurveDef.ShowControlPolygon = draftSurfDef.ShowControlPolygon;
+                        draftCurveDef.EnableProxyDisplay = draftSurfDef.EnableProxyDisplay;
+                        draftCurveDef.G2Metric = draftSurfDef.G2Metric;
+                        draftCurveDef.DragUpdate = draftSurfDef.DragUpdate;
+                        draftCurveDef.DragSensitivity = draftSurfDef.DragSensitivity;
+                        draftCurveDef.CreateHistory = draftSurfDef.CreateHistory;
+                        draftCurveDef.Parameters = draftCurveDef.Parameters with
+                        {
+                            Continuity = continuityChosenOnCommandLine ? _lastContinuity : draftSurfDef.Parameters.Continuity,
+                            LockPositionCv = draftSurfDef.Parameters.LockPositionRow,
+                            Blending = draftSurfDef.Parameters.Blending,
+                            ExtraCvs = draftSurfDef.Parameters.ExtraCvRows,
+                            BlendFactor = draftSurfDef.Parameters.BlendFactor,
+                            OppositeEndLock = draftSurfDef.Parameters.OppositeEdgeLock,
+                            ExplicitControl = draftSurfDef.Parameters.ExplicitControl,
+                            ModifyMode = draftSurfDef.Parameters.ModifyMode,
+                            ContinuityCheck = draftSurfDef.Parameters.ContinuityCheck,
+                            MakeNonRational = draftSurfDef.Parameters.MakeNonRational
+                        };
+                    }
+                    else if (continuityChosenOnCommandLine)
+                    {
+                        draftCurveDef.Parameters = draftCurveDef.Parameters with
+                        {
+                            Continuity = _lastContinuity
+                        };
+                    }
 
                     curveDialog = new FreeformCurveAlignDialog(draftCurveDef, isEditMode: false);
                     curveDialog.SetPreSelectionMode(true, "Step 2/2: Select master curve, edge, surface, or Isoparm");
