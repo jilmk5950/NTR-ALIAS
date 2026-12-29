@@ -10,6 +10,7 @@ Alias-style **Class-A surfacing and curve modeling plugin for Rhino 9** (`.NET 8
 ![Commands](https://img.shields.io/badge/Commands-15%20Toolsets%20%C2%B7%2025%20Commands-0EA5E9?style=flat-square)
 ![Tests](https://img.shields.io/badge/Tests-xUnit-10B981?style=flat-square)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](./LICENSE)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Alipay-FFDD00?style=flat-square&logo=buy-me-a-coffee&logoColor=000000)](#sponsor)
 
 ---
 
@@ -142,6 +143,15 @@ Contributions are welcome! Please read the contributing guide before opening an 
 
 - [CONTRIBUTING.md](./CONTRIBUTING.md) (English)
 - [CONTRIBUTING.zh-CN.md](./CONTRIBUTING.zh-CN.md) (简体中文)
+
+<a id="sponsor"></a>
+## Sponsor / Buy Me a Coffee
+
+If **NTR Alias** helps your Rhino 9 surfacing workflow and you'd like to support ongoing development, feel free to buy me a coffee via **Alipay**:
+
+<p align="left">
+  <img src="./docs/assets/alipay-sponsor.jpg" alt="Alipay Sponsor QR Code" width="220" />
+</p>
 
 ## License
 

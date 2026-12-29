@@ -10,6 +10,7 @@
 ![Commands](https://img.shields.io/badge/Commands-15%20Toolsets%20%C2%B7%2025%20Commands-0EA5E9?style=flat-square)
 ![Tests](https://img.shields.io/badge/Tests-xUnit-10B981?style=flat-square)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](./LICENSE)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-%E6%94%AF%E4%BB%98%E5%AE%9D-FFDD00?style=flat-square&logo=buy-me-a-coffee&logoColor=000000)](#sponsor)
 
 ---
 
@@ -142,6 +143,15 @@ pwsh -File tools/Update-Workbench.ps1
 
 - [CONTRIBUTING.zh-CN.md](./CONTRIBUTING.zh-CN.md)（简体中文）
 - [CONTRIBUTING.md](./CONTRIBUTING.md)（English）
+
+<a id="sponsor"></a>
+## 赞助支持 / Buy Me a Coffee
+
+如果 **NTR Alias** 对你的 Rhino 9 曲面建模工作流有所帮助，欢迎通过 **支付宝** 请作者喝杯咖啡，支持项目持续迭代：
+
+<p align="left">
+  <img src="./docs/assets/alipay-sponsor.jpg" alt="支付宝赞助二维码" width="220" />
+</p>
 
 ## 开源协议
 
