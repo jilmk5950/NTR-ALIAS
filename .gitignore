@@ -19,3 +19,11 @@ TestResults/
 
 # Generated local workbench (auto-updated by .githooks)
 docs/workbench.html
+
+# Local test assets & videos
+video/
+test 3dm/
+*.igs
+
+# Local agent memory
+.agents/project-memory/
