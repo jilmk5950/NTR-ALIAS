@@ -1,0 +1,51 @@
+name: "Feature Request / 需求建议"
+description: "Suggest a new Class-A surfacing tool, Alias parity feature, or workflow improvement / 提出新的 A 级曲面工具、Alias 对标功能或交互改进建议"
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea for **NTR Alias**? Share your workflow or Alias parity suggestion below!
+        You can also reach out via email at [zxxchow@gmail.com](mailto:zxxchow@gmail.com).
+
+        欢迎提出新功能或工作流改进建议！也可以直接发送邮件至 [zxxchow@gmail.com](mailto:zxxchow@gmail.com)。
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Related Area / 涉及模块
+      description: Which area does this request belong to? / 该建议属于哪个模块？
+      options:
+        - "Surface Creation (Blend / Fillet / Square / Rail / Draft)"
+        - "Surface Edit & Align (Align / Symmetry / Extend / Planarize / Trim Convert)"
+        - "Curve Tools (Curve Blend / Curve Fillet / Planarize / Stretch)"
+        - "New Command / Alias Parity Tool"
+        - "UI / Viewport Handles / Toolbar / History"
+        - "Documentation / Other"
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use Case / Problem to Solve / 使用场景与痛点
+      description: Describe the modeling workflow or limitation you want to address / 请描述当前建模流程中遇到的问题或需求背景
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Behavior / 期望效果与参数设计
+      description: Describe the desired interaction, controls, options, or output geometry / 请描述期望的交互方式、参数选项或输出曲面/曲线特征
+    validations:
+      required: true
+
+  - type: textarea
+    id: alias-ref
+    attributes:
+      label: Alias Reference or Examples / Alias 参考或示例截图（可选）
+      description: Attach screenshots, videos, or links to Alias / Class-A references if available / 如有对应的 Alias 工具参考或示例图片可在此补充
+    validations:
+      required: false

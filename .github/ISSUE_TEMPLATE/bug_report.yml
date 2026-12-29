@@ -1,0 +1,79 @@
+name: "Bug Report / Bug 反馈"
+description: "Report a surfacing, curve, continuity, UI, or crash issue in NTR Alias / 反馈曲面、曲线、连续性、界面或崩溃问题"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve **NTR Alias**! Providing screenshots or a minimal `.3dm` reproduction file helps diagnose geometry issues much faster.
+        If your test model is confidential, please email it to [zxxchow@gmail.com](mailto:zxxchow@gmail.com).
+
+        感谢反馈！附带截图或最小可复现 `.3dm` 模型有助于快速定位几何与交互问题；不便公开的模型可发送至 [zxxchow@gmail.com](mailto:zxxchow@gmail.com)。
+
+  - type: dropdown
+    id: command
+    attributes:
+      label: Command / 涉及命令
+      description: Select the affected command or component / 请选择出问题的命令或模块
+      options:
+        - FreeformBlend
+        - FreeformFillet
+        - FreeformSquare
+        - FreeformRail
+        - FreeformDraft
+        - FreeformAlign
+        - FreeformSymmetryAlign
+        - FreeformSymmetricModeling
+        - FreeformExtend
+        - FreeformPlanarizeHull
+        - FreeformTrimConvert
+        - FreeformCurveBlend
+        - FreeformCurveFillet
+        - FreeformCurvePlanarize
+        - FreeformCurveStretch
+        - Toolbar / Plugin Loading
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: rhino-version
+    attributes:
+      label: Rhino 9 Version & OS / Rhino 9 版本与系统
+      description: Check via Help > About Rhinoceros / 可在“帮助 > 关于 Rhinoceros”中查看
+      placeholder: "e.g. Rhino 9 WIP (9.0.26300.9401) / Windows 11"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug Description / 问题描述
+      description: Clearly describe expected vs. actual behavior / 请描述预期结果与实际表现
+      placeholder: |
+        Expected / 预期结果:
+        Actual / 实际结果:
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce & Parameters / 复现步骤与关键参数
+      description: Include continuity (G0–G3), degree/spans, Flow Control, or other relevant options / 请尽量附上连续性、阶数/跨数、Flow Control 等关键参数
+      placeholder: |
+        1. Run command / 运行命令...
+        2. Select objects / 拾取对象...
+        3. Set parameters / 设置参数...
+        4. Observe error / 观察异常现象...
+    validations:
+      required: true
+
+  - type: textarea
+    id: attachments
+    attributes:
+      label: Screenshots, Video, or .3dm File / 截图、录屏或测试模型
+      description: Drag and drop screenshots or a zipped minimal .3dm file here (or send confidential files to zxxchow@gmail.com) / 可直接拖拽图片或压缩后的 .3dm 文件
+    validations:
+      required: false

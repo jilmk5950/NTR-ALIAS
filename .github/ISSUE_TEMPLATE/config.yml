@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Contributing Guide / 贡献指南
+    url: https://github.com/jilmk5950/NTR-ALIAS/blob/main/CONTRIBUTING.md
+    about: Read how to report bugs, build the plugin, and submit pull requests / 查看反馈规范、构建方法与提交流程
