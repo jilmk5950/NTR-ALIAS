@@ -4,9 +4,9 @@
 .DESCRIPTION
     Builds a deterministic RhinoUI v5.0 XML toolbar container with:
     - 1 Toolbar Group + 1 Toolbar ("NTR Alias")
-    - 13 buttons organized by workflow (Surface Creation -> Surface Edit & Align -> Curve Tools)
-    - 22 bilingual (English + Simplified Chinese) macros (9 buttons map Query Edit to Right-Click)
-    - 13 embedded Light/Dark SVG icon entries
+    - 15 buttons organized by workflow (Surface Creation -> Surface Edit & Align -> Curve Tools)
+    - 25 bilingual (English + Simplified Chinese) macros (10 buttons map Query Edit to Right-Click)
+    - 15 embedded Light/Dark SVG icon entries
 #>
 [CmdletBinding()]
 param(
@@ -115,6 +115,14 @@ $buttons = @(
         ShortText     = "PlanHull"
         LeftCommand   = "FreeformPlanarizeHull"
         LeftTooltip   = "Planarize Hull (控制点行平面化)"
+        RightCommand  = $null
+        RightTooltip  = $null
+    },
+    @{
+        Icon          = "FreeformTrimConvert"
+        ShortText     = "TrimConv"
+        LeftCommand   = "FreeformTrimConvert"
+        LeftTooltip   = "Trim Convert (修剪面转换)"
         RightCommand  = $null
         RightTooltip  = $null
     },
