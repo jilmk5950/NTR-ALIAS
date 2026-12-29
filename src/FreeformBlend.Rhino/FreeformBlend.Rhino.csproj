@@ -8,7 +8,7 @@
     <Product>NTR Alias</Product>
     <Company>NTR Alias</Company>
     <Description>NTR Alias — Alias-style Class-A surfacing and curve modeling plugin for Rhino 9.</Description>
-    <Version>0.1.0</Version>
+    <Version>0.1.1</Version>
     <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
   </PropertyGroup>
 
