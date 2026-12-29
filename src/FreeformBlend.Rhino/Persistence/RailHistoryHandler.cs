@@ -66,38 +66,46 @@ public sealed class RailHistoryHandler : IFeatureHistoryHandler
         if (def.OwnerObjectId != Guid.Empty && childObj.Id != def.OwnerObjectId)
             return false;
 
-        if (!RailSolveService.TrySolve(doc, def, out var output, out _) || output is null)
-            return false;
-
-        using (output)
+        RailSampledInputCache? noCache = null;
+        try
         {
-            Guid railId = childObj.Id;
-            var preservedModes = childObj.GetActiveVisualAnalysisModes();
-            using var attrs = childObj.Attributes.Duplicate();
-            def.WriteToAttributes(attrs);
-
-            bool preparedCopy = BlendHistoryManager.PrepareObjectForManagedReplace(
-                childObj, keepNativeHistory: def.UsesNativeHistory);
-
-            using var objRef = new ObjRef(doc, railId);
-            if (!doc.Objects.Replace(objRef, output.Brep))
-            {
-                BlendHistoryManager.RevertPreparedReplace(childObj, preparedCopy);
+            if (!RailSolveService.TrySolve(doc, def, out var output, out _, ref noCache, isHistoryReplay: true) || output is null)
                 return false;
-            }
 
-            var replaced = doc.Objects.FindId(railId);
-            if (replaced is not null)
+            using (output)
             {
-                doc.Objects.ModifyAttributes(replaced, attrs, quiet: true);
-                using var history = def.UsesNativeHistory ? BuildRailHistoryRecord(doc, def) : null;
-                BlendHistoryManager.FinalizeManagedReplaceHistory(replaced, history);
+                Guid railId = childObj.Id;
+                var preservedModes = childObj.GetActiveVisualAnalysisModes();
+                using var attrs = childObj.Attributes.Duplicate();
+                def.WriteToAttributes(attrs);
 
-                if (preservedModes is { Length: > 0 })
-                    LivePreviewObjectHelper.ApplyAnalysisModes(doc, railId, preservedModes);
+                bool preparedCopy = BlendHistoryManager.PrepareObjectForManagedReplace(
+                    childObj, keepNativeHistory: def.UsesNativeHistory);
+
+                using var objRef = new ObjRef(doc, railId);
+                if (!doc.Objects.Replace(objRef, output.Brep))
+                {
+                    BlendHistoryManager.RevertPreparedReplace(childObj, preparedCopy);
+                    return false;
+                }
+
+                var replaced = doc.Objects.FindId(railId);
+                if (replaced is not null)
+                {
+                    doc.Objects.ModifyAttributes(replaced, attrs, quiet: true);
+                    using var history = def.UsesNativeHistory ? BuildRailHistoryRecord(doc, def) : null;
+                    BlendHistoryManager.FinalizeManagedReplaceHistory(replaced, history);
+
+                    if (preservedModes is { Length: > 0 })
+                        LivePreviewObjectHelper.ApplyAnalysisModes(doc, railId, preservedModes);
+                }
+
+                return true;
             }
-
-            return true;
+        }
+        finally
+        {
+            noCache?.Dispose();
         }
     }
 
@@ -156,18 +164,26 @@ public sealed class RailHistoryHandler : IFeatureHistoryHandler
         if (def.OwnerObjectId != Guid.Empty && existing.Id != def.OwnerObjectId)
             return false;
 
-        if (!RailSolveService.TrySolve(replay.Document, def, out var output, out _) || output is null)
-            return false;
-
-        using (output)
+        RailSampledInputCache? noCache = null;
+        try
         {
-            using var attrs = existing.Attributes.Duplicate();
-            def.WriteToAttributes(attrs);
-            if (!result.UpdateToBrep(output.Brep, attrs))
+            if (!RailSolveService.TrySolve(replay.Document, def, out var output, out _, ref noCache, isHistoryReplay: true) || output is null)
                 return false;
 
-            BlendHistoryManager.MarkReplayedByRhino(replay.Document.RuntimeSerialNumber, existing.Id);
-            return true;
+            using (output)
+            {
+                using var attrs = existing.Attributes.Duplicate();
+                def.WriteToAttributes(attrs);
+                if (!result.UpdateToBrep(output.Brep, attrs))
+                    return false;
+
+                BlendHistoryManager.MarkReplayedByRhino(replay.Document.RuntimeSerialNumber, existing.Id);
+                return true;
+            }
+        }
+        finally
+        {
+            noCache?.Dispose();
         }
     }
 }

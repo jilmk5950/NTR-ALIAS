@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using FreeformBlend.Core.Align;
+using FreeformBlend.Core.Analysis;
 using FreeformBlend.Core.Math;
 using FreeformBlend.Core.Models;
 using FreeformBlend.Core.Rail;
@@ -36,6 +37,10 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
     private AlignContinuityCheckType _combCacheCheck;
     private G2MetricMode _combCacheG2Metric;
     private double _combCachePosTol;
+    private RailEdgeContinuity _combCacheCont0;
+    private RailEdgeContinuity _combCacheCont1;
+    private RailEdgeContinuity _combCacheCont2;
+    private RailEdgeContinuity _combCacheCont3;
     private bool _combCacheValid;
     private bool _disposed;
 
@@ -48,6 +53,12 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
 
     /// <summary>0-based hovered boundary slot index (0=Gen1..3=Rail2), or -1 when none.</summary>
     public int HoveredSlotIndex { get; set; } = -1;
+
+    /// <summary>0-based hovered corner Warning Arrow index, or -1 when none.</summary>
+    public int HoveredWarningIndex { get; set; } = -1;
+
+    /// <summary>0-based corner Warning Arrow index currently showing an expanded gap bubble, or -1.</summary>
+    public int InspectedWarningIndex { get; set; } = -1;
 
     public RailDisplayConduit()
     {
@@ -87,44 +98,80 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
     }
 
     /// <summary>
-    /// Hit-tests Alias-style corner Warning Arrows in screen space (used for right-click deviation inspection).
+    /// Computes shared 3D/2D geometry for a corner Warning Arrow so rendering and hit-testing always match.
+    /// </summary>
+    private static bool TryGetWarningArrowGeometry(
+        RhinoViewport viewport,
+        RailCornerWarning warning,
+        double refLen,
+        out Point3d tip3d,
+        out Point3d tail3d,
+        out Point2d sTip,
+        out Point2d sTail)
+    {
+        tip3d = warning.Position;
+        tail3d = Point3d.Unset;
+        sTip = Point2d.Unset;
+        sTail = Point2d.Unset;
+
+        if (!tip3d.IsValid || !ConduitPrimitives.IsPointInFrontOfNearPlane(viewport, tip3d))
+            return false;
+
+        double worldPerPx = ConduitPrimitives.EstimateWorldUnitsPerPixel(viewport, tip3d, refLen);
+        Vector3d up = viewport.CameraUp;
+        if (!up.Unitize())
+            up = Vector3d.ZAxis;
+
+        tail3d = tip3d + up * (worldPerPx * 24.0);
+        sTip = viewport.WorldToClient(tip3d);
+        sTail = viewport.WorldToClient(tail3d);
+        return sTip.IsValid && sTail.IsValid;
+    }
+
+    /// <summary>
+    /// Hit-tests Alias-style corner Warning Arrows in screen space (checks both the "!" badge at the tail
+    /// and the full 2D arrow shaft segment so right-clicking anywhere on the indicator reliably inspects gap).
     /// </summary>
     public bool TryHitTestWarningArrow(
         RhinoViewport viewport,
         double screenX,
         double screenY,
+        out int warningIndex,
         out RailCornerWarning warning)
     {
+        warningIndex = -1;
         warning = default;
         if (Output?.ResolvedTopology?.CornerWarnings is not { Length: > 0 } warnings)
             return false;
 
-        const double hitRadiusPx = 14.0;
-        double bestDistSq = hitRadiusPx * hitRadiusPx;
-        bool hit = false;
+        double refLen = EstimateReferenceLength(Output);
+        const double badgeRadiusPx = 18.0;
+        const double shaftRadiusPx = 14.0;
+        double bestDist = double.MaxValue;
 
         for (int i = 0; i < warnings.Length; i++)
         {
-            Point3d pt = warnings[i].Position;
-            if (!pt.IsValid || !ConduitPrimitives.IsPointInFrontOfNearPlane(viewport, pt))
+            if (!TryGetWarningArrowGeometry(viewport, warnings[i], refLen, out _, out _, out Point2d sTip, out Point2d sTail))
                 continue;
 
-            Point2d sPt = viewport.WorldToClient(pt);
-            if (!sPt.IsValid)
+            double badgeDist = MouseDragPrimitives.Dist2D(screenX - sTail.X, screenY - sTail.Y);
+            double shaftDist = MouseDragPrimitives.DistanceToSegment2D(screenX, screenY, sTip.X, sTip.Y, sTail.X, sTail.Y);
+
+            bool hitBadge = badgeDist <= badgeRadiusPx;
+            bool hitShaft = shaftDist <= shaftRadiusPx;
+            if (!hitBadge && !hitShaft)
                 continue;
 
-            double dx = sPt.X - screenX;
-            double dy = sPt.Y - screenY;
-            double dSq = dx * dx + dy * dy;
-            if (dSq <= bestDistSq)
+            double scoreDist = hitBadge ? badgeDist : shaftDist;
+            if (scoreDist < bestDist)
             {
-                bestDistSq = dSq;
+                bestDist = scoreDist;
+                warningIndex = i;
                 warning = warnings[i];
-                hit = true;
             }
         }
 
-        return hit;
+        return warningIndex >= 0;
     }
 
     private bool TryComputeBoundaryPillLayout(
@@ -155,11 +202,16 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
             return false;
 
         bool hasSurface = output.BoundaryHasSurface[slotIndex];
-        var reqCont = def.Parameters.GetBoundary(slotIndex).Continuity;
-        var effCont = RailParameters.ResolveEffectiveContinuity(reqCont, isActive: true, hasSurface);
+        var effCont = ResolveEffectiveSlotContinuity(output, def, slotIndex, hasSurface);
         var metrics = output.SolveResult.GetBoundaryMetrics(slotIndex);
 
-        passed = EvaluateBoundaryPass(effCont, hasSurface, metrics, def.G2Metric, ModelAbsoluteTolerance);
+        passed = EvaluateBoundaryPassForCheck(
+            def.Parameters.ContinuityCheck,
+            effCont,
+            hasSurface,
+            metrics,
+            def.G2Metric,
+            ModelAbsoluteTolerance);
         labelText = FormatBoundaryPillLabel(slotIndex, effCont, passed);
 
         Point3d centroid = output.ResolvedTopology.Centroid;
@@ -197,6 +249,109 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
             height: height);
     }
 
+    public static RailEdgeContinuity ResolveEffectiveSlotContinuity(
+        RailSolveOutput? output,
+        RailDefinition def,
+        int slotIndex,
+        bool hasSurface)
+    {
+        if (output?.SolveResult?.EffectiveContinuities is { Length: >= 4 } effArr)
+            return effArr[slotIndex];
+
+        var reqCont = def.Parameters.GetBoundary(slotIndex).Continuity;
+        return RailParameters.ResolveEffectiveContinuity(reqCont, def.Parameters.IsBoundaryActive(slotIndex), hasSurface);
+    }
+
+    /// <summary>
+    /// Shared single-source-of-truth check order resolver used by both Deviation Comb rendering
+    /// and the Control Window diagnostic badges. In ToolDefined mode, if a higher target order passes
+    /// while a lower order fails (e.g. planar G2=0.000 but G1/G0 out of tolerance), falls back to the
+    /// highest failing order so a failing boundary never draws an all-green comb.
+    /// </summary>
+    public static void ResolveCheckOrderForDisplay(
+        AlignContinuityCheckType checkType,
+        RailEdgeContinuity effectiveCont,
+        bool hasSurface,
+        BoundaryContinuityMetrics metrics,
+        G2MetricMode g2Metric,
+        double modelAbsoluteTolerance,
+        out int displayOrder,
+        out bool shouldEvaluate)
+    {
+        shouldEvaluate = true;
+        switch (checkType)
+        {
+            case AlignContinuityCheckType.G0:
+                displayOrder = 0;
+                return;
+            case AlignContinuityCheckType.G1:
+                displayOrder = hasSurface ? 1 : 0;
+                return;
+            case AlignContinuityCheckType.G2:
+            case AlignContinuityCheckType.G3:
+                displayOrder = hasSurface ? 2 : 0;
+                return;
+            default:
+                if (effectiveCont == RailEdgeContinuity.Free)
+                {
+                    displayOrder = 0;
+                    shouldEvaluate = false;
+                    return;
+                }
+
+                double g0Tol = System.Math.Max(modelAbsoluteTolerance, 1e-6);
+                bool g0Ok = metrics.MaxPositionError <= g0Tol;
+                bool g1Ok = !hasSurface || effectiveCont < RailEdgeContinuity.G1 || metrics.MaxTangentAngleDeg <= 0.1;
+                bool g2Ok = !hasSurface || effectiveCont < RailEdgeContinuity.G2 || IsG2WithinTolerance(metrics, g2Metric);
+
+                int targetOrder = effectiveCont switch
+                {
+                    RailEdgeContinuity.G0 => 0,
+                    RailEdgeContinuity.G1 => hasSurface ? 1 : 0,
+                    RailEdgeContinuity.G2 => hasSurface ? 2 : 0,
+                    _ => 0
+                };
+
+                if (targetOrder == 2 && g2Ok && !g1Ok)
+                    displayOrder = 1;
+                else if (targetOrder >= 1 && g1Ok && !g0Ok)
+                    displayOrder = 0;
+                else
+                    displayOrder = targetOrder;
+                return;
+        }
+    }
+
+    public static bool EvaluateBoundaryPassForCheck(
+        AlignContinuityCheckType checkType,
+        RailEdgeContinuity effectiveContinuity,
+        bool hasSurface,
+        BoundaryContinuityMetrics metrics,
+        G2MetricMode g2Metric,
+        double modelAbsoluteTolerance)
+    {
+        double g0Tol = System.Math.Max(modelAbsoluteTolerance, 1e-6);
+        switch (checkType)
+        {
+            case AlignContinuityCheckType.G0:
+                return metrics.MaxPositionError <= g0Tol;
+            case AlignContinuityCheckType.G1:
+                return metrics.MaxPositionError <= g0Tol && (!hasSurface || metrics.MaxTangentAngleDeg <= 0.1);
+            case AlignContinuityCheckType.G2:
+            case AlignContinuityCheckType.G3:
+                return metrics.MaxPositionError <= g0Tol
+                    && (!hasSurface || (metrics.MaxTangentAngleDeg <= 0.1 && IsG2WithinTolerance(metrics, g2Metric)));
+            default:
+                return EvaluateBoundaryPass(effectiveContinuity, hasSurface, metrics, g2Metric, modelAbsoluteTolerance);
+        }
+    }
+
+    public static bool IsG2WithinTolerance(BoundaryContinuityMetrics metrics, G2MetricMode g2Metric) =>
+        metrics.MaxCurvatureAbsoluteError <= 1e-5
+        || (g2Metric == G2MetricMode.AliasNormalized
+            ? metrics.MaxCurvatureAliasError <= 0.05
+            : metrics.MaxCurvatureRelativeError <= 0.02);
+
     public static bool EvaluateBoundaryPass(
         RailEdgeContinuity effectiveContinuity,
         bool hasSurface,
@@ -219,11 +374,7 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
 
         if (effectiveContinuity >= RailEdgeContinuity.G2 && hasSurface)
         {
-            bool g2Ok = metrics.MaxCurvatureAbsoluteError <= 1e-5 ||
-                        (g2Metric == G2MetricMode.AliasNormalized
-                            ? metrics.MaxCurvatureAliasError <= 0.05
-                            : metrics.MaxCurvatureRelativeError <= 0.02);
-            if (!g2Ok)
+            if (!IsG2WithinTolerance(metrics, g2Metric))
                 return false;
         }
 
@@ -403,20 +554,32 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
         if (output.ResolvedTopology?.CornerWarnings is { Length: > 0 } warnings)
         {
             double refLen = EstimateReferenceLength(output);
-            Color warnCol = Color.FromArgb(245, 185, 35);
+            Color baseWarnCol = Color.FromArgb(245, 185, 35);
+            Color hoverWarnCol = Color.FromArgb(255, 232, 95);
             for (int i = 0; i < warnings.Length; i++)
             {
-                Point3d pt = warnings[i].Position;
-                if (!pt.IsValid || !ConduitPrimitives.IsPointInFrontOfNearPlane(display.Viewport, pt))
+                if (!TryGetWarningArrowGeometry(
+                        display.Viewport,
+                        warnings[i],
+                        refLen,
+                        out Point3d tip3d,
+                        out Point3d tail3d,
+                        out _,
+                        out _))
+                {
                     continue;
+                }
 
-                double worldPerPx = ConduitPrimitives.EstimateWorldUnitsPerPixel(display.Viewport, pt, refLen);
-                Vector3d up = display.Viewport.CameraUp;
-                if (!up.Unitize())
-                    up = Vector3d.ZAxis;
-                Point3d tail = pt + up * (worldPerPx * 24.0);
-                display.DrawArrow(new Line(tail, pt), warnCol, screenSize: 12.0, relativeSize: 0.0);
-                display.DrawDot(tail, "!", warnCol, Color.Black);
+                bool hovered = HoveredWarningIndex == i;
+                bool inspected = InspectedWarningIndex == i;
+                Color warnCol = (hovered || inspected) ? hoverWarnCol : baseWarnCol;
+                double arrowSize = (hovered || inspected) ? 14.0 : 12.0;
+
+                display.DrawArrow(new Line(tail3d, tip3d), warnCol, screenSize: arrowSize, relativeSize: 0.0);
+                string dotText = inspected
+                    ? $"{warnings[i].Label}: {warnings[i].Gap:F5}"
+                    : "!";
+                display.DrawDot(tail3d, dotText, warnCol, Color.Black);
             }
         }
 
@@ -460,11 +623,19 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
         double posTol = System.Math.Max(ModelAbsoluteTolerance, 1e-6);
         var check = def.Parameters.ContinuityCheck;
         var g2Metric = def.G2Metric;
+        var c0 = ResolveEffectiveSlotContinuity(output, def, 0, output.BoundaryHasSurface[0]);
+        var c1 = ResolveEffectiveSlotContinuity(output, def, 1, output.BoundaryHasSurface[1]);
+        var c2 = ResolveEffectiveSlotContinuity(output, def, 2, output.BoundaryHasSurface[2]);
+        var c3 = ResolveEffectiveSlotContinuity(output, def, 3, output.BoundaryHasSurface[3]);
 
         if (_combCacheValid &&
             ReferenceEquals(_combCacheOutput, output) &&
             _combCacheCheck == check &&
             _combCacheG2Metric == g2Metric &&
+            _combCacheCont0 == c0 &&
+            _combCacheCont1 == c1 &&
+            _combCacheCont2 == c2 &&
+            _combCacheCont3 == c3 &&
             System.Math.Abs(_combCachePosTol - posTol) <= 1e-12)
         {
             return;
@@ -474,6 +645,10 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
         _combCacheCheck = check;
         _combCacheG2Metric = g2Metric;
         _combCachePosTol = posTol;
+        _combCacheCont0 = c0;
+        _combCacheCont1 = c1;
+        _combCacheCont2 = c2;
+        _combCacheCont3 = c3;
         _combCacheValid = true;
 
         var surface = output.SolveResult.Surface;
@@ -500,8 +675,8 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
             }
 
             bool hasSurface = output.BoundaryHasSurface[i];
-            var reqCont = def.Parameters.GetBoundary(i).Continuity;
-            var effCont = RailParameters.ResolveEffectiveContinuity(reqCont, isActive: true, hasSurface);
+            var effCont = ResolveEffectiveSlotContinuity(output, def, i, hasSurface);
+            var metrics = output.SolveResult.GetBoundaryMetrics(i);
 
             _cachedCombs[i] = BuildBoundaryCombStations(
                 surface,
@@ -509,6 +684,7 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
                 boundary.Samples,
                 effCont,
                 hasSurface,
+                metrics,
                 check,
                 g2Metric,
                 posTol);
@@ -521,6 +697,7 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
         EdgeSample[] samples,
         RailEdgeContinuity effCont,
         bool hasSurface,
+        BoundaryContinuityMetrics metrics,
         AlignContinuityCheckType checkType,
         G2MetricMode g2Metric,
         double posTol)
@@ -528,31 +705,11 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
         if (samples.Length == 0)
             return Array.Empty<DeviationCombStation>();
 
-        int targetOrder;
-        switch (checkType)
-        {
-            case AlignContinuityCheckType.G0:
-                targetOrder = 0;
-                break;
-            case AlignContinuityCheckType.G1:
-                targetOrder = hasSurface ? 1 : 0;
-                break;
-            case AlignContinuityCheckType.G2:
-            case AlignContinuityCheckType.G3:
-                targetOrder = hasSurface ? 2 : 0;
-                break;
-            default:
-                if (effCont == RailEdgeContinuity.Free)
-                    return Array.Empty<DeviationCombStation>();
-                targetOrder = effCont switch
-                {
-                    RailEdgeContinuity.G0 => 0,
-                    RailEdgeContinuity.G1 => hasSurface ? 1 : 0,
-                    RailEdgeContinuity.G2 => hasSurface ? 2 : 0,
-                    _ => 0
-                };
-                break;
-        }
+        ResolveCheckOrderForDisplay(
+            checkType, effCont, hasSurface, metrics, g2Metric, posTol,
+            out int targetOrder, out bool shouldEvaluate);
+        if (!shouldEvaluate)
+            return Array.Empty<DeviationCombStation>();
 
         var canonical = AlignCanonicalizer.ToCanonical(surface, side, out _);
         var stations = new DeviationCombStation[samples.Length];
@@ -648,24 +805,16 @@ public sealed class RailDisplayConduit : DisplayConduit, IDisposable
 
         double blendKappaN = Vec3.Dot(svv, sample.SurfaceNormal) / svLenSq;
         double parentKappaN = sample.NormalCurvatureAlong(tanDir);
-        double absErr = System.Math.Abs(blendKappaN - parentKappaN);
-
-        if (absErr <= 1e-5)
-        {
-            value = 0.0;
-            return;
-        }
+        ContinuityAnalyzer.ComputeCurvatureErrors(blendKappaN, parentKappaN, out _, out double aliasErr, out double relErr);
 
         if (g2Metric == G2MetricMode.AliasNormalized)
         {
-            double sumMag = System.Math.Abs(blendKappaN) + System.Math.Abs(parentKappaN);
-            value = sumMag > 1e-6 ? System.Math.Clamp(absErr / sumMag, 0.0, 1.0) : 0.0;
+            value = aliasErr;
             peakLabel = $"{value:F3}";
         }
         else
         {
-            double denom = System.Math.Max(System.Math.Abs(parentKappaN), 1e-4);
-            value = absErr / denom;
+            value = relErr;
             peakLabel = $"{value * 100.0:F1}%";
         }
     }

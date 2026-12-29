@@ -25,8 +25,9 @@ public static class RailSolver
     public const int MaxExplicitSpans = 32;
     public const int MaxAutoNewSpansLimit = 20;
     private const int MaxAutoInitialSpans = 12;
-    private const int MaxAutoTotalCvs = 225;
+    private const int MaxAutoTotalCvs = 121;
     private const int MaxGaussNewtonIterations = 8;
+    private const int MaxAutoProbeGaussNewtonIterations = 5;
 
     private const double FlatCurvatureAbsoluteTolerance = 1.0e-5;
     private const double BoundaryAttachThreshold = 0.02;
@@ -40,6 +41,7 @@ public static class RailSolver
     private const double WeightTangentLateral = 6.0;
     private const double WeightRelativeBend = 4.0;
     private const double WeightSweepAnchor = 0.65;
+    private const double WeightSweepAnchorFreeOpposing = 0.06;
     private const double WeightTwistRatio = 0.5;
     private const double WeightAntiRungeD3 = 1.5;
     private const double GaussNewtonDamping = 0.55;
@@ -135,6 +137,15 @@ public static class RailSolver
         if (parameters.IsMonoRail && !parameters.HasGen2 && System.Math.Abs(parameters.RotateXformDeg) > 1e-3)
             minUDeg = System.Math.Max(minUDeg, 3);
 
+        // Ensure Gen. Blend Value uses at least cubic U degree so skewed cubic blend weights fit with zero overshoot.
+        if (parameters.HasGen2 && System.Math.Abs(parameters.GenBlendValue - 0.5) > 1e-6)
+            minUDeg = System.Math.Max(minUDeg, 3);
+
+        bool alignMonoToRailSurface = parameters.IsMonoRail
+            && parameters.MonoSweepMode == MonoRailSweepMode.Natural
+            && effCont[2] >= RailEdgeContinuity.G1
+            && hasSurface[2];
+
         if (parameters.ExplicitControl)
         {
             int uSpans = System.Math.Clamp(parameters.USpans, 1, MaxExplicitSpans);
@@ -154,11 +165,13 @@ public static class RailSolver
                 input, slots, effCont, parameters,
                 uDeg, BSplineBasis.CreateClampedUniformKnots(uDeg, uSpans),
                 vDeg, BSplineBasis.CreateClampedUniformKnots(vDeg, vSpans),
+                alignMonoToRailSurface, sweepCache: null,
+                maxGnIter: MaxGaussNewtonIterations,
                 warnings);
         }
 
         return SolveAutoRefined(
-            input, slots, effCont, parameters, minUDeg, minVDeg, positionTolerance, warnings);
+            input, slots, effCont, parameters, minUDeg, minVDeg, positionTolerance, alignMonoToRailSurface, warnings);
     }
 
     private static RailSolveResult SolveAutoRefined(
@@ -169,6 +182,7 @@ public static class RailSolver
         int minUDeg,
         int minVDeg,
         double positionTolerance,
+        bool alignMonoToRailSurface,
         List<string> warnings)
     {
         bool uRebuilt = (effCont[2] != RailEdgeContinuity.Free && parameters.Rail1.Rebuild)
@@ -190,8 +204,12 @@ public static class RailSolver
         double[] curUKnots = BSplineBasis.CreateClampedUniformKnots(baseUDeg, baseUSpans);
         double[] curVKnots = BSplineBasis.CreateClampedUniformKnots(baseVDeg, baseVSpans);
 
+        // Build the dense kinematic sweep grid once and share it across all Auto refinement iterations.
+        var sweepCache = RailSweepBuilder.BuildSweepGrid(input, parameters, alignMonoToRailSurface, gridU: 49, gridV: 49);
+
         var best = SolveFixedKnots(
-            input, slots, effCont, parameters, baseUDeg, curUKnots, baseVDeg, curVKnots, warnings);
+            input, slots, effCont, parameters, baseUDeg, curUKnots, baseVDeg, curVKnots,
+            alignMonoToRailSurface, sweepCache, maxGnIter: MaxAutoProbeGaussNewtonIterations, warnings);
         if (!best.Success || best.Surface == null)
             return best;
 
@@ -203,6 +221,7 @@ public static class RailSolver
         int maxNew = System.Math.Clamp(parameters.MaxNewSpans, 0, MaxAutoNewSpansLimit);
         int uInserted = 0;
         int vInserted = 0;
+        int stagnantCount = 0;
         var curResult = best;
 
         while (bestScore > 1.0)
@@ -271,7 +290,8 @@ public static class RailSolver
             }
 
             var cand = SolveFixedKnots(
-                input, slots, effCont, parameters, baseUDeg, nextUKnots, baseVDeg, nextVKnots, warnings);
+                input, slots, effCont, parameters, baseUDeg, nextUKnots, baseVDeg, nextVKnots,
+                alignMonoToRailSurface, sweepCache, maxGnIter: MaxAutoProbeGaussNewtonIterations, warnings);
             if (!cand.Success || cand.Surface == null)
                 break;
 
@@ -285,10 +305,22 @@ public static class RailSolver
             uNeedsRefine = nextUNeeds;
             vNeedsRefine = nextVNeeds;
 
-            if (candScore < bestScore)
+            if (candScore < bestScore * 0.985)
             {
                 best = cand;
                 bestScore = candScore;
+                stagnantCount = 0;
+            }
+            else
+            {
+                if (candScore < bestScore)
+                {
+                    best = cand;
+                    bestScore = candScore;
+                }
+                stagnantCount++;
+                if (stagnantCount >= 2)
+                    break;
             }
 
             if (candScore <= 1.0)
@@ -313,6 +345,7 @@ public static class RailSolver
                 Gen2Metrics = best.Gen2Metrics,
                 Rail1Metrics = best.Rail1Metrics,
                 Rail2Metrics = best.Rail2Metrics,
+                EffectiveContinuities = (RailEdgeContinuity[])effCont.Clone(),
                 Warnings = finalWarnings.ToArray()
             };
         }
@@ -329,6 +362,9 @@ public static class RailSolver
         double[] uKnots,
         int vDeg,
         double[] vKnots,
+        bool alignMonoToRailSurface,
+        RailSweepBuilder.SweepGridCache? sweepCache,
+        int maxGnIter,
         List<string> warnings)
     {
         int nU = uKnots.Length - uDeg - 1;
@@ -336,8 +372,10 @@ public static class RailSolver
         int uSpans = nU - uDeg;
         int vSpans = nV - vDeg;
 
-        // Stage A: Construct kinematic sweep prior control net S0(u, v).
-        Vec3[,] priorCps = RailSweepBuilder.BuildSweepPriorNet(input, parameters, uDeg, uKnots, vDeg, vKnots);
+        // Stage A: Construct kinematic sweep prior control net S0(u, v) using shared sweep grid cache when available.
+        Vec3[,] priorCps = sweepCache is not null
+            ? RailSweepBuilder.FitGridToControlNet(sweepCache.GridPts, sweepCache.UGrid, sweepCache.VGrid, uDeg, uKnots, vDeg, vKnots)
+            : RailSweepBuilder.BuildSweepPriorNet(input, parameters, uDeg, uKnots, vDeg, vKnots, alignMonoToRailSurface);
         var cps = (Vec3[,])priorCps.Clone();
         var locked = new bool[nU, nV];
 
@@ -406,7 +444,7 @@ public static class RailSolver
         if (anyHigherContinuity || hasFairing)
         {
             bool optOk = OptimizeFreeCvs(
-                cps, priorCps, locked, slots, effCont, parameters, uDeg, uKnots, vDeg, vKnots);
+                cps, priorCps, locked, slots, effCont, parameters, uDeg, uKnots, vDeg, vKnots, maxGnIter);
             if (!optOk)
                 return Fail("Rail coupled continuity solver failed to converge to a finite solution.");
         }
@@ -438,6 +476,7 @@ public static class RailSolver
             Gen2Metrics = m1,
             Rail1Metrics = m2,
             Rail2Metrics = m3,
+            EffectiveContinuities = (RailEdgeContinuity[])effCont.Clone(),
             Warnings = warnings.ToArray()
         };
     }
@@ -452,7 +491,8 @@ public static class RailSolver
         int uDeg,
         double[] uKnots,
         int vDeg,
-        double[] vKnots)
+        double[] vKnots,
+        int maxGnIter)
     {
         int nU = cps.GetLength(0);
         int nV = cps.GetLength(1);
@@ -524,8 +564,20 @@ public static class RailSolver
         var hBase = new double[dim, dim];
         var gBase = new double[dim];
 
+        // Precompute local cross-direction chord lengths per slot so slender ribbons never inflate Row 1 arm lengths.
+        var slotCrossLens = new double[4][];
+        var slotAvgCrossLen = new double[4];
+        for (int s = 0; s < 4; s++)
+            slotCrossLens[s] = ComputeSlotCrossLengths(priorCps, s, out slotAvgCrossLen[s]);
+
+        bool uFreeOpposing = (effCont[0] >= RailEdgeContinuity.G1 && effCont[1] == RailEdgeContinuity.Free)
+                          || (effCont[1] >= RailEdgeContinuity.G1 && effCont[0] == RailEdgeContinuity.Free);
+        bool vFreeOpposing = (effCont[2] >= RailEdgeContinuity.G1 && effCont[3] == RailEdgeContinuity.Free)
+                          || (effCont[3] >= RailEdgeContinuity.G1 && effCont[2] == RailEdgeContinuity.Free);
+        double anchorWeight = (uFreeOpposing || vFreeOpposing) ? WeightSweepAnchorFreeOpposing : WeightSweepAnchor;
+
         // 1. Sweep-relative thin-plate regularization + optional absolute fairing + anti-Runge D3.
-        AccumulateRegularization(hBase, gBase, cps, priorCps, varIndex, uSpans, vSpans, grevilleU, grevilleV, wAbsFair);
+        AccumulateRegularization(hBase, gBase, cps, priorCps, varIndex, uSpans, vSpans, grevilleU, grevilleV, wAbsFair, anchorWeight);
 
         // 2. Linear G1 tangent-plane constraints + Collinear / Inward anchors on each active G1/G2 boundary.
         for (int s = 0; s < 4; s++)
@@ -548,13 +600,13 @@ public static class RailSolver
             {
                 AccumulateSlotCollinear(
                     hBase, gBase, cps, priorCps, varIndex,
-                    s, slots[s]!, effCont[s], grevilleAlong, patchScale);
+                    s, slots[s]!, effCont[s], grevilleAlong, slotCrossLens[s]);
             }
             else
             {
                 AccumulateSlotInwardAnchor(
                     hBase, gBase, cps, priorCps, varIndex,
-                    s, slots[s]!, grevilleAlong, patchScale);
+                    s, slots[s]!, grevilleAlong, slotCrossLens[s]);
             }
         }
 
@@ -577,7 +629,7 @@ public static class RailSolver
             cps[freeU[k], freeV[k]] = next;
         }
 
-        ProjectRow1InwardSafety(cps, locked, slots, effCont, grevilleU, grevilleV, patchScale);
+        ProjectRow1InwardSafety(cps, locked, slots, effCont, grevilleU, grevilleV, slotCrossLens);
 
         if (!anyG2)
             return ValidateFinite(cps);
@@ -605,7 +657,7 @@ public static class RailSolver
         var gWork = new double[dim];
         double maxStepDist = 1.5 * patchScale;
 
-        for (int iter = 0; iter < MaxGaussNewtonIterations; iter++)
+        for (int iter = 0; iter < maxGnIter; iter++)
         {
             Array.Copy(hBase, hWork, hBase.Length);
             Array.Copy(gBase, gWork, gBase.Length);
@@ -626,7 +678,7 @@ public static class RailSolver
                 AccumulateSlotG2(
                     hWork, gWork, cps, varIndex,
                     s, slotStations[s], alongDeg, alongKnots,
-                    slotC11[s], slotC21[s], slotC22[s], patchScale,
+                    slotC11[s], slotC21[s], slotC22[s], slotAvgCrossLen[s],
                     g2TaperStart[s], g2TaperEnd[s]);
             }
 
@@ -661,9 +713,9 @@ public static class RailSolver
                     maxDelta = stepLen;
             }
 
-            ProjectRow1InwardSafety(cps, locked, slots, effCont, grevilleU, grevilleV, patchScale);
+            ProjectRow1InwardSafety(cps, locked, slots, effCont, grevilleU, grevilleV, slotCrossLens);
 
-            if (maxDelta <= 1e-8 * patchScale)
+            if (maxDelta <= 1e-5 * patchScale)
                 break;
         }
 
@@ -680,7 +732,8 @@ public static class RailSolver
         int vSpans,
         double[] grevilleU,
         double[] grevilleV,
-        double wAbsFair)
+        double wAbsFair,
+        double anchorWeight)
     {
         int nU = cps.GetLength(0);
         int nV = cps.GetLength(1);
@@ -798,12 +851,12 @@ public static class RailSolver
                 int k = varIndex[i, j];
                 if (k < 0) continue;
                 int b = 3 * k;
-                h[b, b] += WeightSweepAnchor;
-                h[b + 1, b + 1] += WeightSweepAnchor;
-                h[b + 2, b + 2] += WeightSweepAnchor;
-                g[b] += WeightSweepAnchor * priorCps[i, j].X;
-                g[b + 1] += WeightSweepAnchor * priorCps[i, j].Y;
-                g[b + 2] += WeightSweepAnchor * priorCps[i, j].Z;
+                h[b, b] += anchorWeight;
+                h[b + 1, b + 1] += anchorWeight;
+                h[b + 2, b + 2] += anchorWeight;
+                g[b] += anchorWeight * priorCps[i, j].X;
+                g[b + 1] += anchorWeight * priorCps[i, j].Y;
+                g[b + 2] += anchorWeight * priorCps[i, j].Z;
             }
         }
     }
@@ -908,7 +961,7 @@ public static class RailSolver
         double c11,
         double c21,
         double c22,
-        double patchScale,
+        double slotAvgCrossLen,
         bool taperStart,
         bool taperEnd)
     {
@@ -925,7 +978,7 @@ public static class RailSolver
         var termCoeff = new double[3 * (alongDeg + 1)];
 
         double c20 = -(c21 + c22);
-        double minS1Len = 1e-3 * patchScale;
+        double minS1Len = 1e-3 * System.Math.Max(slotAvgCrossLen, 1e-4);
 
         foreach (var sample in stations)
         {
@@ -1010,14 +1063,12 @@ public static class RailSolver
         int slotIndex,
         EdgeBoundaryInput edge,
         double[] grevilleAlong,
-        double patchScale)
+        double[] crossLens)
     {
         int nU = cps.GetLength(0);
         int nV = cps.GetLength(1);
         int crossCount = IsRailSlot(slotIndex) ? nV : nU;
-        double refArmLen = System.Math.Max(patchScale / System.Math.Max(1, crossCount - 1), 1e-4);
-        double minInward = 0.15 * refArmLen;
-        double maxArmLen = 2.2 * refArmLen;
+        double denom = System.Math.Max(1, crossCount - 1);
 
         Span<int> idxU = stackalloc int[2];
         Span<int> idxV = stackalloc int[2];
@@ -1025,6 +1076,10 @@ public static class RailSolver
 
         for (int a = 0; a < grevilleAlong.Length; a++)
         {
+            double refArmLen = System.Math.Max(crossLens[a] / denom, 1e-4);
+            double minInward = 0.15 * refArmLen;
+            double maxArmLen = 2.2 * refArmLen;
+
             double t = System.Math.Clamp(grevilleAlong[a], 0.0, 1.0);
             var sample = EvaluateEdgeSample(edge, t);
             if (!sample.HasSurface)
@@ -1066,14 +1121,12 @@ public static class RailSolver
         EdgeBoundaryInput edge,
         RailEdgeContinuity cont,
         double[] grevilleAlong,
-        double patchScale)
+        double[] crossLens)
     {
         int nU = cps.GetLength(0);
         int nV = cps.GetLength(1);
         int crossCount = IsRailSlot(slotIndex) ? nV : nU;
-        double refArmLen = System.Math.Max(patchScale / System.Math.Max(1, crossCount - 1), 1e-4);
-        double minInward = 0.15 * refArmLen;
-        double maxArmLen = 2.2 * refArmLen;
+        double denom = System.Math.Max(1, crossCount - 1);
 
         Span<int> idxU = stackalloc int[2];
         Span<int> idxV = stackalloc int[2];
@@ -1081,6 +1134,10 @@ public static class RailSolver
 
         for (int a = 0; a < grevilleAlong.Length; a++)
         {
+            double refArmLen = System.Math.Max(crossLens[a] / denom, 1e-4);
+            double minInward = 0.15 * refArmLen;
+            double maxArmLen = 2.2 * refArmLen;
+
             double t = System.Math.Clamp(grevilleAlong[a], 0.0, 1.0);
             var sample = EvaluateEdgeSample(edge, t);
             if (!sample.HasSurface)
@@ -1130,7 +1187,7 @@ public static class RailSolver
         RailEdgeContinuity[] effCont,
         double[] grevilleU,
         double[] grevilleV,
-        double patchScale)
+        double[][] slotCrossLens)
     {
         int nU = cps.GetLength(0);
         int nV = cps.GetLength(1);
@@ -1142,12 +1199,15 @@ public static class RailSolver
 
             double[] grevilleAlong = IsRailSlot(s) ? grevilleU : grevilleV;
             int crossCount = IsRailSlot(s) ? nV : nU;
-            double refArmLen = System.Math.Max(patchScale / System.Math.Max(1, crossCount - 1), 1e-4);
-            double minInward = 0.12 * refArmLen;
-            double maxTanLen = 2.2 * refArmLen;
+            double denom = System.Math.Max(1, crossCount - 1);
+            double[] crossLens = slotCrossLens[s];
 
             for (int a = 0; a < grevilleAlong.Length; a++)
             {
+                double refArmLen = System.Math.Max(crossLens[a] / denom, 1e-4);
+                double minInward = 0.12 * refArmLen;
+                double maxTanLen = 2.2 * refArmLen;
+
                 MapSlotRowIndex(s, a, rowDepth: 0, nU, nV, out int u0, out int v0);
                 MapSlotRowIndex(s, a, rowDepth: 1, nU, nV, out int u1, out int v1);
                 if (locked[u1, v1])
@@ -1180,6 +1240,36 @@ public static class RailSolver
                     cps[u1, v1] = cps[u0, v0] + tanComp + sample.SurfaceNormal * normalComp;
             }
         }
+    }
+
+    private static double[] ComputeSlotCrossLengths(Vec3[,] priorCps, int slotIndex, out double avgCrossLen)
+    {
+        int nU = priorCps.GetLength(0);
+        int nV = priorCps.GetLength(1);
+        int alongCount = IsRailSlot(slotIndex) ? nU : nV;
+        int crossCount = IsRailSlot(slotIndex) ? nV : nU;
+
+        var lens = new double[alongCount];
+        double sum = 0.0;
+
+        for (int a = 0; a < alongCount; a++)
+        {
+            MapSlotRowIndex(slotIndex, a, rowDepth: 0, nU, nV, out int u0, out int v0);
+            MapSlotRowIndex(slotIndex, a, rowDepth: crossCount - 1, nU, nV, out int uEnd, out int vEnd);
+            double len = Vec3.Distance(priorCps[u0, v0], priorCps[uEnd, vEnd]);
+            lens[a] = len;
+            sum += len;
+        }
+
+        avgCrossLen = System.Math.Max(sum / System.Math.Max(1, alongCount), 1e-4);
+        double floorLen = System.Math.Max(0.25 * avgCrossLen, 1e-4);
+        for (int a = 0; a < alongCount; a++)
+        {
+            if (lens[a] < floorLen)
+                lens[a] = floorLen;
+        }
+
+        return lens;
     }
 
     private static void EvaluateCornerG1Taper(

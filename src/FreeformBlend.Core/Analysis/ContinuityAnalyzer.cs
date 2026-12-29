@@ -39,6 +39,33 @@ public static class ContinuityAnalyzer
         return AnalyzeBoundary(canonical, samples, vParam: 0.0, vInwardSign: 1.0);
     }
 
+    /// <summary>
+    /// Computes consistent G2 normal-curvature error metrics between a surface and parent surface,
+    /// suppressing sign-flip spikes near flat/inflection regions where |dKappa| &lt;= 1e-5.
+    /// </summary>
+    public static void ComputeCurvatureErrors(
+        double blendKappaN,
+        double parentKappaN,
+        out double absErr,
+        out double aliasErr,
+        out double relErr)
+    {
+        absErr = System.Math.Abs(blendKappaN - parentKappaN);
+        double sumMag = System.Math.Abs(blendKappaN) + System.Math.Abs(parentKappaN);
+        if (absErr <= 1e-5)
+        {
+            aliasErr = 0.0;
+            relErr = 0.0;
+            return;
+        }
+
+        double denom = System.Math.Max(System.Math.Abs(parentKappaN), 1e-4);
+        relErr = absErr / denom;
+        aliasErr = (sumMag > 1e-6 && (absErr > 1e-4 || sumMag > 1e-3))
+            ? System.Math.Clamp(absErr / sumMag, 0.0, 1.0)
+            : 0.0;
+    }
+
     private static BoundaryContinuityMetrics AnalyzeBoundary(
         BSplineSurfaceData surface,
         EdgeSample[] samples,
@@ -117,14 +144,7 @@ public static class ContinuityAnalyzer
                 double blendKappaN = Vec3.Dot(svv, sample.SurfaceNormal) / svLenSq;
                 double parentKappaN = sample.NormalCurvatureAlong(tanDir);
 
-                double absErr = System.Math.Abs(blendKappaN - parentKappaN);
-                double denom = System.Math.Max(System.Math.Abs(parentKappaN), 1e-4);
-                double relErr = absErr / denom;
-                double sumMag = System.Math.Abs(blendKappaN) + System.Math.Abs(parentKappaN);
-                // Avoid spurious 1.000 sign-flip spikes at near-zero curvature / ruled inflections when |dKappa| <= 1e-4.
-                double aliasErr = (sumMag > 1e-6 && (absErr > 1e-4 || sumMag > 1e-3))
-                    ? System.Math.Clamp(absErr / sumMag, 0.0, 1.0)
-                    : 0.0;
+                ComputeCurvatureErrors(blendKappaN, parentKappaN, out double absErr, out double aliasErr, out double relErr);
 
                 if (absErr > maxCurvAbsErr)
                 {

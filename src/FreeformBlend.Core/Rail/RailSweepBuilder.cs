@@ -16,6 +16,13 @@ internal static class RailSweepBuilder
 {
     private readonly record struct OrthonormalFrame(Vec3 T, Vec3 U, Vec3 V);
 
+    internal sealed class SweepGridCache
+    {
+        public required double[] UGrid { get; init; }
+        public required double[] VGrid { get; init; }
+        public required Vec3[,] GridPts { get; init; }
+    }
+
     /// <summary>
     /// Builds the kinematic sweep prior control net of size (nU x nV) for the given target knot vectors.
     /// </summary>
@@ -25,13 +32,31 @@ internal static class RailSweepBuilder
         int uDeg,
         double[] uKnots,
         int vDeg,
-        double[] vKnots)
+        double[] vKnots,
+        bool alignMonoToRailSurface = false)
     {
         int nU = uKnots.Length - uDeg - 1;
         int nV = vKnots.Length - vDeg - 1;
-
         int gridU = System.Math.Clamp(System.Math.Max(nU * 3 + 1, 25), 25, 97);
         int gridV = System.Math.Clamp(System.Math.Max(nV * 3 + 1, 25), 25, 97);
+
+        var cache = BuildSweepGrid(input, parameters, alignMonoToRailSurface, gridU, gridV);
+        return FitGridToControlNet(cache.GridPts, cache.UGrid, cache.VGrid, uDeg, uKnots, vDeg, vKnots);
+    }
+
+    /// <summary>
+    /// Evaluates the dense 3D kinematic sweep grid once so Auto refinement can re-fit multiple knot vectors
+    /// without repeating frame propagation and curve resampling.
+    /// </summary>
+    public static SweepGridCache BuildSweepGrid(
+        RailBoundaryInput input,
+        RailParameters parameters,
+        bool alignMonoToRailSurface,
+        int gridU = 49,
+        int gridV = 49)
+    {
+        gridU = System.Math.Clamp(gridU, 25, 97);
+        gridV = System.Math.Clamp(gridV, 25, 97);
 
         var uGrid = CreateUniformParams(gridU);
         var vGrid = CreateUniformParams(gridV);
@@ -50,25 +75,31 @@ internal static class RailSweepBuilder
         Vec3[]? gen2Pts = parameters.HasGen2 && input.Gen2 is not null
             ? SampleCurvePositions(input.Gen2, vGrid, useArcLength: gen2Rebuild)
             : null;
-        Vec3[] rail1Pts = SampleCurvePositions(input.Rail1, uGrid, useArcLength: rail1Rebuild || proportionalRails);
+        bool rail1UseArc = rail1Rebuild || proportionalRails;
+        Vec3[] rail1Pts = SampleCurvePositions(input.Rail1, uGrid, useArcLength: rail1UseArc);
         Vec3[]? rail2Pts = parameters.HasRail2 && input.Rail2 is not null
             ? SampleCurvePositions(input.Rail2, uGrid, useArcLength: rail2Rebuild || proportionalRails)
             : null;
 
         Vec3[,] gridPts = parameters.IsMonoRail
-            ? BuildMonoRailGrid(input, parameters, uGrid, vGrid, gen1Pts, gen2Pts, rail1Pts)
+            ? BuildMonoRailGrid(input, parameters, uGrid, vGrid, gen1Pts, gen2Pts, rail1Pts, alignMonoToRailSurface, rail1UseArc)
             : BuildBiRailGrid(parameters, uGrid, vGrid, gen1Pts, gen2Pts, rail1Pts, rail2Pts!);
 
-        return FitGridToControlNet(gridPts, uGrid, vGrid, uDeg, uKnots, vDeg, vKnots);
+        return new SweepGridCache
+        {
+            UGrid = uGrid,
+            VGrid = vGrid,
+            GridPts = gridPts
+        };
     }
 
     /// <summary>
-    /// Smooth C-infinity Mobius blend weight for Gen 2 along u in [0, 1].
+    /// Smooth strictly-monotone cubic Bezier blend weight for Gen 2 along u in [0, 1].
     /// Alias Gen. Blend Value semantics:
     ///   0.5 -> equal influence at u = 0.5
     ///   -> 1.0 -> stronger Gen 1 influence (midpoint shifts toward u = 1)
     ///   -> 0.0 -> stronger Gen 2 influence (midpoint shifts toward u = 0)
-    ///   0.0 and 1.0 still retain a minimum smooth transition.
+    /// Uses 0 &lt; c1 &lt; c2 &lt; 1 everywhere so cubic+ B-Spline fits exhibit zero Runge overshoot at 0.0 / 1.0.
     /// </summary>
     public static double EvaluateGen2BlendWeight(double u, double genBlendValue)
     {
@@ -77,11 +108,11 @@ internal static class RailSweepBuilder
         if (System.Math.Abs(beta - 0.5) < 1e-12)
             return u;
 
-        // Map beta in [0, 1] -> bEff in [0.15, 0.85] inverted so larger beta means smaller Gen2 weight at u=0.5.
-        double bEff = 0.15 + 0.70 * (1.0 - beta);
-        double num = bEff * u;
-        double den = (1.0 - bEff) * (1.0 - u) + num;
-        return den > 1e-15 ? num / den : u;
+        double t = 1.0 - 2.0 * beta;
+        double c1 = (1.0 / 3.0) + 0.36 * t + 0.08 * t * t;
+        double c2 = (2.0 / 3.0) + 0.36 * t - 0.08 * t * t;
+        double omu = 1.0 - u;
+        return 3.0 * c1 * u * omu * omu + 3.0 * c2 * u * u * omu + u * u * u;
     }
 
     private static Vec3[,] BuildMonoRailGrid(
@@ -91,7 +122,9 @@ internal static class RailSweepBuilder
         double[] vGrid,
         Vec3[] gen1Pts,
         Vec3[]? gen2Pts,
-        Vec3[] rail1Pts)
+        Vec3[] rail1Pts,
+        bool alignMonoToRailSurface,
+        bool rail1UseArcLength)
     {
         int nu = uGrid.Length;
         int nv = vGrid.Length;
@@ -112,7 +145,9 @@ internal static class RailSweepBuilder
 
         int attachIdx = System.Math.Clamp((int)System.Math.Round(attachU * (nu - 1)), 0, nu - 1);
         Vec3[] railTangents = ComputePolylineUnitTangents(effRail);
-        OrthonormalFrame[] frames = BuildRmfFrames(effRail, railTangents, anchorIndex: attachIdx);
+        OrthonormalFrame[] frames = alignMonoToRailSurface
+            ? BuildSurfaceDarbouxFrames(input.Rail1, uGrid, effRail, railTangents, rail1UseArcLength, attachIdx)
+            : BuildRmfFrames(effRail, railTangents, anchorIndex: attachIdx);
 
         // Sweep Gen 1 from attachIdx across all u stations.
         var sweepA = new Vec3[nu, nv];
@@ -329,8 +364,9 @@ internal static class RailSweepBuilder
 
     /// <summary>
     /// Separable 2D pinned-end least-squares fit of a sampled 3D grid onto a tensor-product B-Spline net.
+    /// Factorizes each axis's normal matrix once via Cholesky and back-substitutes across all rows/columns.
     /// </summary>
-    private static Vec3[,] FitGridToControlNet(
+    internal static Vec3[,] FitGridToControlNet(
         Vec3[,] gridPts,
         double[] uGrid,
         double[] vGrid,
@@ -347,33 +383,370 @@ internal static class RailSweepBuilder
         double autoD3U = uDeg >= 6 ? 1e-7 : 0.0;
         double autoD3V = vDeg >= 6 ? 1e-7 : 0.0;
 
-        // Pass 1: Fit each constant-v row along U.
+        // Pass 1: Fit each constant-v row along U with a single shared Cholesky factorization.
         var temp = new Vec3[nU, nv];
         var rowPts = new Vec3[nu];
+        var uSolver = PinnedFitFactorization.Create(uGrid, uDeg, uKnots, autoD3U);
+
         for (int c = 0; c < nv; c++)
         {
             for (int r = 0; r < nu; r++)
                 rowPts[r] = gridPts[r, c];
 
-            Vec3[] fittedRow = BSplineBasis.FitCurvePinnedEnds(uGrid, rowPts, uDeg, uKnots, fairingWeight: 0.0, autoD3Weight: autoD3U);
+            Vec3[] fittedRow = uSolver.Solve(rowPts);
             for (int i = 0; i < nU; i++)
                 temp[i, c] = fittedRow[i];
         }
 
-        // Pass 2: Fit each U control column along V.
+        // Pass 2: Fit each U control column along V with a single shared Cholesky factorization.
         var cps = new Vec3[nU, nV];
         var colPts = new Vec3[nv];
+        var vSolver = PinnedFitFactorization.Create(vGrid, vDeg, vKnots, autoD3V);
+
         for (int i = 0; i < nU; i++)
         {
             for (int c = 0; c < nv; c++)
                 colPts[c] = temp[i, c];
 
-            Vec3[] fittedCol = BSplineBasis.FitCurvePinnedEnds(vGrid, colPts, vDeg, vKnots, fairingWeight: 0.0, autoD3Weight: autoD3V);
+            Vec3[] fittedCol = vSolver.Solve(colPts);
             for (int j = 0; j < nV; j++)
                 cps[i, j] = fittedCol[j];
         }
 
         return cps;
+    }
+
+    private sealed class PinnedFitFactorization
+    {
+        private readonly double[] _parameters;
+        private readonly int _degree;
+        private readonly double[] _knots;
+        private readonly int _nCtrl;
+        private readonly int _freeCount;
+        private readonly double _autoD3Weight;
+        private readonly double[,]? _choleskyLower;
+        private readonly double[,]? _ataFallback;
+        private readonly int[] _iStarts;
+        private readonly double[,] _basis;
+        private readonly double[] _n0;
+        private readonly double[] _nLast;
+        private readonly double[] _d3StartCoeff;
+        private readonly double[] _d3EndCoeff;
+
+        private PinnedFitFactorization(
+            double[] parameters,
+            int degree,
+            double[] knots,
+            int nCtrl,
+            double autoD3Weight,
+            double[,]? choleskyLower,
+            double[,]? ataFallback,
+            int[] iStarts,
+            double[,] basis,
+            double[] n0,
+            double[] nLast,
+            double[] d3StartCoeff,
+            double[] d3EndCoeff)
+        {
+            _parameters = parameters;
+            _degree = degree;
+            _knots = knots;
+            _nCtrl = nCtrl;
+            _freeCount = System.Math.Max(0, nCtrl - 2);
+            _autoD3Weight = autoD3Weight;
+            _choleskyLower = choleskyLower;
+            _ataFallback = ataFallback;
+            _iStarts = iStarts;
+            _basis = basis;
+            _n0 = n0;
+            _nLast = nLast;
+            _d3StartCoeff = d3StartCoeff;
+            _d3EndCoeff = d3EndCoeff;
+        }
+
+        public static PinnedFitFactorization Create(double[] parameters, int degree, double[] knots, double autoD3Weight)
+        {
+            int nCtrl = knots.Length - degree - 1;
+            int freeCount = nCtrl - 2;
+            int sampleCount = parameters.Length;
+
+            if (freeCount <= 0)
+            {
+                return new PinnedFitFactorization(
+                    parameters, degree, knots, nCtrl, autoD3Weight,
+                    null, null, Array.Empty<int>(), new double[0, 0],
+                    Array.Empty<double>(), Array.Empty<double>(),
+                    Array.Empty<double>(), Array.Empty<double>());
+            }
+
+            var iStarts = new int[sampleCount];
+            var basis = new double[sampleCount, degree + 1];
+            var n0 = new double[sampleCount];
+            var nLast = new double[sampleCount];
+            var ata = new double[freeCount, freeCount];
+            var d3StartCoeff = new double[freeCount];
+            var d3EndCoeff = new double[freeCount];
+
+            int stride = degree + 1;
+            Span<double> nBuf = stride <= 32 ? stackalloc double[stride] : new double[stride];
+
+            for (int s = 0; s < sampleCount; s++)
+            {
+                double t = System.Math.Clamp(parameters[s], knots[degree], knots[nCtrl]);
+                int span = BSplineBasis.FindSpan(nCtrl, degree, knots, t);
+                BSplineBasis.EvaluateBasisDerivativesInto(span, t, degree, knots, 0, nBuf);
+                int iStart = span - degree;
+                iStarts[s] = iStart;
+
+                for (int k = 0; k <= degree; k++)
+                {
+                    double nk = nBuf[k];
+                    basis[s, k] = nk;
+                    int idx = iStart + k;
+                    if (idx == 0) n0[s] += nk;
+                    else if (idx == nCtrl - 1) nLast[s] += nk;
+                }
+
+                for (int a = 0; a <= degree; a++)
+                {
+                    int idxA = iStart + a;
+                    if (idxA <= 0 || idxA >= nCtrl - 1) continue;
+                    int row = idxA - 1;
+                    double na = nBuf[a];
+                    for (int b = 0; b <= degree; b++)
+                    {
+                        int idxB = iStart + b;
+                        if (idxB <= 0 || idxB >= nCtrl - 1) continue;
+                        ata[row, idxB - 1] += na * nBuf[b];
+                    }
+                }
+            }
+
+            if (autoD3Weight > 0.0 && nCtrl >= 4)
+            {
+                double w3 = autoD3Weight * sampleCount;
+                Span<double> c3 = stackalloc double[4] { 1.0, -3.0, 3.0, -1.0 };
+
+                for (int i = 0; i <= nCtrl - 4; i++)
+                {
+                    double fixed0 = 0.0;
+                    double fixedLast = 0.0;
+                    for (int t = 0; t < 4; t++)
+                    {
+                        int idx = i + t;
+                        if (idx == 0) fixed0 += c3[t];
+                        else if (idx == nCtrl - 1) fixedLast += c3[t];
+                    }
+
+                    for (int ta = 0; ta < 4; ta++)
+                    {
+                        int idxA = i + ta;
+                        if (idxA <= 0 || idxA >= nCtrl - 1) continue;
+                        int row = idxA - 1;
+                        double ca = c3[ta];
+                        d3StartCoeff[row] -= w3 * ca * fixed0;
+                        d3EndCoeff[row] -= w3 * ca * fixedLast;
+
+                        for (int tb = 0; tb < 4; tb++)
+                        {
+                            int idxB = i + tb;
+                            if (idxB <= 0 || idxB >= nCtrl - 1) continue;
+                            ata[row, idxB - 1] += w3 * ca * c3[tb];
+                        }
+                    }
+                }
+            }
+
+            for (int i = 0; i < freeCount; i++)
+                ata[i, i] += 1e-12;
+
+            bool ok = DenseLinearSolver.TryFactorizeCholesky(ata, out double[,] lower);
+            return new PinnedFitFactorization(
+                parameters, degree, knots, nCtrl, autoD3Weight,
+                ok ? lower : null,
+                ok ? null : ata,
+                iStarts, basis, n0, nLast, d3StartCoeff, d3EndCoeff);
+        }
+
+        public Vec3[] Solve(Vec3[] targetPoints)
+        {
+            var ctrl = new Vec3[_nCtrl];
+            ctrl[0] = targetPoints[0];
+            ctrl[_nCtrl - 1] = targetPoints[^1];
+            if (_freeCount <= 0)
+                return ctrl;
+
+            var rhsX = new double[_freeCount];
+            var rhsY = new double[_freeCount];
+            var rhsZ = new double[_freeCount];
+
+            Vec3 p0 = ctrl[0];
+            Vec3 pLast = ctrl[_nCtrl - 1];
+            int sampleCount = _parameters.Length;
+
+            for (int s = 0; s < sampleCount; s++)
+            {
+                Vec3 pt = targetPoints[s];
+                double w0 = _n0[s];
+                double wL = _nLast[s];
+                double rx = pt.X - w0 * p0.X - wL * pLast.X;
+                double ry = pt.Y - w0 * p0.Y - wL * pLast.Y;
+                double rz = pt.Z - w0 * p0.Z - wL * pLast.Z;
+
+                int iStart = _iStarts[s];
+                for (int a = 0; a <= _degree; a++)
+                {
+                    int idxA = iStart + a;
+                    if (idxA <= 0 || idxA >= _nCtrl - 1) continue;
+                    int row = idxA - 1;
+                    double na = _basis[s, a];
+                    rhsX[row] += na * rx;
+                    rhsY[row] += na * ry;
+                    rhsZ[row] += na * rz;
+                }
+            }
+
+            if (_autoD3Weight > 0.0 && _nCtrl >= 4)
+            {
+                for (int r = 0; r < _freeCount; r++)
+                {
+                    double cs = _d3StartCoeff[r];
+                    double ce = _d3EndCoeff[r];
+                    rhsX[r] += cs * p0.X + ce * pLast.X;
+                    rhsY[r] += cs * p0.Y + ce * pLast.Y;
+                    rhsZ[r] += cs * p0.Z + ce * pLast.Z;
+                }
+            }
+
+            if (_choleskyLower is not null)
+            {
+                double[] x = DenseLinearSolver.SolveCholesky(_choleskyLower, rhsX);
+                double[] y = DenseLinearSolver.SolveCholesky(_choleskyLower, rhsY);
+                double[] z = DenseLinearSolver.SolveCholesky(_choleskyLower, rhsZ);
+                for (int i = 0; i < _freeCount; i++)
+                    ctrl[i + 1] = new Vec3(x[i], y[i], z[i]);
+                return ctrl;
+            }
+
+            var atb = new double[_freeCount, 3];
+            for (int i = 0; i < _freeCount; i++)
+            {
+                atb[i, 0] = rhsX[i];
+                atb[i, 1] = rhsY[i];
+                atb[i, 2] = rhsZ[i];
+            }
+            double[,] solved = DenseLinearSolver.SolveMultiRhs(_ataFallback!, atb);
+            for (int i = 0; i < _freeCount; i++)
+                ctrl[i + 1] = new Vec3(solved[i, 0], solved[i, 1], solved[i, 2]);
+            return ctrl;
+        }
+    }
+
+    /// <summary>
+    /// Computes Darboux frames aligned with the Rail 1 support surface normal and cross-tangent,
+    /// falling back smoothly to double-reflection RMF propagation whenever surface data is missing.
+    /// </summary>
+    private static OrthonormalFrame[] BuildSurfaceDarbouxFrames(
+        EdgeBoundaryInput rail1,
+        double[] uGrid,
+        Vec3[] effRail,
+        Vec3[] tangents,
+        bool useArcLength,
+        int anchorIndex)
+    {
+        int n = effRail.Length;
+        var frames = new OrthonormalFrame[n];
+        anchorIndex = System.Math.Clamp(anchorIndex, 0, n - 1);
+
+        var normals = new Vec3[n];
+        var crosses = new Vec3[n];
+        var hasSurf = new bool[n];
+        SampleCurveSurfaceFrames(rail1, uGrid, useArcLength, normals, crosses, hasSurf);
+
+        if (!hasSurf[anchorIndex])
+            return BuildRmfFrames(effRail, tangents, anchorIndex);
+
+        bool TryMakeDarboux(int i, Vec3? prevNormal, out OrthonormalFrame frame)
+        {
+            frame = default;
+            if (!hasSurf[i])
+                return false;
+
+            Vec3 t = tangents[i];
+            Vec3 nVec = normals[i].ProjectOntoPlane(t);
+            if (!nVec.TryUnitize(out Vec3 nUnit))
+                return false;
+
+            if (prevNormal.HasValue && Vec3.Dot(nUnit, prevNormal.Value) < 0.0)
+                nUnit = -nUnit;
+
+            Vec3 uUnit = Vec3.Cross(nUnit, t).UnitizeOrDefault(BuildPerpendicular(t));
+            frame = new OrthonormalFrame(t, uUnit, nUnit);
+            return true;
+        }
+
+        if (!TryMakeDarboux(anchorIndex, prevNormal: null, out frames[anchorIndex]))
+            return BuildRmfFrames(effRail, tangents, anchorIndex);
+
+        for (int i = anchorIndex; i < n - 1; i++)
+        {
+            if (!TryMakeDarboux(i + 1, frames[i].V, out frames[i + 1]))
+                frames[i + 1] = StepDoubleReflection(frames[i], effRail[i], effRail[i + 1], tangents[i + 1]);
+        }
+
+        for (int i = anchorIndex; i > 0; i--)
+        {
+            if (!TryMakeDarboux(i - 1, frames[i].V, out frames[i - 1]))
+                frames[i - 1] = StepDoubleReflection(frames[i], effRail[i], effRail[i - 1], tangents[i - 1]);
+        }
+
+        return frames;
+    }
+
+    private static void SampleCurveSurfaceFrames(
+        EdgeBoundaryInput edge,
+        double[] targetParams,
+        bool useArcLength,
+        Vec3[] normals,
+        Vec3[] crosses,
+        bool[] hasSurf)
+    {
+        var samples = edge.Samples;
+        int m = samples.Length;
+        double[] srcParam = BuildSourceParams(samples, useArcLength);
+
+        int cursor = 0;
+        for (int k = 0; k < targetParams.Length; k++)
+        {
+            double t = System.Math.Clamp(targetParams[k], 0.0, 1.0);
+            while (cursor < m - 2 && srcParam[cursor + 1] < t)
+                cursor++;
+
+            var s0 = samples[cursor];
+            var s1 = samples[cursor + 1];
+            double t0 = srcParam[cursor];
+            double t1 = srcParam[cursor + 1];
+            double frac = t1 > t0 + 1e-12 ? System.Math.Clamp((t - t0) / (t1 - t0), 0.0, 1.0) : 0.0;
+
+            if (s0.HasSurface && s1.HasSurface)
+            {
+                normals[k] = Vec3.Lerp(s0.SurfaceNormal, s1.SurfaceNormal, frac).UnitizeOrDefault(s0.SurfaceNormal);
+                crosses[k] = Vec3.Lerp(s0.CrossTangent, s1.CrossTangent, frac).UnitizeOrDefault(s0.CrossTangent);
+                hasSurf[k] = true;
+            }
+            else if (s0.HasSurface)
+            {
+                normals[k] = s0.SurfaceNormal;
+                crosses[k] = s0.CrossTangent;
+                hasSurf[k] = true;
+            }
+            else if (s1.HasSurface)
+            {
+                normals[k] = s1.SurfaceNormal;
+                crosses[k] = s1.CrossTangent;
+                hasSurf[k] = true;
+            }
+        }
     }
 
     /// <summary>
@@ -548,9 +921,8 @@ internal static class RailSweepBuilder
         return tans;
     }
 
-    private static Vec3[] SampleCurvePositions(EdgeBoundaryInput edge, double[] targetParams, bool useArcLength)
+    private static double[] BuildSourceParams(EdgeSample[] samples, bool useArcLength)
     {
-        var samples = edge.Samples;
         int m = samples.Length;
         var srcParam = new double[m];
 
@@ -581,6 +953,15 @@ internal static class RailSweepBuilder
             for (int i = 0; i < m; i++)
                 srcParam[i] = System.Math.Clamp(samples[i].NormalizedU, 0.0, 1.0);
         }
+
+        return srcParam;
+    }
+
+    private static Vec3[] SampleCurvePositions(EdgeBoundaryInput edge, double[] targetParams, bool useArcLength)
+    {
+        var samples = edge.Samples;
+        int m = samples.Length;
+        var srcParam = BuildSourceParams(samples, useArcLength);
 
         var result = new Vec3[targetParams.Length];
         int cursor = 0;

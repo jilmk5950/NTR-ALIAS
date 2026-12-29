@@ -316,6 +316,19 @@ public sealed class RailSolveResult
     public BoundaryContinuityMetrics Gen2Metrics { get; init; } = new();
     public BoundaryContinuityMetrics Rail1Metrics { get; init; } = new();
     public BoundaryContinuityMetrics Rail2Metrics { get; init; } = new();
+
+    /// <summary>
+    /// Actual effective continuities enforced by the solver per slot (0=Gen1, 1=Gen2, 2=Rail1, 3=Rail2),
+    /// reflecting automatic downgrades for curve-only, shifted, or interior-attached Mono-Rail boundaries.
+    /// </summary>
+    public RailEdgeContinuity[] EffectiveContinuities { get; init; } =
+    [
+        RailEdgeContinuity.Free,
+        RailEdgeContinuity.Free,
+        RailEdgeContinuity.Free,
+        RailEdgeContinuity.Free
+    ];
+
     public IReadOnlyList<string> Warnings { get; init; } = Array.Empty<string>();
 
     /// <summary>Returns the continuity metrics for 0-based slot (0=Gen1, 1=Gen2, 2=Rail1, 3=Rail2).</summary>

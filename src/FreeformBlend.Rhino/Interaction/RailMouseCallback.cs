@@ -65,10 +65,13 @@ public sealed class RailMouseCallback : MouseCallback
                             e.View.ActiveViewport,
                             e.ViewportPoint.X,
                             e.ViewportPoint.Y,
+                            out int warnIdx,
                             out RailCornerWarning warn))
                     {
                         _rightClickHandledByWarning = true;
                         e.Cancel = true;
+                        _conduit.InspectedWarningIndex = warnIdx;
+                        _onRedrawRequested();
                         RhinoApp.WriteLine($"FreeformRail Corner Warning ({warn.Label}): boundary gap = {warn.Gap:F5}");
                         return;
                     }
@@ -83,7 +86,14 @@ public sealed class RailMouseCallback : MouseCallback
 
             int hitSlot = HitTestBoundaryPills(e.View.ActiveViewport, e.ViewportPoint.X, e.ViewportPoint.Y);
             if (hitSlot < 0)
+            {
+                if (_conduit.InspectedWarningIndex >= 0)
+                {
+                    _conduit.InspectedWarningIndex = -1;
+                    _onRedrawRequested();
+                }
                 return;
+            }
 
             var def = _getDefinition();
             if (!def.Parameters.IsBoundaryActive(hitSlot))
@@ -95,6 +105,7 @@ public sealed class RailMouseCallback : MouseCallback
 
             def.Parameters = def.Parameters.WithBoundary(hitSlot, settings with { Continuity = nextCont });
             _conduit.HoveredSlotIndex = hitSlot;
+            _conduit.InspectedWarningIndex = -1;
 
             e.Cancel = true;
             _onDefinitionEdited(def);
@@ -123,9 +134,14 @@ public sealed class RailMouseCallback : MouseCallback
             _hoverThrottle.Restart();
 
             int hovered = HitTestBoundaryPills(e.View.ActiveViewport, e.ViewportPoint.X, e.ViewportPoint.Y);
-            if (hovered != _conduit.HoveredSlotIndex)
+            int hoveredWarn = -1;
+            if (hovered < 0 && _conduit.TryHitTestWarningArrow(e.View.ActiveViewport, e.ViewportPoint.X, e.ViewportPoint.Y, out int wIdx, out _))
+                hoveredWarn = wIdx;
+
+            if (hovered != _conduit.HoveredSlotIndex || hoveredWarn != _conduit.HoveredWarningIndex)
             {
                 _conduit.HoveredSlotIndex = hovered;
+                _conduit.HoveredWarningIndex = hoveredWarn;
                 _onRedrawRequested();
             }
         }

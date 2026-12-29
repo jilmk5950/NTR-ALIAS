@@ -55,6 +55,7 @@ public sealed class RailEditSession : IInteractiveToolSession, IDisposable
 
     private RailDefinition _definition;
     private RailSolveOutput? _currentOutput;
+    private RailSampledInputCache? _sampleCache;
     private bool[] _boundaryActive = new bool[4];
     private bool[] _boundaryHasSurface = new bool[4];
     private bool _isCommitting;
@@ -137,7 +138,11 @@ public sealed class RailEditSession : IInteractiveToolSession, IDisposable
             return;
 
         if (_definition.ReferencesAny(changedIds))
+        {
+            _sampleCache?.Dispose();
+            _sampleCache = null;
             Recompute(syncLiveDocument: true);
+        }
     }
 
     public static void Start(
@@ -411,8 +416,10 @@ public sealed class RailEditSession : IInteractiveToolSession, IDisposable
 
         _currentOutput?.Dispose();
         _currentOutput = null;
+        _sampleCache?.Dispose();
+        _sampleCache = null;
 
-        if (RailSolveService.TrySolve(_doc, _definition, out var output, out string? error) && output is not null)
+        if (RailSolveService.TrySolve(_doc, _definition, out var output, out string? error, ref _sampleCache) && output is not null)
         {
             _currentOutput = output;
             _boundaryActive = output.BoundaryActive;
@@ -656,6 +663,8 @@ public sealed class RailEditSession : IInteractiveToolSession, IDisposable
 
         _currentOutput?.Dispose();
         _currentOutput = null;
+        _sampleCache?.Dispose();
+        _sampleCache = null;
 
         if (RailHistoryHandler.ActiveEditedRailId == _existingRailId)
             RailHistoryHandler.ActiveEditedRailId = Guid.Empty;

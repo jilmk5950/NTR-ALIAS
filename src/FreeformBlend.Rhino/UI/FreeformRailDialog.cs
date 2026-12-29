@@ -22,6 +22,13 @@ public sealed class FreeformRailDialog : AliasControlFormBase
     private const int BaseClientWidth = 348;
     private const int BaseClientHeight = 560;
 
+    // Shared Continuity Table column widths guaranteeing exact header-to-row alignment.
+    private const int ColEdgeWidth = 44;
+    private const int ColContWidth = 68;
+    private const int ColCollinearWidth = 54;
+    private const int ColRebuildWidth = 48;
+    private const int ColStatusWidth = 44;
+
     private static readonly string[] SlotRowTitles = ["Gen 1", "Gen 2", "Rail 1", "Rail 2"];
 
     private sealed class BoundaryRowControls
@@ -34,7 +41,17 @@ public sealed class FreeformRailDialog : AliasControlFormBase
         public required Label StatusBadge { get; init; }
     }
 
+    private sealed class BoundaryDiagRow
+    {
+        public required Panel RowContainer { get; init; }
+        public required Label EdgeLabel { get; init; }
+        public required Label MetricsLabel { get; init; }
+        public required Label ResultLabel { get; init; }
+    }
+
     private readonly BoundaryRowControls[] _rows = new BoundaryRowControls[4];
+    private readonly BoundaryDiagRow[] _diagRows = new BoundaryDiagRow[4];
+    private readonly Panel _boundaryDiagPanel = new();
     private readonly bool[] _slotHasSurface = new bool[4];
     private readonly SliderSettleGuard _sliderSettleGuard;
     private readonly UITimer _stepperCommitTimer;
@@ -160,7 +177,7 @@ public sealed class FreeformRailDialog : AliasControlFormBase
             var sysCol = edgeColors[i % edgeColors.Length];
             var etoCol = Color.FromArgb(sysCol.R, sysCol.G, sysCol.B);
             var contDrop = CreateBoundaryContinuityDrop(_slotHasSurface[i]);
-            contDrop.Width = 68;
+            contDrop.Width = ColContWidth;
             contDrop.ToolTip = _slotHasSurface[i]
                 ? $"{SlotRowTitles[i]} continuity order"
                 : $"{SlotRowTitles[i]} has no support surface (G1/G2 unavailable)";
@@ -170,7 +187,7 @@ public sealed class FreeformRailDialog : AliasControlFormBase
                 Text = SlotRowTitles[i],
                 Font = ControlWindowPrimitives.BoldFont,
                 TextColor = etoCol,
-                Width = 44,
+                Width = ColEdgeWidth,
                 VerticalAlignment = VerticalAlignment.Center
             };
             var colCheck = ControlWindowPrimitives.CreateCheckBox("", $"Align interior hull rows with parent surface at {SlotRowTitles[i]}");
@@ -179,7 +196,7 @@ public sealed class FreeformRailDialog : AliasControlFormBase
             {
                 Text = "—",
                 Font = ControlWindowPrimitives.BoldFont,
-                Width = 42,
+                Width = ColStatusWidth,
                 TextAlignment = TextAlignment.Right,
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -192,8 +209,8 @@ public sealed class FreeformRailDialog : AliasControlFormBase
                     new TableRow(
                         new TableCell(lbl, false),
                         new TableCell(contDrop, false),
-                        new TableCell(WrapCentered(colCheck), false),
-                        new TableCell(WrapCentered(rebCheck), false),
+                        new TableCell(WrapCentered(colCheck, ColCollinearWidth), false),
+                        new TableCell(WrapCentered(rebCheck, ColRebuildWidth), false),
                         new TableCell(badge, true))
                 }
             };
@@ -206,6 +223,48 @@ public sealed class FreeformRailDialog : AliasControlFormBase
                 CollinearCheck = colCheck,
                 RebuildCheck = rebCheck,
                 StatusBadge = badge
+            };
+
+            // Per-boundary footer diagnostic row aligned with the color-coded edge name.
+            var diagEdgeLbl = new Label
+            {
+                Text = SlotRowTitles[i],
+                Font = ControlWindowPrimitives.SectionFont,
+                TextColor = etoCol,
+                Width = 38,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var diagMetricsLbl = new Label
+            {
+                Font = ControlWindowPrimitives.DiagFont,
+                TextColor = ControlWindowPrimitives.MutedTextColor,
+                Wrap = WrapMode.None,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var diagResultLbl = new Label
+            {
+                Font = ControlWindowPrimitives.SectionFont,
+                Width = 30,
+                TextAlignment = TextAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var diagRowLayout = new TableLayout
+            {
+                Spacing = new Size(4, 0),
+                Rows =
+                {
+                    new TableRow(
+                        new TableCell(diagEdgeLbl, false),
+                        new TableCell(diagMetricsLbl, true),
+                        new TableCell(diagResultLbl, false))
+                }
+            };
+            _diagRows[i] = new BoundaryDiagRow
+            {
+                RowContainer = new Panel { Content = diagRowLayout, Visible = false },
+                EdgeLabel = diagEdgeLbl,
+                MetricsLabel = diagMetricsLbl,
+                ResultLabel = diagResultLbl
             };
         }
 
@@ -262,6 +321,8 @@ public sealed class FreeformRailDialog : AliasControlFormBase
         {
             _statusLabel.TextColor = ControlWindowPrimitives.PreSelectionStatusColor;
             _statusLabel.Text = prompt ?? "Step 1: Select Gen 1 curve or surface edge";
+            _boundaryDiagPanel.Visible = false;
+            _diagnosticsLabel.Visible = true;
             _diagnosticsLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
             _diagnosticsLabel.Text = ControlWindowPrimitives.PreSelectionHintText;
         }
@@ -279,6 +340,8 @@ public sealed class FreeformRailDialog : AliasControlFormBase
 
         _statusLabel.TextColor = ControlWindowPrimitives.PreSelectionStatusColor;
         _statusLabel.Text = prompt;
+        _boundaryDiagPanel.Visible = false;
+        _diagnosticsLabel.Visible = true;
         _diagnosticsLabel.Text = ControlWindowPrimitives.PreSelectionHintText;
     }
 
@@ -356,11 +419,19 @@ public sealed class FreeformRailDialog : AliasControlFormBase
             Rows =
             {
                 new TableRow(
-                    new TableCell(ControlWindowPrimitives.MakeCenteredMutedLabel("Edge", 44), false),
-                    new TableCell(MakeClickableHeader("Continuity", 68, "Click to cycle all active boundaries (G0 -> G1 -> G2 -> G0)", OnBatchCycleContinuity), false),
-                    new TableCell(MakeClickableHeader("Collinear", 52, "Click to toggle Collinear on all eligible G1/G2 boundaries", OnBatchToggleCollinear), false),
-                    new TableCell(MakeClickableHeader("Rebuild", 46, "Click to toggle Rebuild on all active boundaries", OnBatchToggleRebuild), false),
-                    new TableCell(ControlWindowPrimitives.MakeCenteredMutedLabel("Status", 42), true))
+                    new TableCell(ControlWindowPrimitives.MakeLeftLabel("Edge", ColEdgeWidth), false),
+                    new TableCell(MakeClickableHeader("Continuity", ColContWidth, "Click to cycle all active boundaries (G0 -> G1 -> G2 -> G0)", OnBatchCycleContinuity), false),
+                    new TableCell(MakeClickableHeader("Collinear", ColCollinearWidth, "Click to toggle Collinear on all eligible G1/G2 boundaries", OnBatchToggleCollinear), false),
+                    new TableCell(MakeClickableHeader("Rebuild", ColRebuildWidth, "Click to toggle Rebuild on all active boundaries", OnBatchToggleRebuild), false),
+                    new TableCell(new Label
+                    {
+                        Text = "Status",
+                        Font = ControlWindowPrimitives.DiagFont,
+                        TextColor = ControlWindowPrimitives.MutedTextColor,
+                        Width = ColStatusWidth,
+                        TextAlignment = TextAlignment.Right,
+                        VerticalAlignment = VerticalAlignment.Center
+                    }, true))
             }
         });
 
@@ -471,6 +542,17 @@ public sealed class FreeformRailDialog : AliasControlFormBase
         bodyStack.Items.Add(ControlWindowPrimitives.MakeLabeledRow("G2 Metric", _g2MetricDrop, 74));
 
         // Pinned Footer
+        var diagStack = new StackLayout
+        {
+            Orientation = Orientation.Vertical,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Spacing = 1
+        };
+        for (int i = 0; i < 4; i++)
+            diagStack.Items.Add(_diagRows[i].RowContainer);
+        _boundaryDiagPanel.Content = diagStack;
+        _boundaryDiagPanel.Visible = false;
+
         var buttonRow = new TableLayout
         {
             Spacing = new Size(4, 0),
@@ -496,6 +578,7 @@ public sealed class FreeformRailDialog : AliasControlFormBase
             {
                 ControlWindowPrimitives.CreateDivider(),
                 _statusLabel,
+                _boundaryDiagPanel,
                 _diagnosticsLabel,
                 buttonRow
             }
@@ -786,12 +869,17 @@ public sealed class FreeformRailDialog : AliasControlFormBase
         {
             _statusLabel.TextColor = Color.FromArgb(200, 45, 45);
             _statusLabel.Text = "Failed";
+            _boundaryDiagPanel.Visible = false;
+            _diagnosticsLabel.Visible = true;
+            _diagnosticsLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
             _diagnosticsLabel.Text = errorMessage ?? result?.ErrorMessage ?? "Rail solver failed.";
+            _diagnosticsLabel.ToolTip = string.Empty;
             _resolvedStructureLabel.Text = "Structure: —";
             for (int i = 0; i < 4; i++)
             {
                 _rows[i].StatusBadge.Text = "—";
                 _rows[i].StatusBadge.TextColor = ControlWindowPrimitives.MutedTextColor;
+                _diagRows[i].RowContainer.Visible = false;
             }
             return;
         }
@@ -802,10 +890,11 @@ public sealed class FreeformRailDialog : AliasControlFormBase
             $"Resolved [{modeTag}]: U(deg={srf.UDegree}, sp={srf.USpans}) × V(deg={srf.VDegree}, sp={srf.VSpans})";
 
         bool allPass = true;
-        double maxG0 = 0.0;
-        double maxG1 = 0.0;
-        double maxG2Alias = 0.0;
-        double maxG2Rel = 0.0;
+        bool anyEvaluated = false;
+        var checkMode = _definition.Parameters.ContinuityCheck;
+        double g0Tol = System.Math.Max(modelAbsoluteTolerance, 1e-6);
+
+        _boundaryDiagPanel.Visible = true;
 
         for (int i = 0; i < 4; i++)
         {
@@ -814,51 +903,90 @@ public sealed class FreeformRailDialog : AliasControlFormBase
             {
                 _rows[i].StatusBadge.Text = "—";
                 _rows[i].StatusBadge.TextColor = ControlWindowPrimitives.MutedTextColor;
+                _rows[i].StatusBadge.ToolTip = string.Empty;
+                _diagRows[i].RowContainer.Visible = false;
                 continue;
             }
 
             bool hasSurf = boundaryHasSurface is not null && i < boundaryHasSurface.Length && boundaryHasSurface[i];
-            var req = _definition.Parameters.GetBoundary(i).Continuity;
-            var eff = RailParameters.ResolveEffectiveContinuity(req, active, hasSurf);
+            var eff = result.EffectiveContinuities is { Length: >= 4 }
+                ? result.EffectiveContinuities[i]
+                : RailParameters.ResolveEffectiveContinuity(_definition.Parameters.GetBoundary(i).Continuity, active, hasSurf);
             var m = result.GetBoundaryMetrics(i);
 
-            if (eff == RailEdgeContinuity.Free)
+            Interaction.RailDisplayConduit.ResolveCheckOrderForDisplay(
+                checkMode, eff, hasSurf, m, _definition.G2Metric, g0Tol,
+                out _, out bool shouldEvaluate);
+
+            string g2Str = _definition.G2Metric == G2MetricMode.RelativePercent
+                ? $"{m.MaxCurvatureRelativeError * 100.0:F1}%"
+                : $"{m.MaxCurvatureAliasError:F3}";
+            _rows[i].StatusBadge.ToolTip = hasSurf
+                ? $"{SlotRowTitles[i]}: G0={m.MaxPositionError:F4} | G1={m.MaxTangentAngleDeg:F3}° | G2={g2Str}"
+                : $"{SlotRowTitles[i]}: G0={m.MaxPositionError:F4}";
+
+            var diagRow = _diagRows[i];
+            diagRow.RowContainer.Visible = true;
+            diagRow.MetricsLabel.Text = hasSurf
+                ? $"G0={m.MaxPositionError:F4} | G1={m.MaxTangentAngleDeg:F3}° | G2={g2Str}"
+                : $"G0={m.MaxPositionError:F4} (Curve)";
+
+            if (!shouldEvaluate)
             {
                 _rows[i].StatusBadge.Text = "Free";
                 _rows[i].StatusBadge.TextColor = ControlWindowPrimitives.MutedTextColor;
+                diagRow.ResultLabel.Text = "Free";
+                diagRow.ResultLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
+                diagRow.MetricsLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
                 continue;
             }
 
-            bool pass = Interaction.RailDisplayConduit.EvaluateBoundaryPass(
-                eff, hasSurf, m, _definition.G2Metric, modelAbsoluteTolerance);
+            anyEvaluated = true;
+            bool pass = Interaction.RailDisplayConduit.EvaluateBoundaryPassForCheck(
+                checkMode, eff, hasSurf, m, _definition.G2Metric, g0Tol);
             if (!pass)
                 allPass = false;
 
+            var statusColor = pass ? Color.FromArgb(30, 150, 65) : Color.FromArgb(205, 45, 45);
             _rows[i].StatusBadge.Text = pass ? "OK" : "FAIL";
-            _rows[i].StatusBadge.TextColor = pass ? Color.FromArgb(30, 150, 65) : Color.FromArgb(205, 45, 45);
-
-            maxG0 = System.Math.Max(maxG0, m.MaxPositionError);
-            if (eff >= RailEdgeContinuity.G1 && hasSurf)
-                maxG1 = System.Math.Max(maxG1, m.MaxTangentAngleDeg);
-            if (eff >= RailEdgeContinuity.G2 && hasSurf)
-            {
-                maxG2Alias = System.Math.Max(maxG2Alias, m.MaxCurvatureAliasError);
-                maxG2Rel = System.Math.Max(maxG2Rel, m.MaxCurvatureRelativeError);
-            }
+            _rows[i].StatusBadge.TextColor = statusColor;
+            diagRow.ResultLabel.Text = pass ? "✓" : "✗";
+            diagRow.ResultLabel.TextColor = statusColor;
+            diagRow.MetricsLabel.TextColor = pass ? ControlWindowPrimitives.MutedTextColor : Color.FromArgb(205, 45, 45);
         }
 
-        string g2Text = _definition.G2Metric == G2MetricMode.RelativePercent
-            ? $"{maxG2Rel * 100.0:F2}%"
-            : $"{maxG2Alias:F3}";
+        string checkPrefix = checkMode == AlignContinuityCheckType.ToolDefined ? string.Empty : $"[{checkMode}] ";
+        string cornerSuffix = warningArrowCount > 0 ? $" ({warningArrowCount} corner warning)" : string.Empty;
 
-        _statusLabel.TextColor = allPass ? Color.FromArgb(30, 150, 65) : Color.FromArgb(205, 115, 20);
-        _statusLabel.Text = allPass
-            ? (warningArrowCount > 0 ? $"OK ({warningArrowCount} corner warning)" : "Continuity OK")
-            : "Out of Tolerance";
+        if (!anyEvaluated)
+        {
+            _statusLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
+            _statusLabel.Text = $"{checkPrefix}All Boundaries Free";
+        }
+        else if (allPass)
+        {
+            _statusLabel.TextColor = Color.FromArgb(30, 150, 65);
+            _statusLabel.Text = $"{checkPrefix}OK{cornerSuffix}";
+        }
+        else
+        {
+            _statusLabel.TextColor = Color.FromArgb(205, 115, 20);
+            _statusLabel.Text = $"{checkPrefix}Out of Tolerance{cornerSuffix}";
+        }
 
-        string warnSuffix = result.Warnings.Count > 0 ? $" | {result.Warnings[0]}" : string.Empty;
-        _diagnosticsLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
-        _diagnosticsLabel.Text = $"G0={maxG0:F4} | G1={maxG1:F3}° | G2={g2Text}{warnSuffix}";
+        if (result.Warnings.Count > 0)
+        {
+            _diagnosticsLabel.Visible = true;
+            _diagnosticsLabel.TextColor = Color.FromArgb(195, 115, 20);
+            _diagnosticsLabel.Text = $"⚠ {result.Warnings[0]}";
+            _diagnosticsLabel.ToolTip = string.Join("\n", result.Warnings);
+        }
+        else
+        {
+            _diagnosticsLabel.Visible = false;
+            _diagnosticsLabel.Text = string.Empty;
+            _diagnosticsLabel.ToolTip = string.Empty;
+        }
     }
 
     private void UpdateConditionalVisibility()
@@ -1129,14 +1257,18 @@ public sealed class FreeformRailDialog : AliasControlFormBase
         return lbl;
     }
 
-    private static Control WrapCentered(Control control) => new TableLayout
+    private static Control WrapCentered(Control control, int width) => new Panel
     {
-        Rows =
+        Width = width,
+        Content = new TableLayout
         {
-            new TableRow(
-                new TableCell(null, true),
-                new TableCell(control, false),
-                new TableCell(null, true))
+            Rows =
+            {
+                new TableRow(
+                    new TableCell(null, true),
+                    new TableCell(control, false),
+                    new TableCell(null, true))
+            }
         }
     };
 

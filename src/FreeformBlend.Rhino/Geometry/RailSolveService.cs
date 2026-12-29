@@ -43,6 +43,30 @@ public sealed class RailSolveOutput : IDisposable
 }
 
 /// <summary>
+/// Reusable cache of resolved Rhino boundary topology, differential samples, and display curves
+/// so interactive parameter edits (continuity pills, Blend sliders, Explicit toggles) bypass
+/// expensive Brep/Curve intersections and surface evaluations when parents have not changed.
+/// </summary>
+public sealed class RailSampledInputCache : IDisposable
+{
+    public required RailResolvedTopology Topology { get; init; }
+    public required RailBoundaryInput BoundaryInput { get; init; }
+    public required Curve?[] BoundaryCurves { get; init; }
+    public required bool[] BoundaryActive { get; init; }
+    public required bool[] BoundaryHasSurface { get; init; }
+    public required int SamplesU { get; init; }
+    public required int SamplesV { get; init; }
+    public required int GenerationCount { get; init; }
+    public required int RailCount { get; init; }
+
+    public void Dispose()
+    {
+        for (int i = 0; i < BoundaryCurves.Length; i++)
+            BoundaryCurves[i]?.Dispose();
+    }
+}
+
+/// <summary>
 /// Central service evaluating a <see cref="RailDefinition"/> into a disposable <see cref="RailSolveOutput"/>.
 /// </summary>
 public static class RailSolveService
@@ -53,6 +77,25 @@ public static class RailSolveService
         out RailSolveOutput? output,
         out string? error)
     {
+        RailSampledInputCache? noCache = null;
+        try
+        {
+            return TrySolve(doc, def, out output, out error, ref noCache, isHistoryReplay: false);
+        }
+        finally
+        {
+            noCache?.Dispose();
+        }
+    }
+
+    public static bool TrySolve(
+        RhinoDoc doc,
+        RailDefinition def,
+        out RailSolveOutput? output,
+        out string? error,
+        ref RailSampledInputCache? cache,
+        bool isHistoryReplay = false)
+    {
         output = null;
         error = null;
 
@@ -62,10 +105,158 @@ public static class RailSolveService
             return false;
         }
 
-        var contexts = new SampledBoundaryContext?[4];
-        var curves = new Curve?[4];
+        var p = def.Parameters;
+        bool useCache = cache is not null
+            && cache.GenerationCount == p.EffectiveGenerationCount
+            && cache.RailCount == p.EffectiveRailCount;
+
         NurbsSurface? nurbs = null;
         Brep? brep = null;
+        Curve?[] outputCurves = new Curve?[4];
+        bool transferred = false;
+
+        try
+        {
+            RailSampledInputCache? activeCache = useCache ? cache : null;
+            int requiredU;
+            int requiredV;
+
+            if (isHistoryReplay)
+            {
+                requiredU = !p.ExplicitControl ? 49 : 33;
+                requiredV = !p.ExplicitControl ? 49 : 33;
+            }
+            else if (activeCache is not null)
+            {
+                int maxSegsU = System.Math.Max(
+                    activeCache.Topology.Rail1.Segments.Count,
+                    activeCache.Topology.Rail2.HasValue ? activeCache.Topology.Rail2.Value.Segments.Count : 1);
+                int maxSegsV = System.Math.Max(
+                    activeCache.Topology.Gen1.Segments.Count,
+                    activeCache.Topology.Gen2.HasValue ? activeCache.Topology.Gen2.Value.Segments.Count : 1);
+                ComputeRequiredSamples(p, maxSegsU, maxSegsV, isHistoryReplay: false, out requiredU, out requiredV);
+            }
+            else
+            {
+                requiredU = int.MaxValue;
+                requiredV = int.MaxValue;
+            }
+
+            if (activeCache is null || activeCache.SamplesU < requiredU || activeCache.SamplesV < requiredV)
+            {
+                if (!TryBuildSampledCache(doc, def, isHistoryReplay, out var rebuilt, out string? sampleErr) || rebuilt is null)
+                {
+                    error = sampleErr ?? "Failed to resolve Rail boundary topology.";
+                    return false;
+                }
+
+                cache?.Dispose();
+                cache = rebuilt;
+                activeCache = rebuilt;
+            }
+
+            var topo = activeCache.Topology;
+            var boundaryInput = activeCache.BoundaryInput;
+            var active = (bool[])activeCache.BoundaryActive.Clone();
+            var hasSurface = (bool[])activeCache.BoundaryHasSurface.Clone();
+
+            // Always duplicate cached curves because RailSolveOutput.Dispose() owns and disposes its curves.
+            for (int s = 0; s < 4; s++)
+                outputCurves[s] = activeCache.BoundaryCurves[s]?.DuplicateCurve();
+
+            double posTol = System.Math.Max(doc.ModelAbsoluteTolerance, 1e-6);
+            RailSolveResult solved = RailSolver.Solve(boundaryInput, p, positionTolerance: posTol);
+            if (!solved.Success || solved.Surface is null)
+            {
+                error = solved.ErrorMessage ?? "Rail solver did not produce a valid surface.";
+                return false;
+            }
+
+            nurbs = RhinoSurfaceBuilder.ToNurbsSurface(solved.Surface);
+            brep = nurbs.ToBrep() ?? throw new InvalidOperationException("Failed to convert Rail NurbsSurface to Brep.");
+
+            var midpoints = new Point3d[4];
+            midpoints[0] = EvaluateSurfacePoint(solved.Surface, 0.0, 0.5, topo.Gen1.Midpoint);
+            midpoints[1] = active[1] ? EvaluateSurfacePoint(solved.Surface, 1.0, 0.5, topo.Gen2!.Value.Midpoint) : Point3d.Unset;
+            midpoints[2] = EvaluateSurfacePoint(solved.Surface, 0.5, 0.0, topo.Rail1.Midpoint);
+            midpoints[3] = active[3] ? EvaluateSurfacePoint(solved.Surface, 0.5, 1.0, topo.Rail2!.Value.Midpoint) : Point3d.Unset;
+
+            output = new RailSolveOutput
+            {
+                SolveResult = solved,
+                Surface = nurbs,
+                Brep = brep,
+                BoundaryInput = boundaryInput,
+                ResolvedTopology = topo,
+                BoundaryCurves = outputCurves,
+                BoundaryMidpoints = midpoints,
+                BoundaryActive = active,
+                BoundaryHasSurface = hasSurface
+            };
+
+            transferred = true;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
+        finally
+        {
+            if (!transferred)
+            {
+                nurbs?.Dispose();
+                brep?.Dispose();
+                for (int s = 0; s < 4; s++)
+                    outputCurves[s]?.Dispose();
+            }
+        }
+    }
+
+    private static void ComputeRequiredSamples(
+        RailParameters p,
+        int maxSegsU,
+        int maxSegsV,
+        bool isHistoryReplay,
+        out int samplesU,
+        out int samplesV)
+    {
+        if (isHistoryReplay)
+        {
+            samplesU = !p.ExplicitControl
+                ? System.Math.Clamp(System.Math.Max(33, maxSegsU * 17), 33, 49)
+                : 33;
+            samplesV = !p.ExplicitControl
+                ? System.Math.Clamp(System.Math.Max(33, maxSegsV * 17), 33, 49)
+                : 33;
+            return;
+        }
+
+        int explicitUCount = System.Math.Clamp(p.UDegree, 1, 9) + System.Math.Clamp(p.USpans, 1, SingleSpanBlendSolver.MaxExplicitSpans);
+        int explicitVCount = System.Math.Clamp(p.VDegree, 1, 9) + System.Math.Clamp(p.VSpans, 1, SingleSpanBlendSolver.MaxExplicitSpans);
+
+        samplesU = !p.ExplicitControl
+            ? System.Math.Clamp(System.Math.Max(65, maxSegsU * 25), 65, 129)
+            : System.Math.Clamp(System.Math.Max(33, System.Math.Max(maxSegsU * 17, explicitUCount * 3 + 1)), 33, 129);
+
+        samplesV = !p.ExplicitControl
+            ? System.Math.Clamp(System.Math.Max(65, maxSegsV * 25), 65, 129)
+            : System.Math.Clamp(System.Math.Max(33, System.Math.Max(maxSegsV * 17, explicitVCount * 3 + 1)), 33, 129);
+    }
+
+    private static bool TryBuildSampledCache(
+        RhinoDoc doc,
+        RailDefinition def,
+        bool isHistoryReplay,
+        out RailSampledInputCache? built,
+        out string? error)
+    {
+        built = null;
+        error = null;
+
+        var contexts = new SampledBoundaryContext?[4];
+        var curves = new Curve?[4];
         bool transferred = false;
 
         try
@@ -84,32 +275,22 @@ public static class RailSolveService
                 topo.Gen1.Segments.Count,
                 topo.Gen2.HasValue ? topo.Gen2.Value.Segments.Count : 1);
 
-            int explicitUCount = System.Math.Clamp(p.UDegree, 1, 9) + System.Math.Clamp(p.USpans, 1, SingleSpanBlendSolver.MaxExplicitSpans);
-            int explicitVCount = System.Math.Clamp(p.VDegree, 1, 9) + System.Math.Clamp(p.VSpans, 1, SingleSpanBlendSolver.MaxExplicitSpans);
+            ComputeRequiredSamples(p, maxSegsU, maxSegsV, isHistoryReplay, out int samplesU, out int samplesV);
 
-            int samplesU = !p.ExplicitControl
-                ? System.Math.Clamp(System.Math.Max(65, maxSegsU * 25), 65, 129)
-                : System.Math.Clamp(System.Math.Max(33, System.Math.Max(maxSegsU * 17, explicitUCount * 3 + 1)), 33, 129);
-
-            int samplesV = !p.ExplicitControl
-                ? System.Math.Clamp(System.Math.Max(65, maxSegsV * 25), 65, 129)
-                : System.Math.Clamp(System.Math.Max(33, System.Math.Max(maxSegsV * 17, explicitVCount * 3 + 1)), 33, 129);
-
-            // Compute inward reference points and adjacent departure tangents for each boundary slot.
             Point3d[] interiorRefs =
             [
-                topo.Gen2.HasValue ? topo.Gen2.Value.Midpoint : topo.Rail1.Midpoint, // Slot 0 (Gen 1)
-                topo.Gen1.Midpoint,                                                  // Slot 1 (Gen 2)
-                topo.Rail2.HasValue ? topo.Rail2.Value.Midpoint : topo.Gen1.Midpoint,// Slot 2 (Rail 1)
-                topo.Rail1.Midpoint                                                  // Slot 3 (Rail 2)
+                topo.Gen2.HasValue ? topo.Gen2.Value.Midpoint : topo.Rail1.Midpoint,
+                topo.Gen1.Midpoint,
+                topo.Rail2.HasValue ? topo.Rail2.Value.Midpoint : topo.Gen1.Midpoint,
+                topo.Rail1.Midpoint
             ];
 
             Vector3d[] startInward =
             [
-                topo.Rail1.StartTangent,                                             // Gen 1 start (v=0): Rail 1 departs +U
-                -topo.Rail1.EndTangent,                                              // Gen 2 start (v=0): Rail 1 departs -U
-                topo.Gen1.StartTangent,                                              // Rail 1 start (u=0): Gen 1 departs +V
-                -topo.Gen1.EndTangent                                                // Rail 2 start (u=0): Gen 1 departs -V
+                topo.Rail1.StartTangent,
+                -topo.Rail1.EndTangent,
+                topo.Gen1.StartTangent,
+                -topo.Gen1.EndTangent
             ];
 
             Vector3d[] endInward =
@@ -164,34 +345,17 @@ public static class RailSolveService
                 MonoGen2AttachV = topo.MonoGen2AttachV
             };
 
-            double posTol = System.Math.Max(doc.ModelAbsoluteTolerance, 1e-6);
-            RailSolveResult solved = RailSolver.Solve(boundaryInput, p, positionTolerance: posTol);
-            if (!solved.Success || solved.Surface is null)
+            built = new RailSampledInputCache
             {
-                error = solved.ErrorMessage ?? "Rail solver did not produce a valid surface.";
-                return false;
-            }
-
-            nurbs = RhinoSurfaceBuilder.ToNurbsSurface(solved.Surface);
-            brep = nurbs.ToBrep() ?? throw new InvalidOperationException("Failed to convert Rail NurbsSurface to Brep.");
-
-            var midpoints = new Point3d[4];
-            midpoints[0] = EvaluateSurfacePoint(solved.Surface, 0.0, 0.5, topo.Gen1.Midpoint);
-            midpoints[1] = active[1] ? EvaluateSurfacePoint(solved.Surface, 1.0, 0.5, topo.Gen2!.Value.Midpoint) : Point3d.Unset;
-            midpoints[2] = EvaluateSurfacePoint(solved.Surface, 0.5, 0.0, topo.Rail1.Midpoint);
-            midpoints[3] = active[3] ? EvaluateSurfacePoint(solved.Surface, 0.5, 1.0, topo.Rail2!.Value.Midpoint) : Point3d.Unset;
-
-            output = new RailSolveOutput
-            {
-                SolveResult = solved,
-                Surface = nurbs,
-                Brep = brep,
+                Topology = topo,
                 BoundaryInput = boundaryInput,
-                ResolvedTopology = topo,
                 BoundaryCurves = curves,
-                BoundaryMidpoints = midpoints,
                 BoundaryActive = active,
-                BoundaryHasSurface = hasSurface
+                BoundaryHasSurface = hasSurface,
+                SamplesU = samplesU,
+                SamplesV = samplesV,
+                GenerationCount = p.EffectiveGenerationCount,
+                RailCount = p.EffectiveRailCount
             };
 
             transferred = true;
@@ -209,8 +373,6 @@ public static class RailSolveService
 
             if (!transferred)
             {
-                nurbs?.Dispose();
-                brep?.Dispose();
                 for (int s = 0; s < 4; s++)
                     curves[s]?.Dispose();
             }

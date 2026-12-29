@@ -1,4 +1,5 @@
 using System;
+using FreeformBlend.Core.Analysis;
 using FreeformBlend.Core.Math;
 using FreeformBlend.Core.Models;
 using FreeformBlend.Core.Rail;
@@ -550,5 +551,147 @@ public sealed class RailSolverTests
             new RailBoundaryInput { Gen1 = validCurve, Rail1 = validCurve },
             new RailParameters { GenerationCount = 1, RailCount = 2 });
         Assert.False(rMissingRail2.Success);
+    }
+
+    [Theory]
+    [InlineData(0.0)]
+    [InlineData(1.0)]
+    public void MonoRail_2G1R_GenBlendExtremes_AreMonotoneWithZeroOvershoot(double genBlendValue)
+    {
+        var rail1 = MakeFreeCurve(u => new Vec3(10.0 * u, 0.0, 0.0));
+        var gen1 = MakeFreeCurve(v => new Vec3(0.0, 2.0 * v, 0.0));
+        var gen2 = MakeFreeCurve(v => new Vec3(10.0, 10.0 * v, 0.0));
+        var input = new RailBoundaryInput { Gen1 = gen1, Gen2 = gen2, Rail1 = rail1 };
+
+        var res = RailSolver.Solve(input, new RailParameters
+        {
+            GenerationCount = 2,
+            RailCount = 1,
+            GenBlendValue = genBlendValue,
+            ExplicitControl = true,
+            UDegree = 3,
+            USpans = 1,
+            VDegree = 1,
+            VSpans = 1
+        });
+
+        Assert.True(res.Success, res.ErrorMessage);
+        var srf = res.Surface!;
+        Assert.True(srf.UDegree >= 3);
+
+        // Control points along v=1 edge must be strictly monotone in Y within [2.0, 10.0] (zero Runge overshoot).
+        int nU = srf.UCount;
+        int nV = srf.VCount;
+        for (int i = 0; i < nU; i++)
+        {
+            double y = srf.ControlPoints[i, nV - 1].Y;
+            Assert.InRange(y, 2.0 - 1e-6, 10.0 + 1e-6);
+            if (i > 0)
+                Assert.True(y >= srf.ControlPoints[i - 1, nV - 1].Y - 1e-6,
+                    $"CV Y overshoot/reversal at i={i}: prev={srf.ControlPoints[i - 1, nV - 1].Y}, cur={y}");
+        }
+
+        // Dense surface samples along v=1 edge must be strictly monotone in Y within [2.0, 10.0].
+        double prevY = double.NegativeInfinity;
+        for (int k = 0; k <= 40; k++)
+        {
+            double u = k / 40.0;
+            BSplineBasis.EvaluateSurface(srf, u, 1.0, out Vec3 p, out _, out _, out _, out _, out _);
+            Assert.InRange(p.Y, 2.0 - 1e-6, 10.0 + 1e-6);
+            Assert.True(p.Y >= prevY - 1e-6, $"Sample Y reversal at u={u}: prev={prevY}, cur={p.Y}");
+            prevY = p.Y;
+        }
+    }
+
+    [Fact]
+    public void MonoRail_1G1R_LongRibbonG2_HasUniformAliasStyleCvSpacing()
+    {
+        // 10:1 slender curved ribbon (length 50 along X, width 5 along Y) on a gently curved cylindrical surface.
+        static (double Z, double Zx, double Zy, double Zxx, double Zxy, double Zyy) Field(double x, double y)
+        {
+            double z = 0.01 * y * y;
+            return (z, 0.0, 0.02 * y, 0.0, 0.0, 0.02);
+        }
+
+        var rail1 = MakeHeightfieldBoundary(u => (50.0 * u, 0.0), Field, _ => Vec3.YAxis, count: 49);
+        var gen1 = MakeHeightfieldBoundary(v => (0.0, 5.0 * v), Field, _ => Vec3.XAxis, count: 33);
+        var input = new RailBoundaryInput { Gen1 = gen1, Rail1 = rail1 };
+
+        var res = RailSolver.Solve(input, new RailParameters
+        {
+            GenerationCount = 1,
+            RailCount = 1,
+            MonoSweepMode = MonoRailSweepMode.Natural,
+            Gen1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+            Rail1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G2 },
+            ExplicitControl = true,
+            UDegree = 3,
+            USpans = 1,
+            VDegree = 3,
+            VSpans = 1
+        });
+
+        Assert.True(res.Success, res.ErrorMessage);
+        Assert.Equal(RailEdgeContinuity.G2, res.EffectiveContinuities[2]);
+        Assert.True(res.Rail1Metrics.MaxPositionError <= 1e-3, $"Rail1 G0={res.Rail1Metrics.MaxPositionError}");
+        Assert.True(res.Rail1Metrics.MaxTangentAngleDeg <= 0.1, $"Rail1 G1={res.Rail1Metrics.MaxTangentAngleDeg}");
+        Assert.True(res.Rail1Metrics.MaxCurvatureAliasError <= 0.05 || res.Rail1Metrics.MaxCurvatureAbsoluteError <= 1e-5,
+            $"Rail1 G2 alias={res.Rail1Metrics.MaxCurvatureAliasError}");
+
+        // Verify V-direction CV step lengths are uniform (no Row-1 blowup from 50mm diagonal patchScale).
+        var srf = res.Surface!;
+        for (int i = 0; i < srf.UCount; i++)
+        {
+            double minSeg = double.MaxValue;
+            double maxSeg = 0.0;
+            for (int j = 0; j < srf.VCount - 1; j++)
+            {
+                double d = Vec3.Distance(srf.ControlPoints[i, j], srf.ControlPoints[i, j + 1]);
+                minSeg = System.Math.Min(minSeg, d);
+                maxSeg = System.Math.Max(maxSeg, d);
+            }
+
+            Assert.True(maxSeg <= minSeg * 2.0,
+                $"Column {i} CV spacing non-uniform: min={minSeg:F4}, max={maxSeg:F4}");
+        }
+    }
+
+    [Fact]
+    public void ContinuityAnalyzer_ComputeCurvatureErrors_ConsistentNearFlatSuppression()
+    {
+        // Near-flat curvature noise below 1e-5 must suppress both aliasErr and relErr to exact 0.0.
+        ContinuityAnalyzer.ComputeCurvatureErrors(1e-6, -2e-6, out double absFlat, out double aliasFlat, out double relFlat);
+        Assert.Equal(3e-6, absFlat, precision: 12);
+        Assert.Equal(0.0, aliasFlat);
+        Assert.Equal(0.0, relFlat);
+
+        // Above threshold, alias and relErr must match AnalyzeSingleBoundary exactly.
+        ContinuityAnalyzer.ComputeCurvatureErrors(0.025, 0.020, out double absCurved, out double aliasCurved, out double relCurved);
+        Assert.Equal(0.005, absCurved, precision: 12);
+        Assert.Equal(0.005 / 0.045, aliasCurved, precision: 12);
+        Assert.Equal(0.25, relCurved, precision: 12);
+
+        // Cross-check against AnalyzeSingleBoundary on a flat boundary.
+        static (double Z, double Zx, double Zy, double Zxx, double Zxy, double Zyy) Flat(double x, double y) =>
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        var rail1 = MakeHeightfieldBoundary(u => (10.0 * u, 0.0), Flat, _ => Vec3.YAxis);
+        var gen1 = MakeFreeCurve(v => new Vec3(0.0, 5.0 * v, 0.0));
+        var res = RailSolver.Solve(
+            new RailBoundaryInput { Gen1 = gen1, Rail1 = rail1 },
+            new RailParameters
+            {
+                GenerationCount = 1,
+                RailCount = 1,
+                Gen1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G0 },
+                Rail1 = new RailEdgeSettings { Continuity = RailEdgeContinuity.G2 },
+                ExplicitControl = true,
+                UDegree = 3,
+                USpans = 1,
+                VDegree = 3,
+                VSpans = 1
+            });
+        Assert.True(res.Success, res.ErrorMessage);
+        Assert.Equal(0.0, res.Rail1Metrics.MaxCurvatureAliasError);
+        Assert.Equal(0.0, res.Rail1Metrics.MaxCurvatureRelativeError);
     }
 }
