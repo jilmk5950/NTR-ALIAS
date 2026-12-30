@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="fb-smooth-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8BD0FF"/>
+      <stop offset="100%" stop-color="#3579BF"/>
+    </linearGradient>
+    <linearGradient id="fb-smooth-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFE082"/>
+      <stop offset="100%" stop-color="#E68615"/>
+    </linearGradient>
+  </defs>
+  <!-- Top-left faceted 4-quad input surface (plugin signature blue) -->
+  <path d="M 4.5 21.8 L 4.5 14.8 L 3.4 7.8 L 10.2 5.6 L 15.0 2.8 L 21.6 5.8 L 16.6 8.5 L 9.8 10.8 L 10.6 17.6 L 10.6 24.6 Z" fill="url(#fb-smooth-blue)" stroke="#183654" stroke-width="1.35" stroke-linejoin="round"/>
+  <!-- Subtle top-facet highlight to accentuate angular creases -->
+  <path d="M 3.4 7.8 L 10.2 5.6 L 15.0 2.8 L 21.6 5.8 L 16.6 8.5 L 9.8 10.8 Z" fill="#FFFFFF" fill-opacity="0.22"/>
+  <!-- Facet crease lines -->
+  <path d="M 4.5 14.8 L 10.6 17.6 M 3.4 7.8 L 9.8 10.8 M 10.2 5.6 L 16.6 8.5" fill="none" stroke="#183654" stroke-width="1.05" stroke-linecap="round"/>
+  <!-- Bottom-right smooth curved 4-segment output surface (plugin signature gold) -->
+  <path d="M 13.0 26.6 C 12.4 19.0, 15.8 12.6, 22.6 8.2 L 29.0 10.9 C 22.2 15.3, 18.8 21.7, 19.2 29.4 Z" fill="url(#fb-smooth-gold)" stroke="#6B3A00" stroke-width="1.35" stroke-linejoin="round"/>
+  <!-- Smooth isoparm dividers -->
+  <path d="M 13.3 21.15 L 19.6 23.85 M 15.0 16.25 L 21.4 18.95 M 18.15 11.9 L 24.55 14.6" fill="none" stroke="#8C4D00" stroke-width="1.0" stroke-linecap="round" opacity="0.8"/>
+  <!-- Center smooth transformation arrow (plugin signature emerald double-stroke) -->
+  <path d="M 10.8 11.3 L 16.9 15.45" fill="none" stroke="#065F46" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="M 16.2 11.85 L 17.4 15.8 L 13.3 16.15" fill="none" stroke="#065F46" stroke-width="3.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 10.8 11.3 L 16.9 15.45" fill="none" stroke="#10B981" stroke-width="1.75" stroke-linecap="round"/>
+  <path d="M 16.2 11.85 L 17.4 15.8 L 13.3 16.15" fill="none" stroke="#10B981" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

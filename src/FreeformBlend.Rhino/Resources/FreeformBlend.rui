@@ -62,6 +62,9 @@
       <tool_bar_item guid="795f98c7-ef19-17cf-395a-7f67d657afcc">
         <left_macro_id>6f436a3c-bd7d-4651-3ee9-c52296ce38e4</left_macro_id>
       </tool_bar_item>
+      <tool_bar_item guid="55eeb9e6-290f-206f-a78f-7f1f226a3a57">
+        <left_macro_id>14ecfae9-7c3c-d2f6-5279-fa04fd3b1128</left_macro_id>
+      </tool_bar_item>
       <tool_bar_item guid="96b5dd88-d97e-5502-fdb0-8c2c9d2e7d25">
         <left_macro_id>2981f015-8ed4-4d95-5b6d-e141f7796fe8</left_macro_id>
       </tool_bar_item>
@@ -352,6 +355,21 @@
         <locale_2052>PlanHull</locale_2052>
       </button_text>
       <script>! _FreeformPlanarizeHull</script>
+    </macro_item>
+    <macro_item guid="14ecfae9-7c3c-d2f6-5279-fa04fd3b1128" bitmap_id="c0adb5aa-b2df-44ab-19e1-9fccff9ab3e7">
+      <text>
+        <locale_1033>Freeform Smooth (曲面/曲线光顺)</locale_1033>
+        <locale_2052>Freeform Smooth (曲面/曲线光顺)</locale_2052>
+      </text>
+      <tooltip>
+        <locale_1033>Freeform Smooth (曲面/曲线光顺)</locale_1033>
+        <locale_2052>Freeform Smooth (曲面/曲线光顺)</locale_2052>
+      </tooltip>
+      <button_text>
+        <locale_1033>Smooth</locale_1033>
+        <locale_2052>Smooth</locale_2052>
+      </button_text>
+      <script>! _FreeformSmooth</script>
     </macro_item>
     <macro_item guid="2981f015-8ed4-4d95-5b6d-e141f7796fe8" bitmap_id="e492fc73-2adf-1044-4570-083db5cc9553">
       <text>
@@ -991,6 +1009,66 @@
           <!-- Projection arrow -->
           <path d="M 16 14.5 L 16 21.2" fill="none" stroke="#10B981" stroke-width="1.5" stroke-linecap="round"/>
           <path d="M 13.8 19.2 L 16 21.6 L 18.2 19.2" fill="none" stroke="#10B981" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </dark>
+    </icon>
+    <icon guid="c0adb5aa-b2df-44ab-19e1-9fccff9ab3e7" name="FreeformSmooth.svg">
+      <light>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-smooth-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#8BD0FF"/>
+              <stop offset="100%" stop-color="#3579BF"/>
+            </linearGradient>
+            <linearGradient id="fb-smooth-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#FFE082"/>
+              <stop offset="100%" stop-color="#E68615"/>
+            </linearGradient>
+          </defs>
+          <!-- Top-left faceted 4-quad input surface (plugin signature blue) -->
+          <path d="M 4.5 21.8 L 4.5 14.8 L 3.4 7.8 L 10.2 5.6 L 15.0 2.8 L 21.6 5.8 L 16.6 8.5 L 9.8 10.8 L 10.6 17.6 L 10.6 24.6 Z" fill="url(#fb-smooth-blue)" stroke="#183654" stroke-width="1.35" stroke-linejoin="round"/>
+          <!-- Subtle top-facet highlight to accentuate angular creases -->
+          <path d="M 3.4 7.8 L 10.2 5.6 L 15.0 2.8 L 21.6 5.8 L 16.6 8.5 L 9.8 10.8 Z" fill="#FFFFFF" fill-opacity="0.22"/>
+          <!-- Facet crease lines -->
+          <path d="M 4.5 14.8 L 10.6 17.6 M 3.4 7.8 L 9.8 10.8 M 10.2 5.6 L 16.6 8.5" fill="none" stroke="#183654" stroke-width="1.05" stroke-linecap="round"/>
+          <!-- Bottom-right smooth curved 4-segment output surface (plugin signature gold) -->
+          <path d="M 13.0 26.6 C 12.4 19.0, 15.8 12.6, 22.6 8.2 L 29.0 10.9 C 22.2 15.3, 18.8 21.7, 19.2 29.4 Z" fill="url(#fb-smooth-gold)" stroke="#6B3A00" stroke-width="1.35" stroke-linejoin="round"/>
+          <!-- Smooth isoparm dividers -->
+          <path d="M 13.3 21.15 L 19.6 23.85 M 15.0 16.25 L 21.4 18.95 M 18.15 11.9 L 24.55 14.6" fill="none" stroke="#8C4D00" stroke-width="1.0" stroke-linecap="round" opacity="0.8"/>
+          <!-- Center smooth transformation arrow (plugin signature emerald double-stroke) -->
+          <path d="M 10.8 11.3 L 16.9 15.45" fill="none" stroke="#065F46" stroke-width="3.2" stroke-linecap="round"/>
+          <path d="M 16.2 11.85 L 17.4 15.8 L 13.3 16.15" fill="none" stroke="#065F46" stroke-width="3.0" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M 10.8 11.3 L 16.9 15.45" fill="none" stroke="#10B981" stroke-width="1.75" stroke-linecap="round"/>
+          <path d="M 16.2 11.85 L 17.4 15.8 L 13.3 16.15" fill="none" stroke="#10B981" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </light>
+      <dark>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+          <defs>
+            <linearGradient id="fb-smooth-blue" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#8BD0FF"/>
+              <stop offset="100%" stop-color="#3579BF"/>
+            </linearGradient>
+            <linearGradient id="fb-smooth-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#FFE082"/>
+              <stop offset="100%" stop-color="#E68615"/>
+            </linearGradient>
+          </defs>
+          <!-- Top-left faceted 4-quad input surface (plugin signature blue) -->
+          <path d="M 4.5 21.8 L 4.5 14.8 L 3.4 7.8 L 10.2 5.6 L 15.0 2.8 L 21.6 5.8 L 16.6 8.5 L 9.8 10.8 L 10.6 17.6 L 10.6 24.6 Z" fill="url(#fb-smooth-blue)" stroke="#183654" stroke-width="1.35" stroke-linejoin="round"/>
+          <!-- Subtle top-facet highlight to accentuate angular creases -->
+          <path d="M 3.4 7.8 L 10.2 5.6 L 15.0 2.8 L 21.6 5.8 L 16.6 8.5 L 9.8 10.8 Z" fill="#FFFFFF" fill-opacity="0.22"/>
+          <!-- Facet crease lines -->
+          <path d="M 4.5 14.8 L 10.6 17.6 M 3.4 7.8 L 9.8 10.8 M 10.2 5.6 L 16.6 8.5" fill="none" stroke="#183654" stroke-width="1.05" stroke-linecap="round"/>
+          <!-- Bottom-right smooth curved 4-segment output surface (plugin signature gold) -->
+          <path d="M 13.0 26.6 C 12.4 19.0, 15.8 12.6, 22.6 8.2 L 29.0 10.9 C 22.2 15.3, 18.8 21.7, 19.2 29.4 Z" fill="url(#fb-smooth-gold)" stroke="#6B3A00" stroke-width="1.35" stroke-linejoin="round"/>
+          <!-- Smooth isoparm dividers -->
+          <path d="M 13.3 21.15 L 19.6 23.85 M 15.0 16.25 L 21.4 18.95 M 18.15 11.9 L 24.55 14.6" fill="none" stroke="#8C4D00" stroke-width="1.0" stroke-linecap="round" opacity="0.8"/>
+          <!-- Center smooth transformation arrow (plugin signature emerald double-stroke) -->
+          <path d="M 10.8 11.3 L 16.9 15.45" fill="none" stroke="#065F46" stroke-width="3.2" stroke-linecap="round"/>
+          <path d="M 16.2 11.85 L 17.4 15.8 L 13.3 16.15" fill="none" stroke="#065F46" stroke-width="3.0" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M 10.8 11.3 L 16.9 15.45" fill="none" stroke="#10B981" stroke-width="1.75" stroke-linecap="round"/>
+          <path d="M 16.2 11.85 L 17.4 15.8 L 13.3 16.15" fill="none" stroke="#10B981" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
       </dark>
     </icon>

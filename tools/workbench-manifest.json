@@ -373,6 +373,32 @@
       ]
     },
     {
+      "id": "FreeformSmooth",
+      "shortText": "Smooth",
+      "zhName": "曲面/曲线光顺",
+      "group": "surface-edit",
+      "editCommand": null,
+      "icon": "FreeformSmooth",
+      "aliasRef": "Alias 2026 — Object Edit > Smooth",
+      "status": "phase1_done",
+      "phase": "Phase 1 已交付",
+      "progress": 90,
+      "summary": "原地修改（In-Place）曲面与曲线控制点光顺命令，基于 Greville 加权保曲率与切向间距匀化算法，支持整物体或单行 Hull 光顺、G0/G1/G2 边界锁定及 Coons-Gordon 边缘影响。",
+      "completed": [
+        "Greville 加权四点/三点拉格朗日保曲率光顺与切向间距匀化，保留阶数、节点向量与有理权重",
+        "支持 SmoothU / SmoothV 方向隔离、Smoothing Factor、Undo 插值及迭代步数控制",
+        "支持 Fixed Edges（G0/G1/G2 边界行锁定）与 Coons-Gordon Edge Influence 混合",
+        "支持 Whole Object 与 Hull Rows 目标范围及精确 3D 偏差评估",
+        "SVG 图标、RUI 工具栏接入与 Workbench 清单登记"
+      ],
+      "backlog": [],
+      "knownIssues": [],
+      "docs": [],
+      "filePatterns": [
+        "Smooth"
+      ]
+    },
+    {
       "id": "FreeformTrimConvert",
       "shortText": "TrimConv",
       "zhName": "修剪面转换",

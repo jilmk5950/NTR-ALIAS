@@ -8,6 +8,7 @@ using FreeformBlend.Core.Models;
 using FreeformBlend.Core.PlanarizeCurve;
 using FreeformBlend.Core.PlanarizeHull;
 using FreeformBlend.Core.Rail;
+using FreeformBlend.Core.Smooth;
 using FreeformBlend.Core.Solver;
 using FreeformBlend.Core.Square;
 using FreeformBlend.Core.Stretch;
@@ -1141,6 +1142,53 @@ public sealed class FreeformBlendPlugin : PlugIn
         Settings.SetBool("TrimConvertPref.ShowSurfaceDeviation", p.ShowSurfaceDeviation);
         Settings.SetBool("TrimConvertPref.ShowEdgeDeviations", p.ShowEdgeDeviations);
         Settings.SetBool("TrimConvertPref.ShowUVDirection", p.ShowUVDirection);
+    }
+
+    /// <summary>
+    /// Reads persisted tool and display preferences for FreeformSmooth.
+    /// Undo and TargetScope are intentionally not persisted across sessions.
+    /// </summary>
+    public SmoothParameters ReadSmoothPreferences()
+    {
+        return new SmoothParameters
+        {
+            SmoothU = Settings.GetBool("SmoothPref.SmoothU", true),
+            SmoothV = Settings.GetBool("SmoothPref.SmoothV", true),
+            SmoothingFactor = System.Math.Clamp(
+                Settings.GetDouble("SmoothPref.SmoothingFactor", SmoothParameters.DefaultSmoothingFactor),
+                SmoothParameters.MinSmoothingFactor,
+                SmoothParameters.MaxSmoothingFactor),
+            FixedEdges = Settings.GetBool("SmoothPref.FixedEdges", true),
+            BoundaryProtection = (SmoothBoundaryProtection)System.Math.Clamp(
+                Settings.GetInteger("SmoothPref.BoundaryProtection", (int)SmoothBoundaryProtection.G0), 0, 2),
+            EdgeInfluence = System.Math.Clamp(
+                Settings.GetDouble("SmoothPref.EdgeInfluence", SmoothParameters.DefaultEdgeInfluence),
+                SmoothParameters.MinEdgeInfluence,
+                SmoothParameters.MaxEdgeInfluence),
+            ProxyDisplay = Settings.GetBool("SmoothPref.ProxyDisplay", true),
+            CheckDeviation = Settings.GetBool("SmoothPref.CheckDeviation", false),
+            KeepOriginals = Settings.GetBool("SmoothPref.KeepOriginals", false)
+        };
+    }
+
+    /// <summary>
+    /// Persists tool and display preferences for FreeformSmooth across sessions.
+    /// Undo and TargetScope are intentionally excluded so each session starts cleanly.
+    /// </summary>
+    public void SaveSmoothPreferences(SmoothParameters p)
+    {
+        if (p is null)
+            return;
+
+        Settings.SetBool("SmoothPref.SmoothU", p.SmoothU);
+        Settings.SetBool("SmoothPref.SmoothV", p.SmoothV);
+        Settings.SetDouble("SmoothPref.SmoothingFactor", p.EffectiveSmoothingFactor);
+        Settings.SetBool("SmoothPref.FixedEdges", p.FixedEdges);
+        Settings.SetInteger("SmoothPref.BoundaryProtection", (int)p.BoundaryProtection);
+        Settings.SetDouble("SmoothPref.EdgeInfluence", p.EffectiveEdgeInfluence);
+        Settings.SetBool("SmoothPref.ProxyDisplay", p.ProxyDisplay);
+        Settings.SetBool("SmoothPref.CheckDeviation", p.CheckDeviation);
+        Settings.SetBool("SmoothPref.KeepOriginals", p.KeepOriginals);
     }
 
     /// <summary>
