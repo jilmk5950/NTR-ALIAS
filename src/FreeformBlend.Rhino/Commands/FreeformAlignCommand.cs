@@ -386,6 +386,7 @@ public sealed class FreeformAlignCommand : Command
             definition.InputFaceIndex = inputInfo.FaceIndex;
             definition.InputSide = inputInfo.BoundarySide;
             definition.MasterSegments = masterRefs;
+            definition.CosSupportObjectIds = new List<Guid>(masterSpec.CosSupportObjectIds);
             definition.BaseSurfaceSnapshot = AlignDefinition.CloneSurfaceData(baseSrf);
 
             var p = definition.Parameters;
@@ -668,7 +669,23 @@ public sealed class FreeformAlignCommand : Command
                     if (resolved.Count > 0)
                         seg = resolved[0];
                     if (cosCount > 0)
+                    {
                         RhinoApp.WriteLine("FreeformAlign: Detected Curve-on-Surface (COS) master -> Surface U/V & Vector modes enabled.");
+                    }
+                    else if (!seg.IsCurveOnSurface && masterRef.Curve() is { } masterCrv &&
+                        CosSupportResolver.TryFindMultiSurfaceSupports(
+                            doc,
+                            masterCrv,
+                            CosSupportResolver.GetDefaultCosTolerance(doc),
+                            inputCurveId,
+                            out _,
+                            out Guid primarySupId,
+                            out int primaryFaceIdx,
+                            out int distinctFaces))
+                    {
+                        seg = seg with { SupportObjectId = primarySupId, SupportFaceIndex = primaryFaceIdx };
+                        RhinoApp.WriteLine($"FreeformAlign: Detected multi-surface Curve-on-Surface (COS) master ({distinctFaces} face(s)) -> Surface U/V & Vector modes enabled.");
+                    }
                 }
 
                 masterSpec = CurveAlignMasterSpec.FromSegment(seg);
@@ -995,13 +1012,35 @@ public sealed class FreeformAlignCommand : Command
                 segs = new List<BoundarySegmentRef> { seed };
             }
 
-            // Automatically detect Curve-on-Surface support faces for standalone master curves.
+            // Automatically detect Curve-on-Surface support faces (single or multi-surface) for standalone master curves.
+            List<Guid>? cosSupportIds = null;
             if (autoCos)
             {
                 segs = CosSupportResolver.ResolveCosSupportsInteractive(
                     doc, segs, "Master", autoCos: true, forcePickSupport: false, out int cosCount);
                 if (cosCount > 0)
+                {
                     RhinoApp.WriteLine($"FreeformAlign: Detected {cosCount} Curve-on-Surface (COS) master segment(s) -> G0–G3 enabled.");
+                }
+                else if (segs.Count == 1 && segs[0].EdgeIndex < 0 && !segs[0].IsCurveOnSurface)
+                {
+                    var crvObj = doc.Objects.FindId(segs[0].ObjectId);
+                    if (crvObj?.Geometry is Curve masterCurve &&
+                        CosSupportResolver.TryFindMultiSurfaceSupports(
+                            doc,
+                            masterCurve,
+                            CosSupportResolver.GetDefaultCosTolerance(doc),
+                            inputObjectId,
+                            out List<Guid> multiSupports,
+                            out Guid primarySupId,
+                            out int primaryFaceIdx,
+                            out int distinctFaces))
+                    {
+                        segs[0] = segs[0] with { SupportObjectId = primarySupId, SupportFaceIndex = primaryFaceIdx };
+                        cosSupportIds = multiSupports;
+                        RhinoApp.WriteLine($"FreeformAlign: Detected multi-surface Curve-on-Surface (COS) master across {multiSupports.Count} surface(s) ({distinctFaces} face(s)) -> G0–G3 enabled.");
+                    }
+                }
             }
 
             bool isChain = segs.Count > 1;
@@ -1014,7 +1053,7 @@ public sealed class FreeformAlignCommand : Command
                 masterRefs.Add(new AlignMasterRef(kind, s.ObjectId, s.EdgeIndex, s.FaceIndex, 0, 0.5, s.SupportObjectId, s.SupportFaceIndex));
             }
 
-            masterSpec = AlignMasterSpec.FromSegments(segs);
+            masterSpec = AlignMasterSpec.FromSegments(segs, cosSupportIds);
             return true;
         }
     }

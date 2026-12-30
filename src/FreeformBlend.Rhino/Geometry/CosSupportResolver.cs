@@ -271,6 +271,183 @@ public static class CosSupportResolver
         return updated;
     }
 
+    /// <summary>
+    /// Detects whether a standalone 3D curve lies continuously across one or more visible surfaces/faces
+    /// (for example a curve projected across multiple unjoined patches or polysurface faces),
+    /// returning all distinct supporting object IDs ordered by coverage along the curve.
+    /// </summary>
+    public static bool TryFindMultiSurfaceSupports(
+        RhinoDoc doc,
+        Curve curve,
+        double tolerance,
+        Guid excludeObjectId,
+        out List<Guid> supportObjectIds,
+        out Guid primarySupportObjectId,
+        out int primarySupportFaceIndex,
+        out int distinctFaceCount)
+    {
+        supportObjectIds = new List<Guid>();
+        primarySupportObjectId = Guid.Empty;
+        primarySupportFaceIndex = -1;
+        distinctFaceCount = 0;
+
+        if (doc is null || curve is null || !curve.IsValid)
+            return false;
+
+        double tol = System.Math.Max(tolerance, 1e-4);
+        BoundingBox curveBox = curve.GetBoundingBox(true);
+        if (!curveBox.IsValid)
+            return false;
+
+        BoundingBox inflatedBox = curveBox;
+        inflatedBox.Inflate(System.Math.Max(tol * 2.0, 0.05));
+
+        const int sampleCount = 25;
+        var samplePts = new Point3d[sampleCount];
+        for (int k = 0; k < sampleCount; k++)
+        {
+            double frac = (double)k / (sampleCount - 1);
+            if (!curve.NormalizedLengthParameter(frac, out double t))
+                t = curve.Domain.ParameterAt(frac);
+            samplePts[k] = curve.PointAt(t);
+        }
+
+        var ownedBreps = new List<Brep>();
+        var candidates = new List<(Guid ObjId, int FaceIdx, BrepFace Face)>();
+
+        try
+        {
+            foreach (var rhObj in doc.Objects.GetObjectList(new ObjectEnumeratorSettings
+            {
+                NormalObjects = true,
+                LockedObjects = false,
+                HiddenObjects = false,
+                DeletedObjects = false,
+                ObjectTypeFilter = ObjectType.Brep | ObjectType.Surface | ObjectType.Extrusion
+            }))
+            {
+                if (rhObj.Id == excludeObjectId)
+                    continue;
+
+                BoundingBox objBox = rhObj.Geometry.GetBoundingBox(false);
+                if (!objBox.IsValid || !BoundingBox.Intersection(inflatedBox, objBox).IsValid)
+                    continue;
+
+                if (!RhinoEdgeSampler.TryResolveBrep(rhObj.Geometry, out Brep? brep, out bool ownsBrep) || brep is null)
+                    continue;
+
+                if (ownsBrep)
+                    ownedBreps.Add(brep);
+
+                foreach (BrepFace face in brep.Faces)
+                {
+                    BoundingBox faceBox = face.GetBoundingBox(false);
+                    if (!faceBox.IsValid || !BoundingBox.Intersection(inflatedBox, faceBox).IsValid)
+                        continue;
+
+                    candidates.Add((rhObj.Id, face.FaceIndex, face));
+                }
+            }
+
+            if (candidates.Count == 0)
+                return false;
+
+            var winners = new int[sampleCount];
+            for (int k = 0; k < sampleCount; k++)
+            {
+                Point3d pt = samplePts[k];
+                bool isEndpoint = k == 0 || k == sampleCount - 1;
+                int bestIdx = -1;
+                bool bestInterior = false;
+                double bestDist = double.PositiveInfinity;
+
+                for (int c = 0; c < candidates.Count; c++)
+                {
+                    BrepFace face = candidates[c].Face;
+                    if (!face.ClosestPoint(pt, out double u, out double v))
+                        continue;
+
+                    double d = face.PointAt(u, v).DistanceTo(pt);
+                    if (d > tol)
+                        continue;
+
+                    PointFaceRelation rel = face.IsPointOnFace(u, v);
+                    if (rel == PointFaceRelation.Exterior && (!isEndpoint || d > tol * 0.5))
+                        continue;
+
+                    bool isInterior = rel == PointFaceRelation.Interior;
+                    if (bestIdx < 0 ||
+                        (isInterior && !bestInterior) ||
+                        (isInterior == bestInterior && d < bestDist))
+                    {
+                        bestIdx = c;
+                        bestInterior = isInterior;
+                        bestDist = d;
+                    }
+                }
+
+                if (bestIdx < 0)
+                    return false;
+
+                winners[k] = bestIdx;
+            }
+
+            // Clean up isolated endpoint hits caused by touching neighbor walls.
+            if (winners[0] != winners[1] && FaceCoversEndpoint(candidates[winners[1]].Face, samplePts[0], tol))
+                winners[0] = winners[1];
+            if (winners[sampleCount - 1] != winners[sampleCount - 2] &&
+                FaceCoversEndpoint(candidates[winners[sampleCount - 2]].Face, samplePts[sampleCount - 1], tol))
+            {
+                winners[sampleCount - 1] = winners[sampleCount - 2];
+            }
+
+            var faceCounts = new Dictionary<(Guid ObjId, int FaceIdx), int>();
+            var objCounts = new Dictionary<Guid, int>();
+            for (int k = 0; k < sampleCount; k++)
+            {
+                var cand = candidates[winners[k]];
+                var key = (cand.ObjId, cand.FaceIdx);
+                faceCounts[key] = faceCounts.TryGetValue(key, out int fc) ? fc + 1 : 1;
+                objCounts[cand.ObjId] = objCounts.TryGetValue(cand.ObjId, out int oc) ? oc + 1 : 1;
+            }
+
+            if (faceCounts.Count == 0)
+                return false;
+
+            distinctFaceCount = faceCounts.Count;
+
+            var orderedFaces = new List<KeyValuePair<(Guid ObjId, int FaceIdx), int>>(faceCounts);
+            orderedFaces.Sort((a, b) => b.Value.CompareTo(a.Value));
+            primarySupportObjectId = orderedFaces[0].Key.ObjId;
+            primarySupportFaceIndex = orderedFaces[0].Key.FaceIdx;
+
+            var orderedObjs = new List<KeyValuePair<Guid, int>>(objCounts);
+            orderedObjs.Sort((a, b) => b.Value.CompareTo(a.Value));
+            for (int i = 0; i < orderedObjs.Count; i++)
+                supportObjectIds.Add(orderedObjs[i].Key);
+
+            return supportObjectIds.Count > 0;
+        }
+        finally
+        {
+            for (int i = 0; i < ownedBreps.Count; i++)
+                ownedBreps[i].Dispose();
+        }
+    }
+
+    private static bool FaceCoversEndpoint(BrepFace face, Point3d pt, double tol)
+    {
+        if (!face.ClosestPoint(pt, out double u, out double v))
+            return false;
+
+        double d = face.PointAt(u, v).DistanceTo(pt);
+        if (d > tol)
+            return false;
+
+        PointFaceRelation rel = face.IsPointOnFace(u, v);
+        return rel != PointFaceRelation.Exterior || d <= tol * 0.5;
+    }
+
     private static bool TryPromptSupportFace(
         RhinoDoc doc,
         string prompt,
