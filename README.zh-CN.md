@@ -7,7 +7,7 @@
 ![Rhino 9](https://img.shields.io/badge/Rhino-9-111827?style=flat-square)
 ![.NET 8.0](https://img.shields.io/badge/.NET-8.0-512BD4?style=flat-square)
 ![C#](https://img.shields.io/badge/Language-C%23-239120?style=flat-square)
-![Commands](https://img.shields.io/badge/Commands-15%20Toolsets%20%C2%B7%2025%20Commands-0EA5E9?style=flat-square)
+![Commands](https://img.shields.io/badge/Commands-17%20Toolsets%20%C2%B7%2028%20Commands-0EA5E9?style=flat-square)
 ![Tests](https://img.shields.io/badge/Tests-xUnit-10B981?style=flat-square)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](./LICENSE)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-%E6%94%AF%E4%BB%98%E5%AE%9D-FFDD00?style=flat-square&logo=buy-me-a-coffee&logoColor=000000)](#sponsor)
@@ -22,16 +22,16 @@
 
 - **A 级显式控制**：显式锁定 U/V 阶数（`1–9`）与跨数，默认输出纯非有理多项式 B 样条 / 单跨 Bézier 曲面；实时提供 G0/G1/G2/G3 连续性与偏差分析、曲率梳与 X-Ray CV 控制网显示。
 - **Alias 风格交互体验**：先弹浮动面板再拾取物件的预选工作流（`PreSelectionHost`）、非阻塞 3D 视口操纵手柄（`DisplayConduit` + `MouseCallback`）、可点击 HUD 连续性 / Flow 徽章、接入 OSnap 的沿线范围拖拽以及实时 Zebra/EMap 预览。
-- **历史记录与二次编辑（Query Edit）**：参数完整序列化至 `ObjectAttributes.UserDictionary`（随 `.3dm` 文件持久化），支持 Rhino 原生 `ReplayHistory` 自动重放，并提供 10 个专用 `*Edit` 命令随时重新打开手柄与面板编辑。
+- **历史记录与二次编辑（Query Edit）**：参数完整序列化至 `ObjectAttributes.UserDictionary`（随 `.3dm` 文件持久化），支持 Rhino 原生 `ReplayHistory` 自动重放，并提供 11 个专用 `*Edit` 命令随时重新打开手柄与面板编辑。
 - **解耦分层架构**：纯数学求解库 `FreeformBlend.Core`（零 `RhinoCommon` 依赖，配 `xUnit` 单元测试）与 Rhino 9 插件层 `FreeformBlend.Rhino`（命令、UI 面板、视口导管、持久化与 `.rui` 工具栏）清晰分离。
 
 ---
 
 ## 命令总览
 
-插件共包含 **15 组工具集（25 个 Rhino 命令）**，按功能分为三大类：
+插件共包含 **17 组工具集（28 个 Rhino 命令）**，按功能分为三大类：
 
-### 曲面创建（5）
+### 曲面创建（6）
 
 | 命令 | 编辑命令 | Alias 参考 | 状态 | 功能摘要 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -40,17 +40,19 @@
 | `FreeformSquare` | `FreeformSquareEdit` | *Surfaces > Boundary Surfaces > Square* | Phase 1 已交付 | 四边边界曲面，采用四边耦合 SPD + Damped Gauss-Newton 求解器，支持逐边 Free/G0/G1/G2、Collinear、Rebuild、Linear/Cubic 混合、Fairing 与 Auto 单节点插点。（[路线图](./docs/FreeformSquare-Phase2-Roadmap.md)） |
 | `FreeformRail` | `FreeformRailEdit` | *Surfaces > Swept Surfaces > Rail* | Phase 2 进行中（P2-S1/S2 已交付） | 单轨 / 双轨扫掠曲面（`1G1R` / `2G1R` / `1G2R` / `2G2R` + `2+` 多截面），支持带 OSnap 的 Curve Segments 局部范围拖拽、动态 2–4 行连续性表与显式 / Auto 阶跨控制。（[路线图](./docs/FreeformRail-Roadmap.md)） |
 | `FreeformDraft` | `FreeformDraftEdit` | *Surfaces > Draft Surfaces > Multi-Surface Draft* | 已稳定（Phase 3） | True Mold Draft / Vector Tilt 双模式多面拔模，支持 G0 Intersect Flanges、Crown 拱度、Trim Convert、`Shift+Click` 可变多站拔模、批量非连通链、Modify Range 与 Rhino Group 输出。（[路线图](./docs/FreeformDraft-Roadmap.md)） |
+| `FreeformAcceleratedSurface` | `FreeformAcceleratedSurfaceEdit` | *Surfaces > Accelerated Surface* | Phase 1 已交付 | 基于测地曲面偏移的纯非有理 G1–G3 加速曲面抬升，支持 `Form Factor [0.1–2.0]`、Explicit Control、`Off` / `Curves on Surface` / `Automatic` 修剪与无损恢复、成组输出、`ReplayHistory` 与 Query Edit。（[路线图](./docs/FreeformAcceleratedSurface-Roadmap.md)） |
 
-### 曲面编辑与对齐（6）
+### 曲面编辑与对齐（7）
 
 | 命令 | 编辑命令 | Alias 参考 | 状态 | 功能摘要 |
 | :--- | :--- | :--- | :--- | :--- |
-| `FreeformAlign` | `FreeformAlignEdit` | *Object Edit > Align (Surface & Curve)* | 已稳定（Phase 2） | 统一曲面与曲线 G0–G3 对齐，支持 `Project` / `Vector` / `Use-COS` 模式、VSR 风格 Custom CV 手工编辑、可点击 `Flip Tan` 视口箭头与实时 In-Place 历史重对齐。 |
+| `FreeformAlign` | `FreeformAlignEdit` | *Object Edit > Align (Surface & Curve)* | 已稳定（Phase 2） | 统一曲面与曲线 G0–G3 对齐，支持 `Project` / `Vector` / `Use-COS` 模式、Edge/Project 分离拾取、Explicit Control 下 `Optimize CVs`、多曲面 COS 自动检测、VSR 风格 Custom CV 手工编辑、可点击 `Flip Tan` 视口箭头与实时 In-Place 历史重对齐。 |
 | `FreeformSymmetryAlign` | `FreeformSymmetryAlignEdit` | *Object Edit > Align > Symmetry Plane Align* | 已稳定（Phase 1） | 曲面边界与曲线端点相对对称平面的 G0/G1/G2 对齐，支持完整 Query Edit。 |
 | `FreeformSymmetricModeling` | `FreeformSymmetricModelingEdit` | *Object Edit > Symmetric Modeling* | Phase 1 已交付（含已知问题） | 曲线与单面曲面双向实时 CV 镜像，支持 World/CPlane/2 点/3 点/拾取平面多种对称面与 Plane Follows Object。（[已知问题](./docs/FreeformSymmetricModeling-Known-Issues.md)） |
 | `FreeformExtend` | — | *Object Edit > Extend (Along Edge)* | 已稳定（Phase 1） | 原地 In-Place 沿边延伸/缩短（`Distance` / `Percentage`）、Mid 平移保倾角、G1 链选、Inter Continuity Check 与 60fps 拖拽优化。（[交付总结](./docs/FreeformExtend-Summary.md)） |
 | `FreeformPlanarizeHull` | — | *Surface Edit > Planarize Hull* | 已稳定（Phase 1） | 原地控制点行平面化（`View based` / `Best fit`），支持视口 Hull 线直接拾取、`Shift` 跨面多选，并通过 `ChangeSurface + RebuildEdges` 尽量保留裁剪边。 |
 | `FreeformTrimConvert` | — | *Surface Edit > Trim > Trim Convert* | Phase 1 已交付 | 独立 4 边修剪面转自然未修剪非有理 B 样条曲面命令，内置 2D Coons + Laplace 平滑、Class-A Auto Fit、`Switch U/V` 与真实 3D 曲面/四边偏差 HUD。 |
+| `FreeformSmooth` | — | *Object Edit > Smooth* | Phase 1 已交付 | 保曲率 1D/2D Greville 控制点光顺器，支持切向 CV 间距协调、Coons-Gordon `Edge Influence`、可编辑 G0/G1/G2 边界保护、确定性步进重放与实时导管预览。 |
 
 ### 曲线工具（4）
 
@@ -132,6 +134,7 @@ pwsh -File tools/Update-Workbench.ps1
 - [FreeformSquare — Phase 2 路线图](./docs/FreeformSquare-Phase2-Roadmap.md)
 - [FreeformRail — 需求与演进路线图](./docs/FreeformRail-Roadmap.md)
 - [FreeformDraft — 需求与演进路线图](./docs/FreeformDraft-Roadmap.md)
+- [FreeformAcceleratedSurface — 需求与演进路线图](./docs/FreeformAcceleratedSurface-Roadmap.md)
 - [FreeformExtend — 交付总结与架构记录](./docs/FreeformExtend-Summary.md)
 - [FreeformSymmetricModeling — 已知问题与排查记录](./docs/FreeformSymmetricModeling-Known-Issues.md)
 

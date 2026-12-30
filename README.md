@@ -7,7 +7,7 @@ Alias-style **Class-A surfacing and curve modeling plugin for Rhino 9** (`.NET 8
 ![Rhino 9](https://img.shields.io/badge/Rhino-9-111827?style=flat-square)
 ![.NET 8.0](https://img.shields.io/badge/.NET-8.0-512BD4?style=flat-square)
 ![C#](https://img.shields.io/badge/Language-C%23-239120?style=flat-square)
-![Commands](https://img.shields.io/badge/Commands-15%20Toolsets%20%C2%B7%2025%20Commands-0EA5E9?style=flat-square)
+![Commands](https://img.shields.io/badge/Commands-17%20Toolsets%20%C2%B7%2028%20Commands-0EA5E9?style=flat-square)
 ![Tests](https://img.shields.io/badge/Tests-xUnit-10B981?style=flat-square)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](./LICENSE)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Alipay-FFDD00?style=flat-square&logo=buy-me-a-coffee&logoColor=000000)](#sponsor)
@@ -22,16 +22,16 @@ Alias-style **Class-A surfacing and curve modeling plugin for Rhino 9** (`.NET 8
 
 - **Class-A Explicit Control**: Explicit U/V degree (`1–9`) and span locks, pure non-rational polynomial B-spline / single-span Bézier outputs, live G0/G1/G2/G3 continuity and deviation analysis, curvature combs, and X-ray CV control hull display.
 - **Alias-Style Interactive UX**: Panel-first pre-selection workflow (`PreSelectionHost`), non-blocking 3D viewport manipulators (`DisplayConduit` + `MouseCallback`), clickable HUD continuity/flow badges, OSnap-aware range dragging, and live Zebra/EMap preview.
-- **History & Query Edit**: Full parameter serialization to `ObjectAttributes.UserDictionary` (persisted in `.3dm` files), native Rhino `ReplayHistory` automatic updates, and 10 dedicated `*Edit` commands for re-opening handles and controls at any time.
+- **History & Query Edit**: Full parameter serialization to `ObjectAttributes.UserDictionary` (persisted in `.3dm` files), native Rhino `ReplayHistory` automatic updates, and 11 dedicated `*Edit` commands for re-opening handles and controls at any time.
 - **Decoupled Architecture**: Pure-math `FreeformBlend.Core` library (zero `RhinoCommon` dependency, covered by `xUnit` tests) cleanly separated from `FreeformBlend.Rhino` (Rhino 9 plugin, UI dialogs, conduits, persistence, and `.rui` toolbar).
 
 ---
 
 ## Command Suite
 
-The plugin includes **15 toolsets (25 Rhino commands)** organized into three groups:
+The plugin includes **17 toolsets (28 Rhino commands)** organized into three groups:
 
-### Surface Creation (5)
+### Surface Creation (6)
 
 | Command | Edit Command | Alias Reference | Status | Summary |
 | :--- | :--- | :--- | :--- | :--- |
@@ -40,17 +40,19 @@ The plugin includes **15 toolsets (25 Rhino commands)** organized into three gro
 | `FreeformSquare` | `FreeformSquareEdit` | *Surfaces > Boundary Surfaces > Square* | Phase 1 Done | 4-sided boundary surface powered by a coupled SPD + Damped Gauss-Newton solver, with per-edge Free/G0/G1/G2, Collinear, Rebuild, Linear/Cubic blend, Fairing, and Auto single-knot insertion. ([Roadmap](./docs/FreeformSquare-Phase2-Roadmap.md)) |
 | `FreeformRail` | `FreeformRailEdit` | *Surfaces > Swept Surfaces > Rail* | Phase 2 In Progress (P2-S1/S2 Done) | Mono-Rail & Bi-Rail swept surfaces (`1G1R` / `2G1R` / `1G2R` / `2G2R` + `2+` multi-generation curves), Curve Segments partial range dragging with OSnap, dynamic 2–4 row continuity table, and explicit / Auto span control. ([Roadmap](./docs/FreeformRail-Roadmap.md)) |
 | `FreeformDraft` | `FreeformDraftEdit` | *Surfaces > Draft Surfaces > Multi-Surface Draft* | Stable (Phase 3) | True Mold Draft & Vector Tilt, G0 Intersect Flanges, Crown, Trim Convert, `Shift+Click` variable multi-station draft, batch disjoint chains, Modify Range, and Rhino Group output. ([Roadmap](./docs/FreeformDraft-Roadmap.md)) |
+| `FreeformAcceleratedSurface` | `FreeformAcceleratedSurfaceEdit` | *Surfaces > Accelerated Surface* | Phase 1 Done | Pure non-rational G1–G3 accelerated surface lift from geodesic surface offset, `Form Factor [0.1–2.0]`, Explicit Control, `Off` / `Curves on Surface` / `Automatic` trim with lossless restore, grouped output, `ReplayHistory`, and Query Edit. ([Roadmap](./docs/FreeformAcceleratedSurface-Roadmap.md)) |
 
-### Surface Edit & Align (6)
+### Surface Edit & Align (7)
 
 | Command | Edit Command | Alias Reference | Status | Summary |
 | :--- | :--- | :--- | :--- | :--- |
-| `FreeformAlign` | `FreeformAlignEdit` | *Object Edit > Align (Surface & Curve)* | Stable (Phase 2) | Unified surface & curve G0–G3 align with `Project` / `Vector` / `Use-COS` modes, VSR-style Custom CV editing, clickable `Flip Tan` viewport arrow, and live In-Place history re-align. |
+| `FreeformAlign` | `FreeformAlignEdit` | *Object Edit > Align (Surface & Curve)* | Stable (Phase 2) | Unified surface & curve G0–G3 align with `Project` / `Vector` / `Use-COS` modes, split Edge/Project picking, `Optimize CVs` in Explicit Control, multi-surface COS auto-detection, VSR-style Custom CV editing, clickable `Flip Tan` viewport arrow, and live In-Place history re-align. |
 | `FreeformSymmetryAlign` | `FreeformSymmetryAlignEdit` | *Object Edit > Align > Symmetry Plane Align* | Stable (Phase 1) | Surface boundary and curve endpoint G0/G1/G2 alignment to symmetry planes with full Query Edit support. |
 | `FreeformSymmetricModeling` | `FreeformSymmetricModelingEdit` | *Object Edit > Symmetric Modeling* | Phase 1 Done (Known Issue) | Bidirectional live CV mirroring for curves & single surfaces, World/CPlane/2-Pt/3-Pt/Pick Plane symmetry, and Plane Follows Object. ([Known Issues](./docs/FreeformSymmetricModeling-Known-Issues.md)) |
 | `FreeformExtend` | — | *Object Edit > Extend (Along Edge)* | Stable (Phase 1) | In-place along-edge extend/trim (`Distance` & `Percentage`), Mid shift preserving slope, G1 Chain Select, Inter Continuity Check, and 60fps drag optimization. ([Summary](./docs/FreeformExtend-Summary.md)) |
 | `FreeformPlanarizeHull` | — | *Surface Edit > Planarize Hull* | Stable (Phase 1) | In-place CV hull row planarization (`View based` / `Best fit`), viewport hull line hit-testing, `Shift` multi-surface selection, preserving trim edges via `ChangeSurface + RebuildEdges`. |
 | `FreeformTrimConvert` | — | *Surface Edit > Trim > Trim Convert* | Phase 1 Done | Standalone 4-sided trimmed surface to untrimmed non-rational B-spline converter with 2D Coons + Laplace smoothing, Class-A Auto Fit, `Switch U/V`, and 3D boundary/surface deviation HUD. |
+| `FreeformSmooth` | — | *Object Edit > Smooth* | Phase 1 Done | Curvature-preserving 1D/2D Greville CV smoother with tangential CV spacing, Coons-Gordon `Edge Influence`, editable G0/G1/G2 boundary protection, deterministic step replay, and live conduit preview. |
 
 ### Curve Tools (4)
 
@@ -132,6 +134,7 @@ pwsh -File tools/Update-Workbench.ps1
 - [FreeformSquare — Phase 2 Roadmap](./docs/FreeformSquare-Phase2-Roadmap.md)
 - [FreeformRail — Roadmap](./docs/FreeformRail-Roadmap.md)
 - [FreeformDraft — Roadmap](./docs/FreeformDraft-Roadmap.md)
+- [FreeformAcceleratedSurface — Roadmap](./docs/FreeformAcceleratedSurface-Roadmap.md)
 - [FreeformExtend — Summary](./docs/FreeformExtend-Summary.md)
 - [FreeformSymmetricModeling — Known Issues](./docs/FreeformSymmetricModeling-Known-Issues.md)
 
