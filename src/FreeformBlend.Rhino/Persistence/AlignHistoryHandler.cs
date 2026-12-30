@@ -389,7 +389,7 @@ public sealed class AlignHistoryHandler : IFeatureHistoryHandler
                 m.SupportFaceIndex));
         }
 
-        return AlignMasterSpec.FromSegments(segments);
+        return AlignMasterSpec.FromSegments(segments, def.CosSupportObjectIds);
     }
 
     private static bool TrySolveForHistory(

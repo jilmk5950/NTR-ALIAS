@@ -58,6 +58,7 @@ public readonly record struct AlignMasterIsoparmSpec(
 public sealed class AlignMasterSpec
 {
     public IReadOnlyList<BoundarySegmentRef> Segments { get; init; } = Array.Empty<BoundarySegmentRef>();
+    public IReadOnlyList<Guid> CosSupportObjectIds { get; init; } = Array.Empty<Guid>();
     public AlignMasterIsoparmSpec? Isoparm { get; init; }
     public IReadOnlyList<Guid> ProjectedTargetObjectIds { get; init; } = Array.Empty<Guid>();
     public bool IsIsoparm => Isoparm.HasValue;
@@ -89,6 +90,11 @@ public sealed class AlignMasterSpec
                 ids.Add(seg.ObjectId);
             if (seg.SupportObjectId != Guid.Empty && !ids.Contains(seg.SupportObjectId))
                 ids.Add(seg.SupportObjectId);
+        }
+        foreach (var supId in CosSupportObjectIds)
+        {
+            if (supId != Guid.Empty && !ids.Contains(supId))
+                ids.Add(supId);
         }
         return ids;
     }
@@ -123,10 +129,25 @@ public sealed class AlignMasterSpec
         return new AlignMasterSpec { Segments = list };
     }
 
-    public static AlignMasterSpec FromSegments(IReadOnlyList<BoundarySegmentRef> segments)
+    public static AlignMasterSpec FromSegments(
+        IReadOnlyList<BoundarySegmentRef> segments,
+        IReadOnlyList<Guid>? cosSupportObjectIds = null)
     {
         ArgumentNullException.ThrowIfNull(segments);
-        return new AlignMasterSpec { Segments = new List<BoundarySegmentRef>(segments) };
+        var supList = new List<Guid>();
+        if (cosSupportObjectIds is not null)
+        {
+            foreach (var id in cosSupportObjectIds)
+            {
+                if (id != Guid.Empty && !supList.Contains(id))
+                    supList.Add(id);
+            }
+        }
+        return new AlignMasterSpec
+        {
+            Segments = new List<BoundarySegmentRef>(segments),
+            CosSupportObjectIds = supList
+        };
     }
 
     public static AlignMasterSpec FromIsoparm(
@@ -647,8 +668,29 @@ public static class AlignGeometryBridge
 
             if (masterSpec.Segments.Count == 1)
             {
+                var singleSeg = masterSpec.Segments[0];
+                if (singleSeg.EdgeIndex < 0 && (masterSpec.CosSupportObjectIds.Count > 0 || singleSeg.IsCurveOnSurface))
+                {
+                    var supportIds = new List<Guid>();
+                    foreach (var id in masterSpec.CosSupportObjectIds)
+                    {
+                        if (id != Guid.Empty && !supportIds.Contains(id))
+                            supportIds.Add(id);
+                    }
+                    if (singleSeg.SupportObjectId != Guid.Empty && !supportIds.Contains(singleSeg.SupportObjectId))
+                        supportIds.Add(singleSeg.SupportObjectId);
+
+                    if (supportIds.Count > 1 || AnySupportIsMultiFace(doc, supportIds))
+                    {
+                        return TryBuildMultiSurfaceCosMasterContext(
+                            doc, singleSeg, supportIds, inputInfo,
+                            inputOutwardApproach, inputMeanNormal, sampleCount,
+                            out masterContext, out error);
+                    }
+                }
+
                 return TryBuildSingleSegmentMasterContext(
-                    doc, masterSpec.Segments[0], inputInfo,
+                    doc, singleSeg, inputInfo,
                     inputInteriorMid, inputMeanNormal, sampleCount,
                     out masterContext, out error);
             }
@@ -723,6 +765,256 @@ public static class AlignGeometryBridge
     // -------------------------------------------------------------------------
     // Master Sampling Implementations
     // -------------------------------------------------------------------------
+
+    private static bool AnySupportIsMultiFace(RhinoDoc doc, IReadOnlyList<Guid> supportObjectIds)
+    {
+        for (int i = 0; i < supportObjectIds.Count; i++)
+        {
+            var rhObj = doc.Objects.FindId(supportObjectIds[i]);
+            if (rhObj is null || rhObj.IsDeleted)
+                continue;
+
+            if (RhinoEdgeSampler.TryResolveBrep(rhObj.Geometry, out Brep? brep, out bool owns) && brep is not null)
+            {
+                bool multi = brep.Faces.Count > 1;
+                if (owns)
+                    brep.Dispose();
+                if (multi)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TryBuildMultiSurfaceCosMasterContext(
+        RhinoDoc doc,
+        BoundarySegmentRef seg,
+        IReadOnlyList<Guid> supportObjectIds,
+        AlignInputSurfaceInfo inputInfo,
+        Vector3d inputOutwardApproach,
+        Vector3d inputMeanNormal,
+        int sampleCount,
+        out AlignMasterContext? masterContext,
+        out string error)
+    {
+        masterContext = null;
+        error = string.Empty;
+
+        var crvObj = doc.Objects.FindId(seg.ObjectId);
+        if (crvObj is null || crvObj.IsDeleted || crvObj.Geometry is not Curve rawCurve || rawCurve.GetLength() <= 1e-7)
+        {
+            error = "Master COS curve could not be found or has zero length.";
+            return false;
+        }
+
+        var resolvedSupports = new List<(Brep Brep, bool Owns)>(supportObjectIds.Count);
+        var brepList = new List<Brep>(supportObjectIds.Count);
+        Curve? fullCurve = null;
+
+        try
+        {
+            for (int i = 0; i < supportObjectIds.Count; i++)
+            {
+                var supObj = doc.Objects.FindId(supportObjectIds[i]);
+                if (supObj is null || supObj.IsDeleted)
+                    continue;
+
+                if (RhinoEdgeSampler.TryResolveBrep(supObj.Geometry, out Brep? brep, out bool owns) &&
+                    brep is not null && brep.Faces.Count > 0)
+                {
+                    resolvedSupports.Add((brep, owns));
+                    brepList.Add(brep);
+                }
+                else if (owns && brep is not null)
+                {
+                    brep.Dispose();
+                }
+            }
+
+            if (brepList.Count == 0)
+            {
+                error = "No valid support surfaces were found for multi-surface COS alignment.";
+                return false;
+            }
+
+            bool autoFlipDir = RhinoEdgeSampler.ShouldAutoFlipCurves(inputInfo.InputEdgeCurve, rawCurve);
+            fullCurve = rawCurve.DuplicateCurve();
+            if (autoFlipDir)
+                fullCurve.Reverse();
+            fullCurve.Domain = new Interval(0.0, 1.0);
+
+            ComputeSuggestedPartialRange(fullCurve, inputInfo.InputEdgeCurve, useArcLength: true, out double pStart, out double pEnd);
+
+            var canonicalInput = AlignCanonicalizer.ToCanonical(inputInfo.CoreSurface, inputInfo.BoundarySide, out _);
+            double docTol = doc.ModelAbsoluteTolerance > 0.0 ? doc.ModelAbsoluteTolerance : 0.001;
+            double snapTol = System.Math.Max(docTol * 10.0, 0.02);
+
+            var rawSamples = new EdgeSample[sampleCount];
+            Vector3d prevNormal = Vector3d.ZAxis;
+            Vector3d prevEdgeTan = Vector3d.XAxis;
+            double svVote = 0.0;
+            double bodyVote = 0.0;
+            int voteCount = 0;
+            double activeSpan = System.Math.Max(pEnd - pStart, 1e-4);
+
+            for (int k = 0; k < sampleCount; k++)
+            {
+                double frac = (double)k / (sampleCount - 1);
+                if (!fullCurve.NormalizedLengthParameter(frac, out double tCurve))
+                    tCurve = fullCurve.Domain.ParameterAt(frac);
+
+                Point3d pt = fullCurve.PointAt(tCurve);
+                Vector3d rawTan = fullCurve.TangentAt(tCurve);
+                if (!rawTan.Unitize())
+                    rawTan = prevEdgeTan;
+
+                ProjectedStationHit hit = ResolveHitFaceAndUv(brepList, pt);
+                if (!hit.IsHit || hit.Face is null)
+                {
+                    error = "Failed to locate supporting surface face for a station along the COS curve.";
+                    return false;
+                }
+
+                // Snap only when within tolerance so stations stay tightly on the COS curve
+                // and never pull onto an adjacent face boundary.
+                Point3d evalPt = pt.DistanceTo(hit.Point) <= snapTol ? hit.Point : pt;
+
+                BrepFace face = hit.Face;
+                Surface surf = face.UnderlyingSurface();
+                Interval uDom = surf.Domain(0);
+                Interval vDom = surf.Domain(1);
+                double u = System.Math.Clamp(hit.U, uDom.Min, uDom.Max);
+                double v = System.Math.Clamp(hit.V, vDom.Min, vDom.Max);
+
+                if (!surf.Evaluate(u, v, 3, out _, out Vector3d[] ders) || ders.Length < 5)
+                {
+                    error = "Failed to evaluate 3rd-order derivatives on COS supporting surface.";
+                    return false;
+                }
+
+                Vector3d su = ders[0];
+                Vector3d sv = ders[1];
+                Vector3d normal = Vector3d.CrossProduct(su, sv);
+                if (!normal.Unitize()) normal = Vector3d.ZAxis;
+                if (face.OrientationIsReversed) normal.Reverse();
+
+                if (k > 0 && Vector3d.Multiply(normal, prevNormal) < 0.0)
+                    normal.Reverse();
+                prevNormal = normal;
+
+                Vector3d edgeTan = rawTan - normal * Vector3d.Multiply(rawTan, normal);
+                if (!edgeTan.Unitize() || (k > 0 && Vector3d.Multiply(edgeTan, prevEdgeTan) < -0.5))
+                {
+                    edgeTan = prevEdgeTan - normal * Vector3d.Multiply(prevEdgeTan, normal);
+                    if (!edgeTan.Unitize())
+                    {
+                        edgeTan = su;
+                        if (!edgeTan.Unitize()) edgeTan = Vector3d.XAxis;
+                    }
+                }
+                prevEdgeTan = edgeTan;
+
+                Vector3d cross = Vector3d.CrossProduct(normal, edgeTan);
+                if (!cross.Unitize()) cross = Vector3d.YAxis;
+
+                if (frac >= pStart - 0.02 && frac <= pEnd + 0.02)
+                {
+                    double uIn = System.Math.Clamp((frac - pStart) / activeSpan, 0.0, 1.0);
+                    BSplineBasis.EvaluateSurfaceRational(canonicalInput, uIn, 0.0, out _, out _, out Vec3 localSvCore, out _, out _, out _);
+                    BSplineBasis.EvaluateSurfaceRational(canonicalInput, uIn, 0.25, out Vec3 localInCore, out _, out _, out _, out _, out _);
+                    Vector3d localSv = RhinoEdgeSampler.ToVector3d(localSvCore);
+                    if (localSv.Unitize())
+                        svVote += Vector3d.Multiply(cross, localSv);
+                    Vector3d toBody = RhinoEdgeSampler.ToPoint3d(localInCore) - evalPt;
+                    if (toBody.Unitize())
+                        bodyVote += Vector3d.Multiply(cross, toBody);
+                    voteCount++;
+                }
+
+                RhinoEdgeSampler.ComputeSecondFundamentalFormPublic(
+                    su, sv, ders[2], ders[3], ders[4], normal, edgeTan, cross,
+                    out double kappaEE, out double kappaEC, out double kappaCC);
+
+                double rate = ders.Length >= 9
+                    ? ComputeExactGeodesicCurvatureRate(ders, normal, cross)
+                    : 0.0;
+
+                rawSamples[k] = new EdgeSample(
+                    NormalizedU: frac,
+                    Position: RhinoEdgeSampler.ToVec3(evalPt),
+                    EdgeTangent: RhinoEdgeSampler.ToVec3(edgeTan),
+                    CrossTangent: RhinoEdgeSampler.ToVec3(cross),
+                    SurfaceNormal: RhinoEdgeSampler.ToVec3(normal),
+                    KappaEE: kappaEE,
+                    KappaEC: kappaEC,
+                    KappaCC: kappaCC,
+                    HasSurface: true,
+                    CrossCurvatureRate: double.IsFinite(rate) ? rate : 0.0,
+                    IsoCrossDirection: null);
+            }
+
+            double consensus;
+            if (voteCount > 0)
+            {
+                consensus = System.Math.Abs(svVote) >= 0.05 * voteCount
+                    ? svVote
+                    : (System.Math.Abs(bodyVote) > 1e-6 ? bodyVote : svVote);
+            }
+            else
+            {
+                double fallbackVote = 0.0;
+                for (int k = 0; k < sampleCount; k++)
+                    fallbackVote += Vector3d.Multiply(RhinoEdgeSampler.ToVector3d(rawSamples[k].CrossTangent), inputOutwardApproach);
+                consensus = fallbackVote;
+            }
+
+            if (consensus < 0.0)
+            {
+                for (int k = 0; k < sampleCount; k++)
+                {
+                    EdgeSample s = rawSamples[k];
+                    rawSamples[k] = s with
+                    {
+                        CrossTangent = -s.CrossTangent,
+                        KappaEC = -s.KappaEC,
+                        CrossCurvatureRate = -s.CrossCurvatureRate
+                    };
+                }
+            }
+
+            var alignedSamples = AlignSampleNormalsToInput(rawSamples, inputMeanNormal, out bool autoFlipNormal);
+            if (alignedSamples.Length >= 5)
+                alignedSamples = SmoothNonIsoEdgeSamples(alignedSamples, iterations: 2);
+
+            masterContext = new AlignMasterContext
+            {
+                MasterBoundary = new AlignMasterBoundary
+                {
+                    Samples = alignedSamples,
+                    UntrimmedStrip = null,
+                    HasSurface = true
+                },
+                FullMasterCurve = fullCurve,
+                AutoFlippedDirection = autoFlipDir,
+                AutoFlippedNormal = autoFlipNormal,
+                SuggestedPartialStart = pStart,
+                SuggestedPartialEnd = pEnd,
+                HasSurface = true,
+                UseArcLengthPartial = true
+            };
+            fullCurve = null; // Ownership transferred.
+            return true;
+        }
+        finally
+        {
+            fullCurve?.Dispose();
+            foreach (var entry in resolvedSupports)
+            {
+                if (entry.Owns)
+                    entry.Brep.Dispose();
+            }
+        }
+    }
 
     private static bool TryBuildSingleSegmentMasterContext(
         RhinoDoc doc,
@@ -980,6 +1272,10 @@ public static class AlignGeometryBridge
 
             var rawSamples = new EdgeSample[sampleCount];
             double stepEps = System.Math.Max(isoCurve.GetLength() * 1e-3, 1e-4);
+            var canonicalInput = AlignCanonicalizer.ToCanonical(inputInfo.CoreSurface, inputInfo.BoundarySide, out _);
+            Vector3d prevNormal = Vector3d.ZAxis;
+            double svVote = 0.0;
+            double bodyVote = 0.0;
 
             for (int k = 0; k < sampleCount; k++)
             {
@@ -1007,12 +1303,24 @@ public static class AlignGeometryBridge
                 if (!normal.Unitize()) normal = Vector3d.ZAxis;
                 if (face.OrientationIsReversed) normal.Reverse();
 
-                // Cross tangent perpendicular to the isoparm in the master tangent plane,
-                // oriented toward Input's departure hemisphere since interior isoparms have surface on both sides.
+                // Enforce station-to-station normal continuity along curved isoparms.
+                if (k > 0 && Vector3d.Multiply(normal, prevNormal) < 0.0)
+                    normal.Reverse();
+                prevNormal = normal;
+
+                // Continuous right-handed cross tangent; global sign consensus is resolved after sampling
+                // so curved isoparms never flip 180 deg mid-curve.
                 Vector3d cross = Vector3d.CrossProduct(normal, e);
                 if (!cross.Unitize()) cross = Vector3d.YAxis;
-                if (Vector3d.Multiply(cross, inputOutwardApproach) < 0.0)
-                    cross.Reverse();
+
+                BSplineBasis.EvaluateSurfaceRational(canonicalInput, frac, 0.0, out _, out _, out Vec3 localSvCore, out _, out _, out _);
+                BSplineBasis.EvaluateSurfaceRational(canonicalInput, frac, 0.25, out Vec3 localInCore, out _, out _, out _, out _, out _);
+                Vector3d localSv = RhinoEdgeSampler.ToVector3d(localSvCore);
+                if (localSv.Unitize())
+                    svVote += Vector3d.Multiply(cross, localSv);
+                Vector3d toBody = RhinoEdgeSampler.ToPoint3d(localInCore) - pt;
+                if (toBody.Unitize())
+                    bodyVote += Vector3d.Multiply(cross, toBody);
 
                 Vector3d isoCrossRaw = isoDir == 0 ? sv : su;
                 isoCrossRaw -= normal * Vector3d.Multiply(isoCrossRaw, normal);
@@ -1041,6 +1349,24 @@ public static class AlignGeometryBridge
                     IsoCrossDirection: isoCrossRaw.IsValid && isoCrossRaw.Length > 0.5
                         ? RhinoEdgeSampler.ToVec3(isoCrossRaw)
                         : null);
+            }
+
+            double isoConsensus = System.Math.Abs(svVote) >= 0.05 * sampleCount
+                ? svVote
+                : (System.Math.Abs(bodyVote) > 1e-6 ? bodyVote : svVote);
+            if (isoConsensus < 0.0)
+            {
+                for (int k = 0; k < sampleCount; k++)
+                {
+                    EdgeSample s = rawSamples[k];
+                    rawSamples[k] = s with
+                    {
+                        CrossTangent = -s.CrossTangent,
+                        KappaEC = -s.KappaEC,
+                        CrossCurvatureRate = -s.CrossCurvatureRate,
+                        IsoCrossDirection = s.IsoCrossDirection.HasValue ? -s.IsoCrossDirection.Value : null
+                    };
+                }
             }
 
             var alignedSamples = AlignSampleNormalsToInput(rawSamples, inputMeanNormal, out bool autoFlipNormal);
@@ -1877,6 +2203,7 @@ public static class AlignGeometryBridge
                 for (int k = 0; k < sampleCount; k++)
                 {
                     double frac = uIn + (uOut - uIn) * ((double)k / (sampleCount - 1));
+                    queryFracs[k] = frac;
                     queryPts[k] = inputEdge.PointAt(edgeDom.ParameterAt(frac));
                 }
 
@@ -1895,10 +2222,14 @@ public static class AlignGeometryBridge
 
             // Collect valid hits inside the contiguous span [runStart, runEnd].
             var validHits = new List<ProjectedStationHit>(runEnd - runStart + 1);
+            var validFracs = new List<double>(runEnd - runStart + 1);
             for (int k = runStart; k <= runEnd; k++)
             {
                 if (hits[k].IsHit && hits[k].Face is not null)
+                {
                     validHits.Add(hits[k]);
+                    validFracs.Add(queryFracs[k]);
+                }
             }
 
             if (validHits.Count < 2)
@@ -1913,9 +2244,12 @@ public static class AlignGeometryBridge
                 projectedPoints[k] = validHits[k].Point;
 
             // Build exact 3rd-order differential EdgeSamples along the projected path.
+            var canonicalInput = AlignCanonicalizer.ToCanonical(inputInfo.CoreSurface, inputInfo.BoundarySide, out _);
             var rawSamples = new EdgeSample[m];
             Vector3d prevEdgeTan = Vector3d.XAxis;
             Vector3d prevNormal = Vector3d.ZAxis;
+            double svVote = 0.0;
+            double bodyVote = 0.0;
             for (int k = 0; k < m; k++)
             {
                 ProjectedStationHit h = validHits[k];
@@ -1952,7 +2286,7 @@ public static class AlignGeometryBridge
 
                 edgeRaw -= normal * Vector3d.Multiply(edgeRaw, normal);
                 Vector3d edgeTan = edgeRaw;
-                if (!edgeTan.Unitize())
+                if (!edgeTan.Unitize() || (k > 0 && Vector3d.Multiply(edgeTan, prevEdgeTan) < -0.5))
                 {
                     edgeTan = prevEdgeTan - normal * Vector3d.Multiply(prevEdgeTan, normal);
                     if (!edgeTan.Unitize())
@@ -1963,10 +2297,19 @@ public static class AlignGeometryBridge
                 }
                 prevEdgeTan = edgeTan;
 
+                // Continuous right-handed cross tangent; resolve global sign once via multi-station consensus
+                // so multi-surface or near-90-deg approaches never flip CrossTangent 180 deg mid-boundary.
                 Vector3d cross = Vector3d.CrossProduct(normal, edgeTan);
                 if (!cross.Unitize()) cross = Vector3d.YAxis;
-                if (Vector3d.Multiply(cross, inputOutwardApproach) < 0.0)
-                    cross.Reverse();
+
+                BSplineBasis.EvaluateSurfaceRational(canonicalInput, validFracs[k], 0.0, out _, out _, out Vec3 localSvCore, out _, out _, out _);
+                BSplineBasis.EvaluateSurfaceRational(canonicalInput, validFracs[k], 0.25, out Vec3 localInCore, out _, out _, out _, out _, out _);
+                Vector3d localSv = RhinoEdgeSampler.ToVector3d(localSvCore);
+                if (localSv.Unitize())
+                    svVote += Vector3d.Multiply(cross, localSv);
+                Vector3d toBody = RhinoEdgeSampler.ToPoint3d(localInCore) - evalPt;
+                if (toBody.Unitize())
+                    bodyVote += Vector3d.Multiply(cross, toBody);
 
                 RhinoEdgeSampler.ComputeSecondFundamentalFormPublic(
                     su, sv, ders[2], ders[3], ders[4], normal, edgeTan, cross,
@@ -1990,7 +2333,26 @@ public static class AlignGeometryBridge
                     IsoCrossDirection: null);
             }
 
+            double consensus = System.Math.Abs(svVote) >= 0.05 * m
+                ? svVote
+                : (System.Math.Abs(bodyVote) > 1e-6 ? bodyVote : svVote);
+            if (consensus < 0.0)
+            {
+                for (int k = 0; k < m; k++)
+                {
+                    EdgeSample s = rawSamples[k];
+                    rawSamples[k] = s with
+                    {
+                        CrossTangent = -s.CrossTangent,
+                        KappaEC = -s.KappaEC,
+                        CrossCurvatureRate = -s.CrossCurvatureRate
+                    };
+                }
+            }
+
             var alignedSamples = AlignSampleNormalsToInput(rawSamples, inputMeanNormal, out bool autoFlipNormal);
+            if (alignedSamples.Length >= 5)
+                alignedSamples = SmoothNonIsoEdgeSamples(alignedSamples, iterations: 2);
 
             // Build smooth projected curve for viewport Partial handles & COS preview.
             var dedupPts = DeduplicateClosePoints(projectedPoints, System.Math.Max(tol * 0.1, 1e-6));

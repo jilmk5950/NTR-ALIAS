@@ -915,9 +915,9 @@ public static class AlignSolver
                 }
                 else
                 {
-                    Vec3 proj = priorSv[s].ProjectOntoPlane(n);
-                    if (!proj.TryUnitize(out refDir) || Vec3.Dot(refDir, ms.CrossTangent) <= 1e-4)
-                        refDir = ms.CrossTangent;
+                    double theta = ComputePriorAngleInFrame(priorSv[s], ms);
+                    refDir = (ms.CrossTangent * System.Math.Cos(theta) + ms.EdgeTangent * System.Math.Sin(theta))
+                        .UnitizeOrDefault(ms.CrossTangent);
                 }
                 refDirs[s] = refDir;
 
@@ -2249,13 +2249,35 @@ public static class AlignSolver
 
     private static double ComputePriorAngleInFrame(Vec3 priorSv, in EdgeSample sample)
     {
-        Vec3 proj = priorSv.ProjectOntoPlane(sample.SurfaceNormal);
-        if (!proj.TryUnitize(out var uProj) || Vec3.Dot(uProj, sample.CrossTangent) <= 1e-4)
+        double priorLen = priorSv.Length;
+        if (priorLen <= 1e-12)
             return 0.0;
 
+        Vec3 proj = priorSv.ProjectOntoPlane(sample.SurfaceNormal);
+        double projLen = proj.Length;
+        if (projLen <= 1e-12)
+            return 0.0;
+
+        // Smoothly damp tangent-plane azimuth toward 0 (CrossTangent) when priorSv approaches
+        // perpendicularity to the master surface, avoiding wild 90°/180° azimuth jumps.
+        double inPlaneRatio = projLen / priorLen;
+        double elevWeight = System.Math.Clamp((inPlaneRatio - 0.08) / 0.22, 0.0, 1.0);
+        if (elevWeight <= 0.0)
+            return 0.0;
+
+        Vec3 uProj = proj / projLen;
         double cosT = Vec3.Dot(uProj, sample.CrossTangent);
         double sinT = Vec3.Dot(uProj, sample.EdgeTangent);
-        return System.Math.Clamp(System.Math.Atan2(sinT, cosT), -MaxSkewRadians, MaxSkewRadians);
+
+        // Smoothly attenuate azimuth if priorSv tilts past the perpendicular plane (cosT <= 0)
+        // instead of snapping discontinuously from ±75 deg to 0 deg.
+        double hemiWeight = System.Math.Clamp(cosT / 0.25, 0.0, 1.0);
+        if (hemiWeight <= 0.0)
+            return 0.0;
+
+        double rawAngle = System.Math.Atan2(sinT, System.Math.Max(cosT, 1e-9));
+        double dampedAngle = rawAngle * elevWeight * hemiWeight;
+        return System.Math.Clamp(dampedAngle, -MaxSkewRadians, MaxSkewRadians);
     }
 
     private static double ComputeSampleIsoAngle(in EdgeSample sample)

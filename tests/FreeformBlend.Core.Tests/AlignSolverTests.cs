@@ -2536,7 +2536,7 @@ public sealed class AlignSolverTests
         var p = new AlignParameters();
         Assert.Equal(SurfaceAlignmentType.Edge, p.AlignmentType);
         Assert.False(p.VectorConstraint);
-        Assert.Equal(AlignVectorMode.View, p.VectorSpec.Mode);
+        Assert.Equal(AlignVectorMode.Normal, p.VectorSpec.Mode);
         Assert.False(p.ShrinkToFit);
         Assert.False(p.NoCos);
         Assert.True(p.ExtendCos);
@@ -2852,6 +2852,85 @@ public sealed class AlignSolverTests
                 double diff = Vec3.Distance(resWithIso.Surface.ControlPoints[i, j], resWithoutIso.Surface!.ControlPoints[i, j]);
                 Assert.True(diff < 1e-12, $"IsoCrossDirection leaked on trimmed/COS mixed EdgeAlign+Skew at ({i},{j}): diff={diff}");
             }
+        }
+    }
+
+    [Fact]
+    public void AlignParameters_DefaultVectorMode_IsNormal()
+    {
+        var p = new AlignParameters();
+        Assert.Equal(AlignVectorMode.Normal, p.VectorSpec.Mode);
+    }
+
+    [Fact]
+    public void ProjectMode_NearPerpendicularCrossingInput_DoesNotInvertOrTwistCvs()
+    {
+        // Smooth curved master boundary with a consistent +Y outward cross tangent (representing a
+        // multi-surface projected path whose tangent plane rotates cleanly across the seam).
+        const int sampleCount = 65;
+        var samples = new EdgeSample[sampleCount];
+        for (int k = 0; k < sampleCount; k++)
+        {
+            double u = (double)k / (sampleCount - 1);
+            double x = 10.0 * u;
+            double tilt = -0.18 + 0.36 * u; // smooth pitch from -10° to +10°
+            Vec3 eTan = Vec3.XAxis;
+            Vec3 normal = new Vec3(0.0, -System.Math.Sin(tilt), System.Math.Cos(tilt)).UnitizeOrDefault(Vec3.ZAxis);
+            Vec3 cross = Vec3.Cross(normal, eTan).UnitizeOrDefault(Vec3.YAxis);
+            if (cross.Y < 0.0) cross = -cross;
+
+            samples[k] = new EdgeSample(
+                NormalizedU: u,
+                Position: new Vec3(x, 0.0, 0.0),
+                EdgeTangent: eTan,
+                CrossTangent: cross,
+                SurfaceNormal: normal,
+                KappaEE: 0.0,
+                KappaEC: 0.0,
+                KappaCC: 0.0,
+                HasSurface: true,
+                CrossCurvatureRate: 0.0);
+        }
+        var master = new AlignMasterBoundary { Samples = samples, UntrimmedStrip = null, HasSurface = true };
+
+        // Input surface whose departure vector crosses 90° relative to the master tangent plane
+        // (tilted backward on one side and forward on the other).
+        var input = CreateGridSurface(3, 1, 3, 1, x0: 0.0, x1: 10.0, y0: 0.0, y1: 8.0,
+            zFunc: (u, v) => v * 8.0);
+        for (int i = 0; i < input.UCount; i++)
+        {
+            double u = (double)i / (input.UCount - 1);
+            double sway = (-0.18 + 0.36 * u) * 2.0; // crosses 0 across U
+            for (int j = 1; j < input.VCount; j++)
+            {
+                Vec3 cp = input.ControlPoints[i, j];
+                input.ControlPoints[i, j] = new Vec3(cp.X, j * sway, cp.Z);
+            }
+        }
+
+        var res = AlignSolver.Solve(input, SurfaceBoundarySide.SouthVMin, master, new AlignParameters
+        {
+            AlignmentType = SurfaceAlignmentType.Project,
+            Continuity = ContinuityOrder.G2,
+            ExplicitControl = true
+        });
+
+        Assert.True(res.Success, res.ErrorMessage);
+        Assert.NotNull(res.Surface);
+        Assert.NotNull(res.Diagnostics);
+        Assert.True(res.Diagnostics!.Metrics.MaxTangentAngleDeg < 0.2,
+            $"Unexpected G1 flip/error: {res.Diagnostics.Metrics.MaxTangentAngleDeg:F3} deg");
+        Assert.True(res.Diagnostics.Metrics.MaxCurvatureAliasError < 0.05,
+            $"Unexpected G2 error: {res.Diagnostics.Metrics.MaxCurvatureAliasError:F4}");
+
+        var surf = res.Surface!;
+        for (int i = 0; i < surf.UCount; i++)
+        {
+            double u = (double)i / (surf.UCount - 1);
+            EdgeSample ms = master.EvaluateAt(u);
+            Vec3 leg = surf.ControlPoints[i, 1] - surf.ControlPoints[i, 0];
+            Assert.True(Vec3.Dot(leg, ms.CrossTangent) > 0.0,
+                $"Column {i} Row 1 inverted backward relative to master CrossTangent.");
         }
     }
 }

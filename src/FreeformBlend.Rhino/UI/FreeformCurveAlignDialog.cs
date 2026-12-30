@@ -72,14 +72,19 @@ public sealed class FreeformCurveAlignDialog : AliasControlFormBase
         }
     }
 
-    public void SetPreSelectionPrompt(string prompt)
+    public void SetPreSelectionPrompt(string prompt, string? detailHint = null, bool isWarning = false)
     {
         if (!_preSelectionMode)
             return;
 
         _statusLabel.TextColor = ControlWindowPrimitives.PreSelectionStatusColor;
         _statusLabel.Text = prompt;
-        _diagnosticsLabel.Text = ControlWindowPrimitives.PreSelectionHintText;
+        _diagnosticsLabel.TextColor = isWarning
+            ? Color.FromArgb(215, 125, 25)
+            : ControlWindowPrimitives.MutedTextColor;
+        _diagnosticsLabel.Text = string.IsNullOrWhiteSpace(detailHint)
+            ? ControlWindowPrimitives.PreSelectionHintText
+            : detailHint;
     }
 
     public void UpdateMasterHasSurface(bool masterHasSurface)

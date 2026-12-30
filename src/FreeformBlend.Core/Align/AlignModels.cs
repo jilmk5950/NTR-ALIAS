@@ -74,7 +74,7 @@ public sealed record AlignParameters
     // Alignment mode & projection / vector constraint options (P1-A)
     public SurfaceAlignmentType AlignmentType { get; init; } = SurfaceAlignmentType.Edge;
     public bool VectorConstraint { get; init; } = false;
-    public AlignVectorSpec VectorSpec { get; init; } = new();
+    public AlignVectorSpec VectorSpec { get; init; } = new(Mode: AlignVectorMode.Normal);
     public bool ShrinkToFit { get; init; } = false;
     public bool NoCos { get; init; } = false;
     public bool ExtendCos { get; init; } = true;

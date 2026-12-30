@@ -21,6 +21,7 @@ public sealed class PreSelectionHost : IDisposable
     private bool _closingProgrammatically;
     private bool _dialogClosed;
     private bool _cancelledByDialog;
+    private bool _pickerRestartRequested;
 
     public bool CancelledByDialog => _cancelledByDialog;
     public bool IsHandedOff => _handedOff;
@@ -46,8 +47,35 @@ public sealed class PreSelectionHost : IDisposable
         if (_handedOff)
             return;
 
+        _pickerRestartRequested = false;
         _cancelledByDialog = true;
         RhinoApp.PostCancelEvent(_doc.RuntimeSerialNumber);
+    }
+
+    /// <summary>
+    /// Requests the active pre-selection picker loop to restart (e.g., when switching between
+    /// Edge and Project picking modes in the floating dialog) without cancelling the command.
+    /// </summary>
+    public void RequestPickerRestart()
+    {
+        if (_handedOff || _cancelledByDialog)
+            return;
+
+        _pickerRestartRequested = true;
+        RhinoApp.PostCancelEvent(_doc.RuntimeSerialNumber);
+    }
+
+    /// <summary>
+    /// Consumes and clears a pending picker restart request. Returns false if the dialog was
+    /// cancelled or closed so genuine cancellation always takes precedence.
+    /// </summary>
+    public bool ConsumePickerRestart()
+    {
+        if (_cancelledByDialog || !_pickerRestartRequested)
+            return false;
+
+        _pickerRestartRequested = false;
+        return true;
     }
 
     /// <summary>
@@ -112,6 +140,7 @@ public sealed class PreSelectionHost : IDisposable
         if (_handedOff || _closingProgrammatically)
             return;
 
+        _pickerRestartRequested = false;
         _cancelledByDialog = true;
         RhinoApp.PostCancelEvent(_doc.RuntimeSerialNumber);
     }

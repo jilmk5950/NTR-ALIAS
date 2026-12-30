@@ -74,6 +74,12 @@ public sealed class AlignDefinition
     /// </summary>
     public List<AlignMasterRef> MasterSegments { get; set; } = new();
 
+    /// <summary>
+    /// All supporting target surface/polysurface object IDs for a Curve-on-Surface (COS) master
+    /// promoted from a multi-surface Project alignment via Use COS.
+    /// </summary>
+    public List<Guid> CosSupportObjectIds { get; set; } = new();
+
     /// <summary>Core mathematical Align parameters.</summary>
     public AlignParameters Parameters { get; set; } = new();
 
@@ -103,7 +109,7 @@ public sealed class AlignDefinition
     public bool CreateHistory { get; set; } = true;
     public bool UsesNativeHistory { get; set; } = false;
 
-    public bool HasMasterSurface => MasterSegments.Exists(m => m.HasSurface);
+    public bool HasMasterSurface => MasterSegments.Exists(m => m.HasSurface) || CosSupportObjectIds.Count > 0;
 
     public bool ReferencesMasterObject(Guid objectId)
     {
@@ -116,7 +122,7 @@ public sealed class AlignDefinition
                 return true;
         }
 
-        return false;
+        return CosSupportObjectIds.Contains(objectId);
     }
 
     public bool ReferencesAnyParent(IReadOnlyCollection<Guid> objectIds)
@@ -140,12 +146,18 @@ public sealed class AlignDefinition
                 return true;
         }
 
+        foreach (var supId in CosSupportObjectIds)
+        {
+            if (supId != Guid.Empty && objectIds.Contains(supId))
+                return true;
+        }
+
         return false;
     }
 
     public IReadOnlyList<Guid> CollectParentIds()
     {
-        var ids = new List<Guid>(MasterSegments.Count + 1);
+        var ids = new List<Guid>(MasterSegments.Count + CosSupportObjectIds.Count + 1);
         var seen = new HashSet<Guid>();
 
         if (Parameters.ModifyMode == AlignModifyMode.KeepOriginal &&
@@ -164,6 +176,12 @@ public sealed class AlignDefinition
                 ids.Add(seg.SupportObjectId);
         }
 
+        foreach (var supId in CosSupportObjectIds)
+        {
+            if (supId != Guid.Empty && supId != OwnerObjectId && seen.Add(supId))
+                ids.Add(supId);
+        }
+
         return ids;
     }
 
@@ -175,6 +193,7 @@ public sealed class AlignDefinition
         InputFaceIndex = InputFaceIndex,
         InputSide = InputSide,
         MasterSegments = new List<AlignMasterRef>(MasterSegments),
+        CosSupportObjectIds = new List<Guid>(CosSupportObjectIds),
         Parameters = Parameters with
         {
             CustomCvOffsets = Parameters.CustomCvOffsets is { Count: > 0 }
@@ -206,6 +225,12 @@ public sealed class AlignDefinition
         d.Set("LastCommittedGeometryHash", LastCommittedGeometryHash.ToString(System.Globalization.CultureInfo.InvariantCulture));
 
         WriteMasterSegments(d, MasterSegments);
+        if (CosSupportObjectIds.Count > 0)
+        {
+            d.Set("CosSupCount", CosSupportObjectIds.Count);
+            for (int i = 0; i < CosSupportObjectIds.Count; i++)
+                d.Set($"CosSup_{i}", CosSupportObjectIds[i]);
+        }
 
         var p = Parameters;
         d.Set("Continuity", (int)p.Continuity);
@@ -294,6 +319,15 @@ public sealed class AlignDefinition
         if (masters.Count == 0)
             return false;
 
+        var cosSupports = new List<Guid>();
+        int cosSupCount = d.GetInteger("CosSupCount", 0);
+        for (int i = 0; i < cosSupCount; i++)
+        {
+            Guid supId = d.GetGuid($"CosSup_{i}", Guid.Empty);
+            if (supId != Guid.Empty && !cosSupports.Contains(supId))
+                cosSupports.Add(supId);
+        }
+
         double pStart = ClampFinite(d.GetDouble("PartialStart", 0.0), 0.0, 0.99, 0.0);
         double pEnd = ClampFinite(d.GetDouble("PartialEnd", 1.0), pStart + 0.01, 1.0, 1.0);
 
@@ -332,6 +366,7 @@ public sealed class AlignDefinition
             InputFaceIndex = System.Math.Max(0, d.GetInteger("InputFaceIndex", 0)),
             InputSide = (SurfaceBoundarySide)System.Math.Clamp(d.GetInteger("InputSide", 0), 0, 3),
             MasterSegments = masters,
+            CosSupportObjectIds = cosSupports,
             LastCommittedGeometryHash = geomHash,
             BaseSurfaceSnapshot = ReadSurfaceSnapshot(d),
             ShowControlPolygon = d.GetBool("ShowControlPolygon", true),

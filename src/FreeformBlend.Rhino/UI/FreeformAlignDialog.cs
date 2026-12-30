@@ -51,6 +51,7 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         _undoBtn.Enabled = !active && _undoBtn.Enabled;
         _redoBtn.Enabled = !active && _redoBtn.Enabled;
         _vectorPanel.SetPickEnabled(!active);
+        _useCosBtn.Enabled = !active;
         _customCvCheck.Enabled = !active;
         _customSmoothBtn.Enabled = !active;
         _customResetBtn.Enabled = !active;
@@ -82,20 +83,26 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         {
             _statusLabel.TextColor = SystemColors.ControlText;
             _diagnosticsLabel.TextColor = ControlWindowPrimitives.MutedTextColor;
+            _useCosBtn.Enabled = true;
             _customCvCheck.Enabled = true;
             _customSmoothBtn.Enabled = true;
             _customResetBtn.Enabled = true;
         }
     }
 
-    public void SetPreSelectionPrompt(string prompt)
+    public void SetPreSelectionPrompt(string prompt, string? detailHint = null, bool isWarning = false)
     {
         if (!_preSelectionMode)
             return;
 
         _statusLabel.TextColor = ControlWindowPrimitives.PreSelectionStatusColor;
         _statusLabel.Text = prompt;
-        _diagnosticsLabel.Text = ControlWindowPrimitives.PreSelectionHintText;
+        _diagnosticsLabel.TextColor = isWarning
+            ? Color.FromArgb(215, 125, 25)
+            : ControlWindowPrimitives.MutedTextColor;
+        _diagnosticsLabel.Text = string.IsNullOrWhiteSpace(detailHint)
+            ? ControlWindowPrimitives.PreSelectionHintText
+            : detailHint;
     }
 
     public void UpdateMasterHasSurface(bool masterHasSurface)

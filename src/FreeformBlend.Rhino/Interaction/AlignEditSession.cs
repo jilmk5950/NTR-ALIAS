@@ -635,6 +635,18 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
         _sessionTempCosId = tempCosId;
         _sessionTempCosCurve = cosCurve.DuplicateCurve();
 
+        var cosSupportIds = new List<Guid>();
+        if (_solveService.MasterSpec is not null)
+        {
+            foreach (var id in _solveService.MasterSpec.GetParentObjectIds())
+            {
+                if (id != Guid.Empty && !cosSupportIds.Contains(id))
+                    cosSupportIds.Add(id);
+            }
+        }
+        if (supportObjId != Guid.Empty && !cosSupportIds.Contains(supportObjId))
+            cosSupportIds.Add(supportObjId);
+
         var masterRef = new AlignMasterRef(
             AlignMasterKind.FreeCurve,
             tempCosId,
@@ -643,7 +655,7 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
             SupportObjectId: supportObjId,
             SupportFaceIndex: supportFaceIdx);
         var seg = new BoundarySegmentRef(tempCosId, -1, -1, supportObjId, supportFaceIdx);
-        var newMasterSpec = AlignMasterSpec.FromSegments([seg]);
+        var newMasterSpec = AlignMasterSpec.FromSegments([seg], cosSupportIds);
 
         BSplineSurfaceData? prevSolvedSurface = _currentOutput.CoreResult.Surface;
         Vec3? prevMidNormal = TryGetMidpointNormal(_solveService.MasterContext);
@@ -666,19 +678,32 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
             pEnd = System.Math.Clamp(mappedEnd, System.Math.Min(1.0, pStart + 0.01), 1.0);
         }
 
-        Vec3? newMidNormal = TryGetMidpointNormal(_solveService.MasterContext);
+        bool usePartial = pStart > 1e-3 || pEnd < 1.0 - 1e-3;
+        double effectiveStart = usePartial ? pStart : 0.0;
+        double effectiveEnd = usePartial ? pEnd : 1.0;
+
+        Vec3? newMidNormal = null;
+        Vec3? newMidCross = null;
+        if (_solveService.MasterContext?.MasterBoundary is { Samples.Length: > 0 } newBoundary)
+        {
+            double tMid = 0.5 * (effectiveStart + effectiveEnd);
+            EdgeSample midSample = newBoundary.EvaluateAt(tMid, flipDirection: false, flipNormal: false, flipTangent: false);
+            if (midSample.HasSurface)
+            {
+                if (midSample.SurfaceNormal.Length > 1e-9)
+                    newMidNormal = midSample.SurfaceNormal;
+                if (midSample.CrossTangent.Length > 1e-9)
+                    newMidCross = midSample.CrossTangent;
+            }
+        }
+
         bool nextFlipMasterNormal = prevMidNormal.HasValue && newMidNormal.HasValue &&
             Vec3.Dot(prevMidNormal.Value, newMidNormal.Value) < 0.0
             ? !_definition.Parameters.FlipMasterNormal
             : _definition.Parameters.FlipMasterNormal;
 
-        Vec3? newMidCross = TryGetMidpointCross(_solveService.MasterContext, flipTangent: false);
         bool nextFlipTangent = prevMidCross.HasValue && newMidCross.HasValue &&
             Vec3.Dot(prevMidCross.Value, newMidCross.Value) < 0.0;
-
-        bool usePartial = pStart > 1e-3 || pEnd < 1.0 - 1e-3;
-        double effectiveStart = usePartial ? pStart : 0.0;
-        double effectiveEnd = usePartial ? pEnd : 1.0;
 
         // Measure the current Project surface's corner departure angles in the new COS frame so
         // Edge (COS) opens directly in Skew mode with exact pre-filled angles and zero visible jump.
@@ -695,6 +720,7 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
             flipTangent: nextFlipTangent);
 
         _definition.MasterSegments = [masterRef];
+        _definition.CosSupportObjectIds = cosSupportIds;
         _conduit.ClearSelectedCvs();
         _definition.Parameters = _definition.Parameters with
         {
@@ -946,6 +972,11 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
         var masterCtx = _solveService.MasterContext;
         bool masterHasSurface = _definition.HasMasterSurface;
 
+        AlignVectorSpec resetVecSpec = (_sessionTempCosId == Guid.Empty &&
+            _initialDefinition.Parameters.AlignmentType == SurfaceAlignmentType.Project)
+            ? _initialDefinition.Parameters.VectorSpec with { Mode = AlignVectorMode.Normal, RespectCPlane = false }
+            : _initialDefinition.Parameters.VectorSpec;
+
         var resetParams = new AlignParameters
         {
             Continuity = masterHasSurface ? ContinuityOrder.G2 : ContinuityOrder.G0,
@@ -953,7 +984,7 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
                 ? SurfaceAlignmentType.Edge
                 : _initialDefinition.Parameters.AlignmentType,
             VectorConstraint = false,
-            VectorSpec = _initialDefinition.Parameters.VectorSpec,
+            VectorSpec = resetVecSpec,
             ShrinkToFit = false,
             ExtendCos = true,
             NoCos = false,

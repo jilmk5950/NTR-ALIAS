@@ -65,6 +65,7 @@ public sealed class FreeformAlignCommand : Command
 
         bool userEditedPartial = false;
         bool userEditedSurfDialog = false;
+        bool inSurfaceMasterPickStep = false;
         var surfDialog = new FreeformAlignDialog(draftSurfDef, isEditMode: false);
         surfDialog.SetPreSelectionMode(true, "Step 1/2: Select input surface edge or curve end");
 
@@ -73,11 +74,14 @@ public sealed class FreeformAlignCommand : Command
         void OnSurfParamsChanged(AlignDefinition updated)
         {
             userEditedSurfDialog = true;
+            bool alignTypeChanged = updated.Parameters.AlignmentType != draftSurfDef.Parameters.AlignmentType;
             if (updated.Parameters.Partial != draftSurfDef.Parameters.Partial)
                 userEditedPartial = true;
             if (updated.Parameters.Continuity != draftSurfDef.Parameters.Continuity)
                 _lastContinuity = updated.Parameters.Continuity;
             draftSurfDef = updated;
+            if (inSurfaceMasterPickStep && alignTypeChanged)
+                host.RequestPickerRestart();
         }
         void OnSurfSliderDragging(AlignDefinition updated)
         {
@@ -98,8 +102,18 @@ public sealed class FreeformAlignCommand : Command
         void OnSurfReset()
         {
             userEditedSurfDialog = true;
+            bool alignTypeChanged = draftSurfDef.Parameters.AlignmentType != SurfaceAlignmentType.Edge;
             draftSurfDef = new AlignDefinition();
             userEditedPartial = false;
+            surfDialog.SyncFromDefinition(draftSurfDef);
+            if (inSurfaceMasterPickStep && alignTypeChanged)
+                host.RequestPickerRestart();
+        }
+        void SetSurfacePreSelectionAlignType(SurfaceAlignmentType nextType)
+        {
+            if (draftSurfDef.Parameters.AlignmentType == nextType)
+                return;
+            draftSurfDef.Parameters = draftSurfDef.Parameters with { AlignmentType = nextType };
             surfDialog.SyncFromDefinition(draftSurfDef);
         }
         void OnCancel() => host.RequestCancel();
@@ -202,7 +216,10 @@ public sealed class FreeformAlignCommand : Command
                     }
 
                     curveDialog = new FreeformCurveAlignDialog(draftCurveDef, isEditMode: false);
-                    curveDialog.SetPreSelectionMode(true, "Step 2/2: Select master curve, edge, surface, or Isoparm");
+                    curveDialog.SetPreSelectionMode(true, "Step 2/2: Select master curve or edge");
+                    curveDialog.SetPreSelectionPrompt(
+                        "Step 2/2: Select master curve or edge",
+                        "Choose Surface or Isoparm on the command line for surface-interior targets.");
                     host.SwapDialog(curveDialog, preserveLocation: true);
 
                     onCurveParamsChanged = updated =>
@@ -246,6 +263,8 @@ public sealed class FreeformAlignCommand : Command
                             validatedCurveInput.ObjectId,
                             ref _autoCosEnabled,
                             ref _lastIsoDirection,
+                            curveDialog,
+                            host,
                             out CurveAlignMasterSpec? curveMasterSpec,
                             out CurveAlignDefinition? masterDefTemplate)
                         || host.CancelledByDialog)
@@ -264,23 +283,39 @@ public sealed class FreeformAlignCommand : Command
                 }
 
                 // Surface Align path (P0)
-                previewConduit.SetLockedInput(validatedSurfaceInput!.InputEdgeCurve);
+                previewConduit.SetLockedInputSurface(
+                    validatedSurfaceInput!.InputEdgeCurve,
+                    validatedSurfaceInput.SourceBrep,
+                    validatedSurfaceInput.FaceIndex);
                 doc.Views.Redraw();
-                surfDialog.SetPreSelectionPrompt("Step 2/2: Select master edge, curve, Isoparm, or Project surface");
 
-                if (!TryPickMasterTarget(
-                        doc,
-                        validatedSurfaceInput.ObjectId,
-                        validatedSurfaceInput.EdgeIndex,
-                        ref _chainMasterEnabled,
-                        ref _autoCosEnabled,
-                        ref _lastIsoDirection,
-                        previewConduit,
-                        out AlignMasterSpec? masterSpec,
-                        out List<AlignMasterRef> masterRefs)
-                    || host.CancelledByDialog)
+                AlignMasterSpec? masterSpec;
+                List<AlignMasterRef> masterRefs;
+                inSurfaceMasterPickStep = true;
+                try
                 {
-                    return Result.Cancel;
+                    if (!TryPickMasterTarget(
+                            doc,
+                            validatedSurfaceInput.ObjectId,
+                            validatedSurfaceInput.EdgeIndex,
+                            ref _chainMasterEnabled,
+                            ref _autoCosEnabled,
+                            ref _lastIsoDirection,
+                            previewConduit,
+                            host,
+                            surfDialog,
+                            () => draftSurfDef.Parameters.AlignmentType,
+                            SetSurfacePreSelectionAlignType,
+                            out masterSpec,
+                            out masterRefs)
+                        || host.CancelledByDialog)
+                    {
+                        return Result.Cancel;
+                    }
+                }
+                finally
+                {
+                    inSurfaceMasterPickStep = false;
                 }
 
                 previewConduit.Enabled = false;
@@ -342,7 +377,7 @@ public sealed class FreeformAlignCommand : Command
             if (isProjectedMaster && vecSpec.SavedViewDirection.Length < 1e-6 &&
                 AlignVectorHelper.TryCaptureActiveViewDirection(doc, out Vec3 viewDir))
             {
-                vecSpec = vecSpec with { Mode = AlignVectorMode.View, SavedViewDirection = viewDir };
+                vecSpec = vecSpec with { SavedViewDirection = viewDir };
             }
 
             var definition = preConfig.Clone();
@@ -359,7 +394,7 @@ public sealed class FreeformAlignCommand : Command
                 Continuity = hasMasterSurface
                     ? (_continuityChosenLastRun ? _lastContinuity : p.Continuity)
                     : ContinuityOrder.G0,
-                AlignmentType = isProjectedMaster ? SurfaceAlignmentType.Project : p.AlignmentType,
+                AlignmentType = isProjectedMaster ? SurfaceAlignmentType.Project : SurfaceAlignmentType.Edge,
                 VectorSpec = vecSpec,
                 Partial = userEditedPartial ? p.Partial : suggestPartial,
                 PartialStart = userEditedPartial ? p.PartialStart : suggStart,
@@ -514,6 +549,8 @@ public sealed class FreeformAlignCommand : Command
         Guid inputCurveId,
         ref bool autoCos,
         ref int lastIsoDirection,
+        FreeformCurveAlignDialog curveDialog,
+        PreSelectionHost host,
         out CurveAlignMasterSpec? masterSpec,
         out CurveAlignDefinition? masterDefTemplate)
     {
@@ -522,24 +559,49 @@ public sealed class FreeformAlignCommand : Command
 
         while (true)
         {
+            if (host.CancelledByDialog)
+                return false;
+
+            curveDialog.SetPreSelectionPrompt(
+                "Step 2/2: Select master curve or edge",
+                "Choose Surface or Isoparm on the command line for surface-interior targets.");
+
             using var go = new GetObject();
-            go.SetCommandPrompt("Select master curve, surface edge, or surface (or choose Isoparm)");
-            go.GeometryFilter = ObjectType.Curve | ObjectType.EdgeFilter | ObjectType.Surface;
+            go.SetCommandPrompt("Select master curve or surface edge (or choose Surface / Isoparm)");
+            go.GeometryFilter = ObjectType.Curve | ObjectType.EdgeFilter;
             go.SubObjectSelect = true;
             go.EnablePreSelect(false, true);
             go.DeselectAllBeforePostSelect = true;
+            go.SetCustomGeometryFilter((rhObj, _, _) => rhObj is not null && rhObj.Id != inputCurveId);
 
             var optCos = new OptionToggle(autoCos, "No", "Yes");
             go.AddOptionToggle("AutoCOS", ref optCos);
+            int optSurf = go.AddOption("Surface");
             int optIso = go.AddOption("Isoparm");
 
             GetResult res = go.Get();
+            if (host.CancelledByDialog)
+                return false;
+
             if (res == GetResult.Option)
             {
                 autoCos = optCos.CurrentValue;
-                if (go.OptionIndex() == optIso)
+                if (go.OptionIndex() == optSurf)
                 {
-                    if (TryPickMasterIsoparm(doc, inputCurveId, ref lastIsoDirection, out var surfIsoSpec, out var isoRefs) &&
+                    curveDialog.SetPreSelectionPrompt(
+                        "Step 2/2 [Surface]: Click a target surface near the attach point",
+                        "Press Esc to return to curve/edge selection.");
+                    if (TryPickCurveMasterSurfaceInterior(doc, inputCurveId, host, out masterSpec, out masterDefTemplate))
+                        return true;
+                    if (host.CancelledByDialog)
+                        return false;
+                }
+                else if (go.OptionIndex() == optIso)
+                {
+                    curveDialog.SetPreSelectionPrompt(
+                        "Step 2/2 [Isoparm]: Select master surface, then pick isoparm",
+                        "Press Esc to return to curve/edge selection.");
+                    if (TryPickMasterIsoparm(doc, inputCurveId, ref lastIsoDirection, host, out var surfIsoSpec, out var isoRefs) &&
                         surfIsoSpec?.Isoparm is { } iso && isoRefs.Count > 0)
                     {
                         masterSpec = CurveAlignMasterSpec.FromIsoparm(
@@ -559,6 +621,8 @@ public sealed class FreeformAlignCommand : Command
                         };
                         return true;
                     }
+                    if (host.CancelledByDialog)
+                        return false;
                 }
                 continue;
             }
@@ -572,7 +636,9 @@ public sealed class FreeformAlignCommand : Command
 
             if (masterRef.ObjectId == inputCurveId)
             {
-                RhinoApp.WriteLine("FreeformAlign: Master geometry cannot be the same curve as the input curve.");
+                const string msg = "Master geometry cannot be the same curve as the input curve.";
+                RhinoApp.WriteLine($"FreeformAlign: {msg}");
+                curveDialog.SetPreSelectionPrompt("Step 2/2: Select master curve or edge", msg, isWarning: true);
                 continue;
             }
 
@@ -618,11 +684,49 @@ public sealed class FreeformAlignCommand : Command
                 return true;
             }
 
-            // Case 3: Surface / BrepFace Interior
-            if (TryBuildSurfaceInteriorMaster(masterRef, out masterSpec, out masterDefTemplate))
+            const string errMsg = "Could not resolve master curve or surface edge.";
+            RhinoApp.WriteLine($"FreeformAlign: {errMsg}");
+            curveDialog.SetPreSelectionPrompt("Step 2/2: Select master curve or edge", errMsg, isWarning: true);
+        }
+    }
+
+    private static bool TryPickCurveMasterSurfaceInterior(
+        RhinoDoc doc,
+        Guid inputCurveId,
+        PreSelectionHost host,
+        out CurveAlignMasterSpec? masterSpec,
+        out CurveAlignDefinition? masterDefTemplate)
+    {
+        masterSpec = null;
+        masterDefTemplate = null;
+
+        while (true)
+        {
+            if (host.CancelledByDialog)
+                return false;
+
+            using var go = new GetObject();
+            go.SetCommandPrompt("Select target surface near the desired attach point");
+            go.GeometryFilter = ObjectType.Surface;
+            go.SubObjectSelect = true;
+            go.EnablePreSelect(false, true);
+            go.DeselectAllBeforePostSelect = true;
+            go.SetCustomGeometryFilter((rhObj, _, _) => rhObj is not null && rhObj.Id != inputCurveId);
+
+            GetResult res = go.Get();
+            if (host.CancelledByDialog || res != GetResult.Object || go.ObjectCount == 0)
+                return false;
+
+            using ObjRef faceRef = go.Object(0);
+            doc.Objects.UnselectAll();
+
+            if (faceRef.ObjectId == inputCurveId)
+                continue;
+
+            if (TryBuildSurfaceInteriorMaster(faceRef, out masterSpec, out masterDefTemplate))
                 return true;
 
-            RhinoApp.WriteLine("FreeformAlign: Could not resolve master curve, edge, or surface.");
+            RhinoApp.WriteLine("FreeformAlign: Could not resolve the selected surface.");
         }
     }
 
@@ -682,6 +786,15 @@ public sealed class FreeformAlignCommand : Command
         }
     }
 
+    private enum ProjectPickOutcome
+    {
+        Picked,
+        SwitchToEdge,
+        SwitchToIsoparm,
+        RestartRequested,
+        Cancelled
+    }
+
     private static bool TryPickMasterTarget(
         RhinoDoc doc,
         Guid inputObjectId,
@@ -690,23 +803,95 @@ public sealed class FreeformAlignCommand : Command
         ref bool autoCos,
         ref int lastIsoDirection,
         AlignPickPreviewConduit previewConduit,
+        PreSelectionHost host,
+        FreeformAlignDialog surfDialog,
+        Func<SurfaceAlignmentType> getAlignmentType,
+        Action<SurfaceAlignmentType> setAlignmentType,
         out AlignMasterSpec? masterSpec,
         out List<AlignMasterRef> masterRefs)
     {
         masterSpec = null;
         masterRefs = new List<AlignMasterRef>();
         double gapTol = System.Math.Max(doc.ModelAbsoluteTolerance * 20.0, 0.05);
+        string? pendingWarning = null;
 
         while (true)
         {
+            if (host.CancelledByDialog)
+                return false;
+
+            SurfaceAlignmentType activeAlignType = getAlignmentType();
+            if (activeAlignType == SurfaceAlignmentType.Project)
+            {
+                pendingWarning = null;
+                surfDialog.SetPreSelectionPrompt(
+                    "Step 2/2 [Project]: Select target surface(s), then Enter",
+                    "Switch Align Type to Edge to pick a master edge or curve, or choose Edge / Isoparm.");
+
+                var outcome = TryPickProjectTargetSurfaces(doc, inputObjectId, host, out masterSpec, out masterRefs);
+                switch (outcome)
+                {
+                    case ProjectPickOutcome.Picked:
+                        return true;
+                    case ProjectPickOutcome.RestartRequested:
+                        continue;
+                    case ProjectPickOutcome.SwitchToEdge:
+                        setAlignmentType(SurfaceAlignmentType.Edge);
+                        continue;
+                    case ProjectPickOutcome.SwitchToIsoparm:
+                        surfDialog.SetPreSelectionPrompt(
+                            "Step 2/2 [Isoparm]: Select master surface, then pick isoparm",
+                            "Press Esc to return to Step 2 selection.");
+                        if (TryPickMasterIsoparm(doc, inputObjectId, ref lastIsoDirection, host, out masterSpec, out masterRefs))
+                        {
+                            setAlignmentType(SurfaceAlignmentType.Edge);
+                            return true;
+                        }
+                        if (host.CancelledByDialog)
+                            return false;
+                        host.ConsumePickerRestart();
+                        RhinoApp.SetFocusToMainWindow(doc);
+                        continue;
+                    default:
+                        return false;
+                }
+            }
+
+            if (pendingWarning is not null)
+            {
+                surfDialog.SetPreSelectionPrompt("Step 2/2 [Edge]: Click a master edge or curve", pendingWarning, isWarning: true);
+                pendingWarning = null;
+            }
+            else
+            {
+                surfDialog.SetPreSelectionPrompt(
+                    "Step 2/2 [Edge]: Click a master edge or curve",
+                    "Switch Align Type to Project to pick target surface(s), or choose Isoparm / Project.");
+            }
+
             using var go = new GetObject();
             go.SetCommandPrompt(chainMaster
-                ? "Select master surface edge to chain, curve, or surface to project onto"
-                : "Select master surface edge, curve, or surface to project onto");
-            go.GeometryFilter = ObjectType.EdgeFilter | ObjectType.Curve | ObjectType.Surface;
+                ? "Select master surface edge to chain, or curve"
+                : "Select master surface edge or curve");
+            go.GeometryFilter = ObjectType.EdgeFilter | ObjectType.Curve;
             go.SubObjectSelect = true;
             go.EnablePreSelect(false, true);
             go.DeselectAllBeforePostSelect = true;
+            // Exclude only the exact input edge sub-object so Rhino still descends into Breps for SubObjectSelect.
+            go.SetCustomGeometryFilter((rhObj, geometry, ci) =>
+            {
+                if (rhObj is null)
+                    return false;
+
+                if (rhObj.Id == inputObjectId &&
+                    ((ci.ComponentIndexType == ComponentIndexType.BrepEdge && ci.Index == inputEdgeIndex) ||
+                     (geometry is BrepEdge edge && edge.EdgeIndex == inputEdgeIndex)))
+                {
+                    return false;
+                }
+
+                return true;
+            });
 
             var optChain = new OptionToggle(chainMaster, "No", "Yes");
             var optAutoCos = new OptionToggle(autoCos, "No", "Yes");
@@ -716,19 +901,33 @@ public sealed class FreeformAlignCommand : Command
             int optProjectIdx = go.AddOption("Project");
 
             GetResult res = go.Get();
+            if (host.CancelledByDialog)
+                return false;
+            if (host.ConsumePickerRestart())
+            {
+                RhinoApp.SetFocusToMainWindow(doc);
+                continue;
+            }
+
             if (res == GetResult.Option)
             {
                 chainMaster = optChain.CurrentValue;
                 autoCos = optAutoCos.CurrentValue;
                 if (go.OptionIndex() == optIsoIdx)
                 {
-                    if (TryPickMasterIsoparm(doc, inputObjectId, ref lastIsoDirection, out masterSpec, out masterRefs))
+                    surfDialog.SetPreSelectionPrompt(
+                        "Step 2/2 [Isoparm]: Select master surface, then pick isoparm",
+                        "Press Esc to return to Step 2 selection.");
+                    if (TryPickMasterIsoparm(doc, inputObjectId, ref lastIsoDirection, host, out masterSpec, out masterRefs))
                         return true;
+                    if (host.CancelledByDialog)
+                        return false;
+                    host.ConsumePickerRestart();
+                    RhinoApp.SetFocusToMainWindow(doc);
                 }
                 else if (go.OptionIndex() == optProjectIdx)
                 {
-                    if (TryPickProjectTargetSurfaces(doc, inputObjectId, out masterSpec, out masterRefs))
-                        return true;
+                    setAlignmentType(SurfaceAlignmentType.Project);
                 }
                 continue;
             }
@@ -741,25 +940,11 @@ public sealed class FreeformAlignCommand : Command
             using ObjRef picked = go.Object(0);
             doc.Objects.UnselectAll();
 
-            // Inspect Edge first, then Curve (Edge Align), else Surface/Brep face (Project Align).
-            if (picked.Edge() is null && picked.Curve() is null &&
-                (picked.Face() is not null || picked.Surface() is not null || picked.Brep() is not null))
-            {
-                if (picked.ObjectId == inputObjectId)
-                {
-                    RhinoApp.WriteLine("FreeformAlign: Project target surface cannot be the same object as the input surface.");
-                    continue;
-                }
-
-                masterSpec = AlignMasterSpec.FromProjectedTargets([picked.ObjectId]);
-                masterRefs = [new AlignMasterRef(AlignMasterKind.ProjectedSurface, picked.ObjectId)];
-                return true;
-            }
-
             var seed = ExtractSegmentRef(picked);
             if (seed.ObjectId == inputObjectId && seed.EdgeIndex == inputEdgeIndex)
             {
-                RhinoApp.WriteLine("FreeformAlign: Master edge cannot be the same edge as the input edge.");
+                pendingWarning = "Cannot align an edge onto itself — pick another surface edge or curve.";
+                RhinoApp.WriteLine($"FreeformAlign: {pendingWarning}");
                 continue;
             }
 
@@ -787,6 +972,15 @@ public sealed class FreeformAlignCommand : Command
                 goConfirm.AcceptNothing(true);
                 int optRepick = goConfirm.AddOption("Repick");
                 GetResult cRes = goConfirm.Get();
+                if (host.CancelledByDialog)
+                    return false;
+                if (host.ConsumePickerRestart())
+                {
+                    previewConduit.SetMasterChain(doc, Array.Empty<BoundarySegmentRef>());
+                    doc.Views.Redraw();
+                    RhinoApp.SetFocusToMainWindow(doc);
+                    continue;
+                }
                 if (cRes == GetResult.Cancel)
                     return false;
                 if (cRes == GetResult.Option && goConfirm.OptionIndex() == optRepick)
@@ -825,51 +1019,80 @@ public sealed class FreeformAlignCommand : Command
         }
     }
 
-    private static bool TryPickProjectTargetSurfaces(
+    private static ProjectPickOutcome TryPickProjectTargetSurfaces(
         RhinoDoc doc,
         Guid inputObjectId,
+        PreSelectionHost host,
         out AlignMasterSpec? masterSpec,
         out List<AlignMasterRef> masterRefs)
     {
         masterSpec = null;
         masterRefs = new List<AlignMasterRef>();
 
-        using var go = new GetObject();
-        go.SetCommandPrompt("Select one or more target surfaces/polysurfaces to project onto, then press Enter");
-        go.GeometryFilter = ObjectType.Surface | ObjectType.Brep | ObjectType.Extrusion;
-        go.SubObjectSelect = false;
-        go.EnablePreSelect(false, true);
-        go.DeselectAllBeforePostSelect = true;
-        go.SetCustomGeometryFilter((rhObj, _, _) => rhObj is not null && rhObj.Id != inputObjectId);
-
-        GetResult res = go.GetMultiple(1, 0);
-        doc.Objects.UnselectAll();
-        if (res != GetResult.Object || go.ObjectCount == 0)
-            return false;
-
-        var targetIds = new List<Guid>(go.ObjectCount);
-        var seen = new HashSet<Guid>();
-        for (int i = 0; i < go.ObjectCount; i++)
+        while (true)
         {
-            using ObjRef objRef = go.Object(i);
-            if (objRef.ObjectId != Guid.Empty && objRef.ObjectId != inputObjectId && seen.Add(objRef.ObjectId))
+            if (host.CancelledByDialog)
+                return ProjectPickOutcome.Cancelled;
+
+            using var go = new GetObject();
+            go.SetCommandPrompt("Select target surface(s) to project onto, then press Enter");
+            go.GeometryFilter = ObjectType.Surface | ObjectType.Brep | ObjectType.Extrusion;
+            go.SubObjectSelect = false;
+            go.EnablePreSelect(false, true);
+            go.DeselectAllBeforePostSelect = true;
+            go.SetCustomGeometryFilter((rhObj, _, _) => rhObj is not null && rhObj.Id != inputObjectId);
+
+            int optEdgeIdx = go.AddOption("Edge");
+            int optIsoIdx = go.AddOption("Isoparm");
+
+            GetResult res = go.GetMultiple(1, 0);
+            doc.Objects.UnselectAll();
+
+            if (host.CancelledByDialog)
+                return ProjectPickOutcome.Cancelled;
+            if (host.ConsumePickerRestart())
             {
-                targetIds.Add(objRef.ObjectId);
-                masterRefs.Add(new AlignMasterRef(AlignMasterKind.ProjectedSurface, objRef.ObjectId));
+                RhinoApp.SetFocusToMainWindow(doc);
+                return ProjectPickOutcome.RestartRequested;
             }
+
+            if (res == GetResult.Option)
+            {
+                if (go.OptionIndex() == optEdgeIdx)
+                    return ProjectPickOutcome.SwitchToEdge;
+                if (go.OptionIndex() == optIsoIdx)
+                    return ProjectPickOutcome.SwitchToIsoparm;
+                continue;
+            }
+
+            if (res != GetResult.Object || go.ObjectCount == 0)
+                return ProjectPickOutcome.Cancelled;
+
+            var targetIds = new List<Guid>(go.ObjectCount);
+            var seen = new HashSet<Guid>();
+            for (int i = 0; i < go.ObjectCount; i++)
+            {
+                using ObjRef objRef = go.Object(i);
+                if (objRef.ObjectId != Guid.Empty && objRef.ObjectId != inputObjectId && seen.Add(objRef.ObjectId))
+                {
+                    targetIds.Add(objRef.ObjectId);
+                    masterRefs.Add(new AlignMasterRef(AlignMasterKind.ProjectedSurface, objRef.ObjectId));
+                }
+            }
+
+            if (targetIds.Count == 0)
+                return ProjectPickOutcome.Cancelled;
+
+            masterSpec = AlignMasterSpec.FromProjectedTargets(targetIds);
+            return ProjectPickOutcome.Picked;
         }
-
-        if (targetIds.Count == 0)
-            return false;
-
-        masterSpec = AlignMasterSpec.FromProjectedTargets(targetIds);
-        return true;
     }
 
     private static bool TryPickMasterIsoparm(
         RhinoDoc doc,
         Guid inputObjectId,
         ref int lastIsoDirection,
+        PreSelectionHost? host,
         out AlignMasterSpec? masterSpec,
         out List<AlignMasterRef> masterRefs)
     {
@@ -882,9 +1105,10 @@ public sealed class FreeformAlignCommand : Command
         goFace.SubObjectSelect = true;
         goFace.EnablePreSelect(false, true);
         goFace.DeselectAllBeforePostSelect = true;
+        goFace.SetCustomGeometryFilter((rhObj, _, _) => rhObj is not null && rhObj.Id != inputObjectId);
 
         GetResult fRes = goFace.Get();
-        if (fRes != GetResult.Object || goFace.ObjectCount == 0)
+        if (host?.CancelledByDialog == true || fRes != GetResult.Object || goFace.ObjectCount == 0)
             return false;
 
         ObjRef faceRef = goFace.Object(0);
@@ -927,6 +1151,8 @@ public sealed class FreeformAlignCommand : Command
             while (true)
             {
                 GetResult pRes = gp.Get();
+                if (host?.CancelledByDialog == true)
+                    return false;
                 if (pRes == GetResult.Option)
                 {
                     gp.IsoDirection = dirToggle.CurrentValue ? 1 : 0;
@@ -1025,14 +1251,68 @@ public sealed class FreeformAlignCommand : Command
     private sealed class AlignPickPreviewConduit : DisplayConduit, IDisposable
     {
         private Curve? _lockedInputCurve;
+        private Brep? _lockedInputBrep;
         private Point3d _lockedInputEndMarker = Point3d.Unset;
+        private Point3d _lockedInputLabelPoint = Point3d.Unset;
+        private readonly DisplayMaterial _inputSurfaceMaterial = new()
+        {
+            Diffuse = Color.FromArgb(40, 170, 255),
+            BackDiffuse = Color.FromArgb(40, 170, 255),
+            Emission = Color.FromArgb(15, 90, 160),
+            BackEmission = Color.FromArgb(15, 90, 160),
+            Transparency = 0.78,
+            BackTransparency = 0.78,
+            Specular = Color.Black,
+            BackSpecular = Color.Black,
+            Shine = 0.0,
+            IsTwoSided = true
+        };
         private readonly List<Curve> _masterChainCurves = new();
 
         public void SetLockedInput(Curve inputCurve, Point3d? activeEndMarker = null)
         {
             _lockedInputCurve?.Dispose();
+            _lockedInputBrep?.Dispose();
+            _lockedInputBrep = null;
             _lockedInputCurve = inputCurve.DuplicateCurve();
             _lockedInputEndMarker = activeEndMarker ?? Point3d.Unset;
+            _lockedInputLabelPoint = activeEndMarker ?? inputCurve.PointAtNormalizedLength(0.5);
+        }
+
+        public void SetLockedInputSurface(Curve inputEdgeCurve, Brep sourceBrep, int faceIndex)
+        {
+            _lockedInputCurve?.Dispose();
+            _lockedInputBrep?.Dispose();
+            _lockedInputCurve = inputEdgeCurve.DuplicateCurve();
+            _lockedInputBrep = sourceBrep.DuplicateBrep();
+            _lockedInputEndMarker = Point3d.Unset;
+
+            Point3d edgeMid = inputEdgeCurve.PointAtNormalizedLength(0.5);
+            Point3d labelPt = edgeMid;
+            if (sourceBrep.Faces.Count > 0)
+            {
+                int clampedFaceIdx = System.Math.Clamp(faceIndex, 0, sourceBrep.Faces.Count - 1);
+                BrepFace face = sourceBrep.Faces[clampedFaceIdx];
+                Interval du = face.Domain(0);
+                Interval dv = face.Domain(1);
+                Point3d faceCenter = face.PointAt(du.Mid, dv.Mid);
+                if (edgeMid.IsValid && faceCenter.IsValid)
+                {
+                    Point3d shifted = edgeMid + (faceCenter - edgeMid) * 0.30;
+                    if (face.ClosestPoint(shifted, out double cu, out double cv))
+                    {
+                        Point3d onFace = face.PointAt(cu, cv);
+                        if (onFace.IsValid)
+                            labelPt = onFace;
+                    }
+                    else
+                    {
+                        labelPt = shifted;
+                    }
+                }
+            }
+
+            _lockedInputLabelPoint = labelPt;
         }
 
         public void SetMasterChain(RhinoDoc doc, IReadOnlyList<BoundarySegmentRef> segs)
@@ -1055,10 +1335,23 @@ public sealed class FreeformAlignCommand : Command
             base.CalculateBoundingBox(e);
             if (_lockedInputCurve is not null)
                 e.IncludeBoundingBox(_lockedInputCurve.GetBoundingBox(false));
+            if (_lockedInputBrep is not null)
+                e.IncludeBoundingBox(_lockedInputBrep.GetBoundingBox(false));
             if (_lockedInputEndMarker.IsValid)
                 e.IncludeBoundingBox(new BoundingBox(_lockedInputEndMarker, _lockedInputEndMarker));
+            if (_lockedInputLabelPoint.IsValid)
+                e.IncludeBoundingBox(new BoundingBox(_lockedInputLabelPoint, _lockedInputLabelPoint));
             foreach (var c in _masterChainCurves)
                 e.IncludeBoundingBox(c.GetBoundingBox(false));
+        }
+
+        protected override void PostDrawObjects(DrawEventArgs e)
+        {
+            if (_lockedInputBrep is null)
+                return;
+
+            e.Display.DrawBrepShaded(_lockedInputBrep, _inputSurfaceMaterial);
+            e.Display.DrawBrepWires(_lockedInputBrep, Color.FromArgb(140, 50, 185, 255), 0);
         }
 
         protected override void DrawOverlay(DrawEventArgs e)
@@ -1067,6 +1360,11 @@ public sealed class FreeformAlignCommand : Command
                 e.Display.DrawCurve(_lockedInputCurve, Color.DeepSkyBlue, 4);
             if (_lockedInputEndMarker.IsValid)
                 e.Display.DrawPoint(_lockedInputEndMarker, PointStyle.RoundControlPoint, 8, Color.Yellow);
+            if (_lockedInputLabelPoint.IsValid &&
+                ConduitPrimitives.IsPointInFrontOfNearPlane(e.Display.Viewport, _lockedInputLabelPoint))
+            {
+                e.Display.DrawDot(_lockedInputLabelPoint, "Input", Color.FromArgb(20, 130, 215), Color.White);
+            }
 
             foreach (var c in _masterChainCurves)
                 e.Display.DrawCurve(c, Color.Yellow, 4);
@@ -1077,7 +1375,11 @@ public sealed class FreeformAlignCommand : Command
             Enabled = false;
             _lockedInputCurve?.Dispose();
             _lockedInputCurve = null;
+            _lockedInputBrep?.Dispose();
+            _lockedInputBrep = null;
             _lockedInputEndMarker = Point3d.Unset;
+            _lockedInputLabelPoint = Point3d.Unset;
+            _inputSurfaceMaterial.Dispose();
             foreach (var c in _masterChainCurves) c.Dispose();
             _masterChainCurves.Clear();
         }
