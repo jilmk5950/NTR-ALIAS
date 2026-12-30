@@ -186,6 +186,9 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
     private readonly NumericStepper _vDegree = ControlWindowPrimitives.CreateStepper(1, 11, 1, 0, 44, "V Degree");
     private readonly NumericStepper _vSpans = ControlWindowPrimitives.CreateStepper(1, 32, 1, 0, 44, "V Spans");
     private readonly NumericStepper _fairingNum = ControlWindowPrimitives.CreateStepper(0.000, 0.050, 0.002, 3, 60, "Control-net fairing weight");
+    private readonly CheckBox _optimizeCvLayoutCheck = ControlWindowPrimitives.CreateCheckBox(
+        "Optimize CVs",
+        "Redistribute CVs smoothly and evenly while preserving G0 (within tolerance) and G1–G3 continuity");
 
     // 4. Outer Edge
     private readonly Panel _outerEdgePanel = new();
@@ -369,7 +372,7 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         _allSpaceControls = new Control[]
         {
             _lockPositionRow, _flipTangentCheck, _vectorConstraintCheck, _shrinkToFitCheck, _extendCosCheck, _noCosCheck,
-            _tangentBalance, _blendingCheck, _partialCheck, _explicitControlCheck,
+            _tangentBalance, _blendingCheck, _partialCheck, _explicitControlCheck, _optimizeCvLayoutCheck,
             _alignStartEndTogether, _autoScaleG2, _autoScaleG3, _customCvCheck, _customFree3DCheck,
             _flipMasterDir, _flipMasterNormal,
             _showDeviationComb, _proxyDisplayCheck, _showCvHullCheck, _createHistoryCheck, _makeNonRationalCheck
@@ -558,7 +561,18 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
                             new TableCell(_vSpans, false))
                     }
                 },
-                ControlWindowPrimitives.MakeLabeledRow("Fairing", _fairingNum, 56, stretchControl: false)
+                new TableLayout
+                {
+                    Spacing = new Size(6, 0),
+                    Rows =
+                    {
+                        new TableRow(
+                            new TableCell(ControlWindowPrimitives.MakeLeftLabel("Fairing", 56), false),
+                            new TableCell(_fairingNum, false),
+                            new TableCell(null, true),
+                            new TableCell(_optimizeCvLayoutCheck, false))
+                    }
+                }
             }
         };
         stack.Items.Add(_explicitPanel);
@@ -863,6 +877,7 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         _vDegree.ValueChanged += (_, _) => EmitChanged();
         _vSpans.ValueChanged += (_, _) => EmitChanged();
         _fairingNum.ValueChanged += (_, _) => EmitChanged();
+        _optimizeCvLayoutCheck.CheckedChanged += (_, _) => EmitChanged();
 
         _alignStartEndTogether.CheckedChanged += (_, _) =>
         {
@@ -1231,6 +1246,7 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
         _vDegree.Value = System.Math.Clamp(p.ExplicitVDegree ?? baseVDeg, 1, 11);
         _vSpans.Value = System.Math.Clamp(p.ExplicitVSpans ?? baseVSpans, 1, 32);
         _fairingNum.Value = System.Math.Clamp(p.FairingWeight, 0.0, 0.05);
+        _optimizeCvLayoutCheck.Checked = p.OptimizeCvLayout;
 
         _alignStartEndTogether.Checked = p.AlignStartEndTogether;
         _startOuterEdge.SelectedIndex = (int)p.StartOuterEdge;
@@ -1481,6 +1497,7 @@ public sealed class FreeformAlignDialog : AliasControlFormBase
             LockPositionRow = _lockPositionRow.Checked == true,
             PositionInfluence = System.Math.Clamp(_posInfluenceNum.Value, 0.0, 1.0),
             ExplicitControl = explicitOn,
+            OptimizeCvLayout = _optimizeCvLayoutCheck.Checked == true,
             ExplicitUDegree = explicitOn ? (int)System.Math.Round(_uDegree.Value) : null,
             ExplicitVDegree = explicitOn ? (int)System.Math.Round(_vDegree.Value) : null,
             ExplicitUSpans = explicitOn ? (int)System.Math.Round(_uSpans.Value) : null,

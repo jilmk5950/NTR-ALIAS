@@ -251,6 +251,7 @@ public sealed class AlignDefinition
         d.Set("PositionInfluence", p.PositionInfluence);
 
         d.Set("ExplicitControl", p.ExplicitControl);
+        d.Set("OptimizeCvLayout", p.OptimizeCvLayout);
         d.Set("ExplicitUDegree", p.ExplicitUDegree ?? -1);
         d.Set("ExplicitVDegree", p.ExplicitVDegree ?? -1);
         d.Set("ExplicitUSpans", p.ExplicitUSpans ?? -1);
@@ -390,6 +391,7 @@ public sealed class AlignDefinition
                 LockPositionRow = d.GetBool("LockPositionRow", false),
                 PositionInfluence = ClampFinite(d.GetDouble("PositionInfluence", 0.0), 0.0, 1.0, 0.0),
                 ExplicitControl = d.GetBool("ExplicitControl", false),
+                OptimizeCvLayout = d.GetBool("OptimizeCvLayout", false),
                 ExplicitUDegree = rawUDeg >= 1 ? System.Math.Clamp(rawUDeg, 1, 11) : null,
                 ExplicitVDegree = rawVDeg >= 1 ? System.Math.Clamp(rawVDeg, 1, 11) : null,
                 ExplicitUSpans = rawUSpans >= 1 ? System.Math.Clamp(rawUSpans, 1, 32) : null,

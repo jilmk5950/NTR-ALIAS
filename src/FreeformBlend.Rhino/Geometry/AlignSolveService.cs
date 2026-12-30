@@ -360,7 +360,8 @@ public sealed class AlignSolveService : IDisposable
             activeMaster.MasterBoundary,
             parameters,
             _solverCache,
-            constraintVecCore);
+            constraintVecCore,
+            ModelAbsoluteTolerance);
 
         if (!coreResult.Success || coreResult.Surface is null)
         {
@@ -522,7 +523,8 @@ public sealed class AlignSolveService : IDisposable
             activeMaster.MasterBoundary,
             parameters,
             _solverCache,
-            constraintVecCore);
+            constraintVecCore,
+            ModelAbsoluteTolerance);
 
         if (!coreResult.Success || coreResult.Surface is null)
         {

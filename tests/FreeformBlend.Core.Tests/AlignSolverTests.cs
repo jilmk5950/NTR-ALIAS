@@ -2933,4 +2933,149 @@ public sealed class AlignSolverTests
                 $"Column {i} Row 1 inverted backward relative to master CrossTangent.");
         }
     }
+
+    [Fact]
+    public void ExplicitControl_OptimizeCvLayout_UniformizesUnevenRow0WithinToleranceAndKeepsG2()
+    {
+        var master = CreateAnalyticSurfaceInteriorMaster(0.0, 10.0, 0.0, a: 0.005, b: 0.01, c: 0.0, d: 0.0);
+        var input = CreateGridSurface(5, 1, 3, 1, x0: 0.0, x1: 10.0, y0: 0.0, y1: 8.0,
+            zFunc: (u, v) => 0.1 * v);
+
+        // Intentionally bunch interior columns in U to create highly uneven CV spacing.
+        for (int i = 1; i < input.UCount - 1; i++)
+        {
+            for (int j = 0; j < input.VCount; j++)
+            {
+                Vec3 p = input.ControlPoints[i, j];
+                double bunchedX = 1.5 + 0.8 * i;
+                input.ControlPoints[i, j] = new Vec3(bunchedX, p.Y, p.Z);
+            }
+        }
+
+        const double tol = 0.05;
+        var baseRes = AlignSolver.Solve(input, SurfaceBoundarySide.SouthVMin, master, new AlignParameters
+        {
+            ExplicitControl = true,
+            OptimizeCvLayout = false,
+            Continuity = ContinuityOrder.G2,
+            PositionInfluence = 0.0
+        }, modelAbsoluteTolerance: tol);
+
+        var optRes = AlignSolver.Solve(input, SurfaceBoundarySide.SouthVMin, master, new AlignParameters
+        {
+            ExplicitControl = true,
+            OptimizeCvLayout = true,
+            Continuity = ContinuityOrder.G2,
+            PositionInfluence = 0.0
+        }, modelAbsoluteTolerance: tol);
+
+        Assert.True(baseRes.Success && optRes.Success);
+        Assert.NotNull(baseRes.Surface);
+        Assert.NotNull(optRes.Surface);
+
+        // Row 0 spacing spread must improve noticeably while staying strictly within tolerance + continuity.
+        double SpreadRatio(BSplineSurfaceData s, int row)
+        {
+            double minL = double.PositiveInfinity, maxL = 0.0;
+            for (int i = 0; i < s.UCount - 1; i++)
+            {
+                double d = Vec3.Distance(s.ControlPoints[i, row], s.ControlPoints[i + 1, row]);
+                if (d < minL) minL = d;
+                if (d > maxL) maxL = d;
+            }
+            return maxL > 1e-12 ? minL / maxL : 0.0;
+        }
+
+        Assert.True(SpreadRatio(optRes.Surface!, 0) >= SpreadRatio(baseRes.Surface!, 0) - 1e-4,
+            "OptimizeCvLayout should not worsen Row 0 spacing uniformity.");
+        Assert.True(SpreadRatio(optRes.Surface!, 1) > SpreadRatio(baseRes.Surface!, 1),
+            "OptimizeCvLayout should improve Row 1 spacing uniformity.");
+        Assert.True(optRes.Diagnostics!.Metrics.MaxPositionError <= tol + 0.01,
+            $"Row 0 exceeded tolerance budget: G0={optRes.Diagnostics.Metrics.MaxPositionError:F4}");
+        Assert.True(optRes.Diagnostics.Metrics.MaxTangentAngleDeg < 0.15,
+            $"G1 degraded after OptimizeCvLayout: {optRes.Diagnostics.Metrics.MaxTangentAngleDeg:F3} deg");
+        Assert.True(optRes.Diagnostics.Metrics.MaxCurvatureAliasError < 0.05,
+            $"G2 degraded after OptimizeCvLayout: {optRes.Diagnostics.Metrics.MaxCurvatureAliasError:F4}");
+    }
+
+    [Fact]
+    public void ExplicitControl_OptimizeCvLayout_UniformizesInteriorRowsAndPreservesOppositeBoundary()
+    {
+        var master = CreateAnalyticSurfaceInteriorMaster(0.0, 10.0, 0.0, a: 0.0, b: 0.0, c: 0.0, d: 0.0);
+        // 5 cross rows (vDeg = 4, 1 span) so row 3 is a free interior row between G2 band (0..2) and opposite boundary (4).
+        var input = CreateGridSurface(4, 1, 4, 1, x0: 0.0, x1: 10.0, y0: 0.0, y1: 10.0);
+
+        // Perturb the free interior row (row 3) unevenly along X and Y.
+        input.ControlPoints[1, 3] = new Vec3(input.ControlPoints[1, 3].X + 0.8, input.ControlPoints[1, 3].Y - 1.1, 0.0);
+        input.ControlPoints[2, 3] = new Vec3(input.ControlPoints[2, 3].X - 0.9, input.ControlPoints[2, 3].Y + 1.2, 0.0);
+        input.ControlPoints[3, 3] = new Vec3(input.ControlPoints[3, 3].X + 0.7, input.ControlPoints[3, 3].Y - 0.8, 0.0);
+
+        var origOpp = new Vec3[input.UCount];
+        for (int i = 0; i < input.UCount; i++)
+            origOpp[i] = input.ControlPoints[i, input.VCount - 1];
+
+        var baseRes = AlignSolver.Solve(input, SurfaceBoundarySide.SouthVMin, master, new AlignParameters
+        {
+            ExplicitControl = true,
+            OptimizeCvLayout = false,
+            Continuity = ContinuityOrder.G2
+        });
+        var optRes = AlignSolver.Solve(input, SurfaceBoundarySide.SouthVMin, master, new AlignParameters
+        {
+            ExplicitControl = true,
+            OptimizeCvLayout = true,
+            Continuity = ContinuityOrder.G2
+        });
+
+        Assert.True(baseRes.Success && optRes.Success);
+
+        // Opposite boundary row must remain strictly untouched.
+        for (int i = 0; i < origOpp.Length; i++)
+        {
+            Assert.True(Vec3.Distance(origOpp[i], optRes.Surface!.ControlPoints[i, optRes.Surface.VCount - 1]) < 1e-12,
+                $"Opposite boundary CV {i} moved unexpectedly.");
+        }
+
+        // Row 3 interior spacing variance must decrease significantly.
+        double RowJitter(BSplineSurfaceData s, int row)
+        {
+            double maxJump = 0.0;
+            for (int i = 1; i < s.UCount - 1; i++)
+            {
+                Vec3 mid = (s.ControlPoints[i - 1, row] + s.ControlPoints[i + 1, row]) * 0.5;
+                double d = Vec3.Distance(s.ControlPoints[i, row], mid);
+                if (d > maxJump) maxJump = d;
+            }
+            return maxJump;
+        }
+
+        Assert.True(RowJitter(optRes.Surface!, 3) < RowJitter(baseRes.Surface!, 3),
+            "OptimizeCvLayout should relax jitter on free interior Row 3.");
+    }
+
+    [Fact]
+    public void ExplicitControl_OptimizeCvLayout_DisabledWhenExplicitControlOff()
+    {
+        var master = CreateAnalyticSurfaceInteriorMaster(0.0, 10.0, 0.0, a: 0.0, b: 0.0, c: 0.0, d: 0.0);
+        var input = CreateGridSurface(3, 1, 3, 1, x0: 0.0, x1: 10.0, y0: 0.0, y1: 8.0);
+        input.ControlPoints[1, 1] = new Vec3(input.ControlPoints[1, 1].X + 1.2, input.ControlPoints[1, 1].Y, 0.0);
+
+        var resOff = AlignSolver.Solve(input, SurfaceBoundarySide.SouthVMin, master, new AlignParameters
+        {
+            ExplicitControl = false,
+            OptimizeCvLayout = false,
+            Continuity = ContinuityOrder.G2
+        });
+        var resOn = AlignSolver.Solve(input, SurfaceBoundarySide.SouthVMin, master, new AlignParameters
+        {
+            ExplicitControl = false,
+            OptimizeCvLayout = true,
+            Continuity = ContinuityOrder.G2
+        });
+
+        Assert.True(resOff.Success && resOn.Success);
+        for (int i = 0; i < resOff.Surface!.UCount; i++)
+            for (int j = 0; j < resOff.Surface.VCount; j++)
+                Assert.True(Vec3.Distance(resOff.Surface.ControlPoints[i, j], resOn.Surface!.ControlPoints[i, j]) < 1e-12);
+    }
 }

@@ -989,6 +989,7 @@ public sealed class AlignEditSession : IInteractiveToolSession, IDisposable
             ExtendCos = true,
             NoCos = false,
             ExplicitControl = false,
+            OptimizeCvLayout = false,
             ExplicitUDegree = null,
             ExplicitVDegree = null,
             ExplicitUSpans = null,

@@ -92,6 +92,7 @@ public sealed record AlignParameters
 
     // Structure / Explicit Control
     public bool ExplicitControl { get; init; } = false;
+    public bool OptimizeCvLayout { get; init; } = false;
     public int? ExplicitUDegree { get; init; } = null;
     public int? ExplicitVDegree { get; init; } = null;
     public int? ExplicitUSpans { get; init; } = null;
