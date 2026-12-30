@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using FreeformBlend.Core.AcceleratedSurface;
 using FreeformBlend.Core.Align;
 using FreeformBlend.Core.Draft;
 using FreeformBlend.Core.Extend;
@@ -52,6 +53,7 @@ public sealed class FreeformBlendPlugin : PlugIn
         BlendHistoryManager.RegisterHandler(new CurveFilletHistoryHandler());
         BlendHistoryManager.RegisterHandler(new SymmetricModelingHistoryHandler());
         BlendHistoryManager.RegisterHandler(new DraftHistoryHandler());
+        BlendHistoryManager.RegisterHandler(new AcceleratedSurfaceHistoryHandler());
         BlendHistoryManager.Start();
         return LoadReturnCode.Success;
     }
@@ -1310,5 +1312,78 @@ public sealed class FreeformBlendPlugin : PlugIn
         Settings.SetInteger("RailPref.MaxNewSpans", System.Math.Clamp(p.MaxNewSpans, 0, RailSolver.MaxAutoNewSpansLimit));
         Settings.SetBool("RailPref.InsertAtMidpoint", p.InsertAtMidpoint);
         Settings.SetInteger("RailPref.ContinuityCheck", (int)p.ContinuityCheck);
+    }
+
+    /// <summary>
+    /// Applies persisted FreeformAcceleratedSurface Control Options and tool defaults to a newly created definition.
+    /// Defaults TrimType to Off and respects canFlipLengthSide when clamping negative Length values.
+    /// </summary>
+    public void ApplyAcceleratedSurfaceUserPreferences(AcceleratedSurfaceDefinition def, bool canFlipLengthSide)
+    {
+        if (def is null)
+            return;
+
+        def.AutoUpdateHistory = Settings.GetBool("AccSrfPref.AutoUpdateHistory", def.AutoUpdateHistory);
+        def.ShowControlPolygon = Settings.GetBool("AccSrfPref.ShowControlPolygon", def.ShowControlPolygon);
+        def.DragUpdate = (DragUpdateMode)System.Math.Clamp(Settings.GetInteger("AccSrfPref.DragUpdate", (int)def.DragUpdate), 0, 2);
+        def.DragSensitivity = System.Math.Clamp(Settings.GetDouble("AccSrfPref.DragSensitivity", def.DragSensitivity), 0.0, 100.0);
+        def.TrimType = (AcceleratedTrimType)System.Math.Clamp(Settings.GetInteger("AccSrfPref.TrimType", (int)AcceleratedTrimType.Off), 0, 2);
+
+        if (!Settings.GetBool("AccSrfPref.HasSavedOptions", false))
+            return;
+
+        var p = def.Parameters;
+        double savedLen = Settings.GetDouble("AccSrfPref.Length", p.Length);
+        if (!canFlipLengthSide)
+            savedLen = System.Math.Max(0.1, System.Math.Abs(savedLen));
+
+        var savedCont = (ContinuityOrder)System.Math.Clamp(Settings.GetInteger("AccSrfPref.Continuity", (int)p.Continuity), (int)ContinuityOrder.G1, (int)ContinuityOrder.G3);
+        def.Parameters = p with
+        {
+            Length = savedLen,
+            NormalDistance = System.Math.Clamp(Settings.GetDouble("AccSrfPref.NormalDistance", p.NormalDistance), -100000.0, 100000.0),
+            Continuity = savedCont,
+            FormFactor = System.Math.Clamp(Settings.GetDouble("AccSrfPref.FormFactor", p.FormFactor), 0.10, 2.00),
+            StartFlow = (AcceleratedFlowMode)System.Math.Clamp(Settings.GetInteger("AccSrfPref.StartFlow", (int)p.StartFlow), 0, 2),
+            EndFlow = (AcceleratedFlowMode)System.Math.Clamp(Settings.GetInteger("AccSrfPref.EndFlow", (int)p.EndFlow), 0, 2),
+            OutputType = (BlendOutputType)System.Math.Clamp(Settings.GetInteger("AccSrfPref.OutputType", (int)p.OutputType), 0, 1),
+            BezierSurfaces = Settings.GetBool("AccSrfPref.BezierSurfaces", p.BezierSurfaces),
+            ExplicitControl = Settings.GetBool("AccSrfPref.ExplicitControl", p.ExplicitControl),
+            UDegree = System.Math.Clamp(Settings.GetInteger("AccSrfPref.UDegree", p.UDegree), 1, 9),
+            USpans = System.Math.Clamp(Settings.GetInteger("AccSrfPref.USpans", p.USpans), 1, 32),
+            VDegree = System.Math.Clamp(Settings.GetInteger("AccSrfPref.VDegree", p.VDegree), 2, 9),
+            VSpans = System.Math.Clamp(Settings.GetInteger("AccSrfPref.VSpans", p.VSpans), 1, 16)
+        };
+    }
+
+    /// <summary>
+    /// Persists reusable FreeformAcceleratedSurface tool options and Control Options preferences across sessions.
+    /// </summary>
+    public void SaveAcceleratedSurfaceUserPreferences(AcceleratedSurfaceDefinition def)
+    {
+        if (def is null)
+            return;
+
+        Settings.SetBool("AccSrfPref.HasSavedOptions", true);
+        Settings.SetBool("AccSrfPref.AutoUpdateHistory", def.AutoUpdateHistory);
+        Settings.SetBool("AccSrfPref.ShowControlPolygon", def.ShowControlPolygon);
+        Settings.SetInteger("AccSrfPref.DragUpdate", (int)def.DragUpdate);
+        Settings.SetDouble("AccSrfPref.DragSensitivity", System.Math.Clamp(def.DragSensitivity, 0.0, 100.0));
+        Settings.SetInteger("AccSrfPref.TrimType", (int)def.TrimType);
+
+        var p = def.Parameters;
+        Settings.SetDouble("AccSrfPref.Length", p.Length);
+        Settings.SetDouble("AccSrfPref.NormalDistance", p.NormalDistance);
+        Settings.SetInteger("AccSrfPref.Continuity", (int)p.Continuity);
+        Settings.SetDouble("AccSrfPref.FormFactor", p.EffectiveFormFactor);
+        Settings.SetInteger("AccSrfPref.StartFlow", (int)p.StartFlow);
+        Settings.SetInteger("AccSrfPref.EndFlow", (int)p.EndFlow);
+        Settings.SetInteger("AccSrfPref.OutputType", (int)p.OutputType);
+        Settings.SetBool("AccSrfPref.BezierSurfaces", p.BezierSurfaces);
+        Settings.SetBool("AccSrfPref.ExplicitControl", p.ExplicitControl);
+        Settings.SetInteger("AccSrfPref.UDegree", p.EffectiveUDegree);
+        Settings.SetInteger("AccSrfPref.USpans", p.EffectiveUSpans);
+        Settings.SetInteger("AccSrfPref.VDegree", p.EffectiveVDegree);
+        Settings.SetInteger("AccSrfPref.VSpans", p.EffectiveVSpans);
     }
 }

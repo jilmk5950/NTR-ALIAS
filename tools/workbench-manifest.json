@@ -215,6 +215,41 @@
       ]
     },
     {
+      "id": "FreeformAcceleratedSurface",
+      "shortText": "AccSrf",
+      "zhName": "加速曲面",
+      "group": "surface-create",
+      "editCommand": "FreeformAcceleratedSurfaceEdit",
+      "icon": "FreeformAcceleratedSurface",
+      "aliasRef": "Alias 2026.1 — Surfaces > Accelerated Surface",
+      "status": "phase1_done",
+      "phase": "Phase 1 已交付",
+      "progress": 75,
+      "summary": "面向 A 级曲面建模的加速曲面命令，沿支撑曲面测地偏移生成偏移边界曲线并按 G1/G2/G3 连续性与 Form Factor 构造纯非有理加速过渡曲面。",
+      "completed": [
+        "纯 C# 非有理 B 样条求解器：支持 G1/G2/G3 连续性、Form Factor [0.1..2.0] 加速曲率分布与 Explicit Control",
+        "支撑曲面测地偏移求解器（SurfaceOffsetCurveSolver）：1-to-1 对应采样、单/双侧可翻转向检测、自交与越界警告",
+        "Trim Type 支持 Off（默认）/ Curves on Surface / Automatic（带 PreTrimParentSnapshot 无损恢复与防递归保护）",
+        "共享 GroupFeatureId + MemberObjectIds 持久化、Scheme A History 与 FreeformAcceleratedSurfaceEdit 查询编辑",
+        "SVG 图标、RUI 工具栏注册与 Workbench 清单接入"
+      ],
+      "backlog": [
+        "[Phase 2] Modify Range 起止范围裁剪",
+        "[Phase 2] 跨面 Add Surfaces 扩展偏移",
+        "[Phase 2] Project X/Y/Z/Vector 投影、Interior Flow 与偏差梳",
+        "[Phase 3] 多站可变 Length / Normal Distance 与 G0 尖角链"
+      ],
+      "knownIssues": [],
+      "docs": [
+        { "label": "需求与演进路线图", "path": "docs/FreeformAcceleratedSurface-Roadmap.md" },
+        { "label": "Phase 1 手工测试表", "path": "docs/FreeformAcceleratedSurface-Phase1-Manual-Test-Plan.docx" }
+      ],
+      "filePatterns": [
+        "AcceleratedSurface",
+        "SurfaceOffsetCurveSolver\\.cs$"
+      ]
+    },
+    {
       "id": "FreeformAlign",
       "shortText": "Align",
       "zhName": "曲面 / 曲线对齐",

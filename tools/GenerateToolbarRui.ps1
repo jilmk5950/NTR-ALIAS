@@ -4,9 +4,9 @@
 .DESCRIPTION
     Builds a deterministic RhinoUI v5.0 XML toolbar container with:
     - 1 Toolbar Group + 1 Toolbar ("NTR Alias")
-    - 16 buttons organized by workflow (Surface Creation -> Surface Edit & Align -> Curve Tools)
-    - 26 bilingual (English + Simplified Chinese) macros (10 buttons map Query Edit to Right-Click)
-    - 16 embedded Light/Dark SVG icon entries
+    - 17 buttons organized by workflow (Surface Creation -> Surface Edit & Align -> Curve Tools)
+    - 28 bilingual (English + Simplified Chinese) macros (11 buttons map Query Edit to Right-Click)
+    - 17 embedded Light/Dark SVG icon entries
 #>
 [CmdletBinding()]
 param(
@@ -75,6 +75,14 @@ $buttons = @(
         LeftTooltip   = "Multi-Surface Draft (多曲面拔模/翻边)"
         RightCommand  = "FreeformDraftEdit"
         RightTooltip  = "Edit Multi-Surface Draft (编辑多曲面拔模/翻边)"
+    },
+    @{
+        Icon          = "FreeformAcceleratedSurface"
+        ShortText     = "AccSrf"
+        LeftCommand   = "FreeformAcceleratedSurface"
+        LeftTooltip   = "Accelerated Surface (加速曲面)"
+        RightCommand  = "FreeformAcceleratedSurfaceEdit"
+        RightTooltip  = "Edit Accelerated Surface (编辑加速曲面)"
     },
     @{ IsSeparator = $true; Id = "Sep.SurfaceCreateToEdit" },
     # Group 2: Surface / Object Edit & Align
