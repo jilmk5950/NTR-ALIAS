@@ -278,17 +278,33 @@ public static class BlendHistoryManager
         if (def.OwnerObjectId != Guid.Empty && existing.Id != def.OwnerObjectId)
             return false;
 
+        if (def.GroupFeatureId != Guid.Empty && def.GroupFeatureId == BlendEditSession.ActiveEditedBlendGroupId)
+        {
+            if (existing.Geometry is global::Rhino.Geometry.Brep keepGroupBrep)
+            {
+                using var copy = keepGroupBrep.DuplicateBrep();
+                if (copy is not null && result.UpdateToBrep(copy, existing.Attributes.Duplicate()))
+                    return true;
+            }
+            return false;
+        }
+
         var overrides = BlendDefinition.BuildValidatedPreTrimOverrides(replay.Document, def);
         try
         {
-            if (!BlendSolveService.TrySolve(replay.Document, def, out var output, out _, parentBrepOverrides: overrides) || output is null)
+            if (!BlendSolveService.TrySolve(replay.Document, def, out var output, out _, parentBrepOverrides: overrides) ||
+                output is null || output.Breps.Count == 0)
+            {
                 return false;
+            }
 
             using (output)
             {
+                int idx = System.Math.Clamp(def.MemberIndex, 0, output.Breps.Count - 1);
                 var attrs = existing.Attributes.Duplicate();
+                def.OwnerObjectId = existing.Id;
                 def.WriteToAttributes(attrs);
-                if (!result.UpdateToBrep(output.Brep, attrs))
+                if (!result.UpdateToBrep(output.Breps[idx], attrs))
                     return false;
 
                 MarkReplayedByRhino(replay.Document.RuntimeSerialNumber, existing.Id);
@@ -805,6 +821,9 @@ public static class BlendHistoryManager
 
     private sealed class SurfaceBlendHistoryHandler : IFeatureHistoryHandler
     {
+        private HashSet<Guid>? _lastPassParentSet;
+        private readonly HashSet<Guid> _updatedGroupsInPass = new();
+
         public string DictionaryKey => BlendDefinition.DictionaryKey;
         public ObjectType ObjectTypeFilter => ObjectType.Brep | ObjectType.Surface;
 
@@ -854,44 +873,55 @@ public static class BlendHistoryManager
             if (!BlendDefinition.TryReadFromObject(childObj, out var def) || def is null || !def.AutoUpdateHistory)
                 return false;
 
+            if (def.GroupFeatureId != Guid.Empty && def.GroupFeatureId == BlendEditSession.ActiveEditedBlendGroupId)
+                return false;
+
+            if (!ReferenceEquals(_lastPassParentSet, changedParentIds))
+            {
+                _lastPassParentSet = changedParentIds;
+                _updatedGroupsInPass.Clear();
+            }
+
+            if (def.GroupFeatureId != Guid.Empty && !_updatedGroupsInPass.Add(def.GroupFeatureId))
+                return false;
+
             var overrides = BlendDefinition.BuildValidatedPreTrimOverrides(doc, def);
             try
             {
-                if (!BlendSolveService.TrySolve(doc, def, out var output, out _, parentBrepOverrides: overrides) || output is null)
+                if (!BlendSolveService.TrySolve(doc, def, out var output, out _, parentBrepOverrides: overrides) ||
+                    output is null || output.Breps.Count == 0)
+                {
                     return false;
+                }
 
                 using (output)
                 {
-                    Guid blendId = childObj.Id;
-                    var preservedModes = childObj.GetActiveVisualAnalysisModes();
-                    var attrs = childObj.Attributes.Duplicate();
-                    def.WriteToAttributes(attrs);
-
-                    bool preparedCopy = PrepareObjectForManagedReplace(childObj, keepNativeHistory: def.UsesNativeHistory);
-                    using var objRef = new ObjRef(doc, blendId);
-                    if (!doc.Objects.Replace(objRef, output.Brep))
-                    {
-                        RevertPreparedReplace(childObj, preparedCopy);
+                    var existingMembers = GroupedBrepCommitHelper.CollectLiveMemberIds(doc, childObj.Id, def.MemberObjectIds);
+                    if (existingMembers.Count == 0)
                         return false;
-                    }
 
-                    var replaced = doc.Objects.FindId(blendId);
-                    if (replaced is not null)
-                    {
-                        doc.Objects.ModifyAttributes(replaced, attrs, quiet: true);
-                        using var h = def.UsesNativeHistory ? BuildSurfaceHistoryRecord(doc, def) : null;
-                        FinalizeManagedReplaceHistory(replaced, h);
-                        if (preservedModes is { Length: > 0 })
+                    int groupIndex = GroupedBrepCommitHelper.ResolveGroupIndex(
+                        doc, existingMembers, def.RhinoGroupIndex, needsGroup: output.Breps.Count > 1);
+
+                    var updatedIds = GroupedBrepCommitHelper.CommitOrUpdateGroup(
+                        doc,
+                        output.Breps,
+                        existingMembers,
+                        groupIndex,
+                        keepNativeHistory: def.UsesNativeHistory,
+                        buildHistoryRecord: () => BuildSurfaceHistoryRecord(doc, def),
+                        applyMemberAttributes: (rhObj, attrs, memberIdx, allMemberIds, grpIdx, hasNativeHistory) =>
                         {
-                            foreach (var mode in preservedModes)
-                            {
-                                if (mode is not null && !replaced.InVisualAnalysisMode(mode))
-                                    replaced.EnableVisualAnalysisMode(mode, true);
-                            }
-                        }
-                    }
+                            var memberDef = def.Clone();
+                            memberDef.OwnerObjectId = rhObj.Id;
+                            memberDef.MemberIndex = memberIdx;
+                            memberDef.MemberObjectIds = new List<Guid>(allMemberIds);
+                            memberDef.RhinoGroupIndex = grpIdx;
+                            memberDef.UsesNativeHistory = hasNativeHistory;
+                            memberDef.WriteToAttributes(attrs);
+                        });
 
-                    return true;
+                    return updatedIds.Count > 0;
                 }
             }
             finally

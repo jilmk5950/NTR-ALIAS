@@ -100,7 +100,16 @@ public static class DraftSolveService
 
         double r0 = def.Parameters.EffectiveRangeStart;
         double r1 = def.Parameters.EffectiveRangeEnd;
-        if (!DraftChainResolver.TryResolve(doc, def.InputSegments, out ResolvedDraftChain? chain, out errorMessage, rangeStart: r0, rangeEnd: r1) ||
+        bool isBezierDraft = def.Parameters.OutputType == BlendOutputType.MultipleSurfaces && def.Parameters.BezierSurfaces;
+        int draftSampleCount = 33;
+        if (isBezierDraft)
+        {
+            int expCtrl = def.Parameters.ExplicitControl
+                ? def.Parameters.EffectiveUDegree + 1 + (def.Parameters.EffectiveUSpans - 1) * System.Math.Max(1, def.Parameters.EffectiveUDegree - 2)
+                : 32;
+            draftSampleCount = System.Math.Clamp(System.Math.Max(65, expCtrl * 2 + 17), 65, 161);
+        }
+        if (!DraftChainResolver.TryResolve(doc, def.InputSegments, out ResolvedDraftChain? chain, out errorMessage, sampleCount: draftSampleCount, rangeStart: r0, rangeEnd: r1) ||
             chain is null)
         {
             return false;
@@ -186,10 +195,10 @@ public static class DraftSolveService
             var finalBreps = new List<Brep>(breps.Count);
             for (int i = 0; i < sourceSurfaces.Length; i++)
             {
-                if (bezierMode && convertedSurfaces[i] is { } convSurf && convSurf.USpans > 1)
+                if (bezierMode && convertedSurfaces[i] is { } convSurf && (convSurf.USpans > 1 || convSurf.VSpans > 1))
                 {
-                    // Losslessly split any multi-span converted surface into single-span Bezier patches.
-                    List<BSplineSurfaceData> bezPatches = BSplineBasis.DecomposeSurfaceUToBezier(convSurf);
+                    // Losslessly split any multi-span converted surface into strict 1x1 single-span Bezier patches.
+                    List<BSplineSurfaceData> bezPatches = BSplineBasis.DecomposeSurfaceUVToBezier(convSurf);
                     breps[i].Dispose();
                     foreach (BSplineSurfaceData bez in bezPatches)
                     {

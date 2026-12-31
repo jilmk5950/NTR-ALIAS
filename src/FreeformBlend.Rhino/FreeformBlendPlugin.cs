@@ -1038,7 +1038,11 @@ public sealed class FreeformBlendPlugin : PlugIn
             BezierSurfaces = Settings.GetBool("DraftPref.BezierSurfaces", p.BezierSurfaces),
             ExplicitControl = Settings.GetBool("DraftPref.ExplicitControl", p.ExplicitControl),
             UDegree = System.Math.Clamp(Settings.GetInteger("DraftPref.UDegree", p.UDegree), 1, 9),
-            MaxSpans = System.Math.Clamp(Settings.GetInteger("DraftPref.MaxSpans", p.MaxSpans), 1, SingleSpanBlendSolver.MaxExplicitSpans),
+            USpans = System.Math.Clamp(
+                Settings.TryGetInteger("DraftPref.USpans", out int savedDraftUSpans)
+                    ? savedDraftUSpans
+                    : Settings.GetInteger("DraftPref.MaxSpans", p.USpans),
+                1, SingleSpanBlendSolver.MaxExplicitSpans),
             CrownMode = savedCrownMode,
             Crown = System.Math.Clamp(Settings.GetDouble("DraftPref.Crown", p.Crown), 0.0, maxCrown),
             FlipCrown = Settings.GetBool("DraftPref.FlipCrown", p.FlipCrown),
@@ -1096,7 +1100,8 @@ public sealed class FreeformBlendPlugin : PlugIn
         Settings.SetBool("DraftPref.BezierSurfaces", p.BezierSurfaces);
         Settings.SetBool("DraftPref.ExplicitControl", p.ExplicitControl);
         Settings.SetInteger("DraftPref.UDegree", p.EffectiveUDegree);
-        Settings.SetInteger("DraftPref.MaxSpans", p.EffectiveMaxSpans);
+        Settings.SetInteger("DraftPref.USpans", p.EffectiveUSpans);
+        Settings.SetInteger("DraftPref.MaxSpans", p.EffectiveUSpans);
         Settings.SetInteger("DraftPref.CrownMode", (int)p.CrownMode);
         Settings.SetDouble("DraftPref.Crown", p.EffectiveCrown);
         Settings.SetBool("DraftPref.FlipCrown", p.FlipCrown);

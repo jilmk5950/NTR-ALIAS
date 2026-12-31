@@ -37,10 +37,20 @@ public static class SingleSpanBlendSolver
         bool side2HasSurface = Array.Exists(side2.Samples, s => s.HasSurface);
         int minVDegree = parameters.MinimumVDegree(side1HasSurface, side2HasSurface);
 
+        bool effectiveBezier = RibbonStructureEngine.EffectiveBezierSurfaces(parameters.OutputType, parameters.BezierSurfaces);
+
         if (!parameters.ExplicitControl)
         {
             int autoUDeg = InferAutoUDegree(side1, side2);
             int autoVDeg = System.Math.Clamp(minVDegree, 1, 9);
+
+            if (effectiveBezier && parameters.CustomCvOffsets is not { Count: > 0 } && parameters.BlendControl != BlendControlMode.Custom)
+            {
+                return SolveAutoAdaptiveC2Bezier(
+                    side1, side2, parameters, referenceMeanChord,
+                    positionTolerance, autoUDeg, autoVDeg, baseVSpans: 1);
+            }
+
             return SolveAutoRefined(
                 side1, side2, parameters, referenceMeanChord,
                 positionTolerance,
@@ -54,6 +64,15 @@ public static class SingleSpanBlendSolver
         int vSpans = System.Math.Clamp(parameters.VSpans, 1, MaxExplicitSpans);
         int uDegree = System.Math.Clamp(parameters.UDegree, 1, 9);
         int vDegree = System.Math.Clamp(System.Math.Max(parameters.VDegree, minVDegree), 1, 9);
+
+        if (effectiveBezier && uSpans > 1 && uDegree >= 4
+            && parameters.BlendControl != BlendControlMode.Custom
+            && parameters.CustomCvOffsets is not { Count: > 0 })
+        {
+            return SolveExplicitOptimizedC2Bezier(
+                side1, side2, parameters, referenceMeanChord,
+                positionTolerance, uDegree, uSpans, vDegree, vSpans);
+        }
 
         return SolveFixedStructure(side1, side2, parameters, referenceMeanChord, uDegree, uSpans, vDegree, vSpans);
     }
@@ -124,103 +143,163 @@ public static class SingleSpanBlendSolver
         if (maxAutoSpans <= clampedMinSpans)
             return first;
 
-        BlendSolveResult evalBest = refFirst;
-        int bestUDeg = clampedBaseUDeg;
-        int bestSpans = clampedMinSpans;
-        var bestPrio = ComputePriorityScore(refFirst, side1, side2, evalParams, positionTolerance);
-        int lastFailSpan = clampedMinSpans;
-        int stagnantSteps = 0;
-
-        int[] presetProbes = { 2, 4, 8, 12, 16, 24, 32 };
-        var probes = new List<int>(presetProbes.Length + 2);
-        foreach (int p in presetProbes)
-        {
-            if (p > clampedMinSpans && p <= maxAutoSpans)
-                probes.Add(p);
-        }
-        if (bothHaveKnownBoundary)
-        {
-            int hintSpan = System.Math.Max(knownSpans1, knownSpans2);
-            if (hintSpan > clampedMinSpans && hintSpan <= maxAutoSpans && !probes.Contains(hintSpan))
+        return RibbonStructureEngine.SolveAutoUniformUSpans(
+            baseUDegree: clampedBaseUDeg,
+            multiUDegree: multiUDeg,
+            minUSpans: clampedMinSpans,
+            maxUSpans: maxAutoSpans,
+            hintSpan: bothHaveKnownBoundary ? System.Math.Max(knownSpans1, knownSpans2) : null,
+            solveNominal: (deg, spans) =>
             {
-                probes.Add(hintSpan);
-                probes.Sort();
-            }
-        }
-        if (probes.Count == 0 || probes[^1] < maxAutoSpans)
-            probes.Add(maxAutoSpans);
+                var res = SolveFixedStructure(side1, side2, evalParams, referenceMeanChord, deg, spans, clampedBaseVDeg, clampedBaseVSpans);
+                return (res, ComputeRibbonScore(res, side1, side2, evalParams, positionTolerance));
+            },
+            resolveActual: isNominal
+                ? null
+                : (deg, spans) => SolveFixedStructure(side1, side2, parameters, referenceMeanChord, deg, spans, clampedBaseVDeg, clampedBaseVSpans),
+            precomputedFirst: (refFirst, ComputeRibbonScore(refFirst, side1, side2, evalParams, positionTolerance)));
+    }
 
-        foreach (int span in probes)
-        {
-            BlendSolveResult cand = SolveFixedStructure(
-                side1, side2, evalParams, referenceMeanChord,
-                multiUDeg, span, clampedBaseVDeg, clampedBaseVSpans);
-            var candPrio = ComputePriorityScore(cand, side1, side2, evalParams, positionTolerance);
+    /// <summary>
+    /// Mode R5: Native adaptive C2 Bezier minimal-patch solver for Auto + Multiple Surfaces + Bezier Surfaces.
+    /// </summary>
+    internal static BlendSolveResult SolveAutoAdaptiveC2Bezier(
+        EdgeBoundaryInput side1,
+        EdgeBoundaryInput side2,
+        BlendParameters parameters,
+        double? referenceMeanChord,
+        double positionTolerance,
+        int baseUDegree,
+        int baseVDegree,
+        int baseVSpans,
+        IReadOnlyList<double>? mandatoryBreaks = null)
+    {
+        bool hasKnown1 = TryGetBoundaryStructure(side1, out _, out _, out _);
+        bool hasKnown2 = TryGetBoundaryStructure(side2, out _, out _, out _);
+        // Q8: Keep degree 5 for Class-A C2 Bezier chains (preserve higher exact input degree if known).
+        int bezierUDeg = (hasKnown1 && hasKnown2 && baseUDegree > 5)
+            ? System.Math.Clamp(baseUDegree, 5, 9)
+            : 5;
+        int clampedVDeg = System.Math.Clamp(baseVDegree, 1, 9);
+        int clampedVSpans = System.Math.Clamp(baseVSpans, 1, MaxExplicitSpans);
 
-            bool improved = IsBetterPriorityScore(candPrio, bestPrio);
-            bool improvedMeaningfully = improved && (
-                candPrio.G0Ratio < bestPrio.G0Ratio * 0.95 ||
-                candPrio.G1Ratio < bestPrio.G1Ratio * 0.95 ||
-                candPrio.G2Ratio < bestPrio.G2Ratio * 0.95);
-            if (improved)
+        bool isNominal = System.Math.Abs(parameters.UnifiedFormFactor - 1.0) < 1e-6
+            && System.Math.Abs(parameters.FormFactor1 - 1.0) < 1e-6
+            && System.Math.Abs(parameters.FormFactor2 - 1.0) < 1e-6
+            && System.Math.Abs(parameters.LeadRatio - 1.0) < 1e-6
+            && parameters.CrownMode == CrownMode.Off;
+
+        BlendParameters evalParams = isNominal
+            ? parameters
+            : parameters with
             {
-                bestPrio = candPrio;
-                evalBest = cand;
-                bestUDeg = multiUDeg;
-                bestSpans = span;
-            }
+                UnifiedFormFactor = 1.0,
+                FormFactor1 = 1.0,
+                FormFactor2 = 1.0,
+                LeadRatio = 1.0,
+                CrownMode = CrownMode.Off
+            };
 
-            if (MeetsContinuityTolerances(cand, side1, side2, evalParams, positionTolerance))
-            {
-                // Binary search on (lastFailSpan, span] to pick the fewest U-spans meeting tolerance.
-                int lo = lastFailSpan;
-                int hi = span;
-                BlendSolveResult minPass = cand;
-                for (int iter = 0; iter < 4 && hi - lo > 1; iter++)
-                {
-                    int mid = (lo + hi) / 2;
-                    BlendSolveResult midRes = SolveFixedStructure(
-                        side1, side2, evalParams, referenceMeanChord,
-                        multiUDeg, mid, clampedBaseVDeg, clampedBaseVSpans);
-                    if (MeetsContinuityTolerances(midRes, side1, side2, evalParams, positionTolerance))
-                    {
-                        hi = mid;
-                        minPass = midRes;
-                    }
-                    else
-                    {
-                        lo = mid;
-                    }
-                }
+        int maxCtrl = System.Math.Max(bezierUDeg + 2, (side1.Samples.Length * 3) / 4);
 
-                return isNominal
-                    ? minPass
-                    : SolveFixedStructure(
-                        side1, side2, parameters, referenceMeanChord,
-                        multiUDeg, hi, clampedBaseVDeg, clampedBaseVSpans);
-            }
+        return RibbonStructureEngine.SolveAutoAdaptiveC2Bezier(
+            uDegree: bezierUDeg,
+            maxPatches: MaxExplicitSpans,
+            maxControlPoints: maxCtrl,
+            solveNominalWithKnots: uKnots => SolveCandidateWithUKnots(
+                side1, side2, evalParams, referenceMeanChord, positionTolerance,
+                bezierUDeg, uKnots, clampedVDeg, clampedVSpans, mandatoryBreaks),
+            resolveActualWithKnots: isNominal
+                ? null
+                : uKnots => SolveFixedStructure(
+                    side1, side2, parameters, referenceMeanChord,
+                    bezierUDeg, BSplineBasis.CountDistinctSpans(uKnots, bezierUDeg),
+                    clampedVDeg, clampedVSpans, overrideUKnots: uKnots,
+                    pinnedUFractions: mandatoryBreaks),
+            mandatoryBreaks: mandatoryBreaks);
+    }
 
-            // Never bail out early on low span counts (e.g. span=2 on high-turn >180° horseshoe arcs where
-            // error can briefly fluctuate non-monotonically before converging rapidly at 4..16 spans).
-            if (improvedMeaningfully)
-                stagnantSteps = 0;
-            else
-                stagnantSteps++;
+    /// <summary>
+    /// Mode R6: Fixed-span C2 Bezier solver with curvature seeding + damped break rebalancing + IRLS Row-0 fitting.
+    /// </summary>
+    internal static BlendSolveResult SolveExplicitOptimizedC2Bezier(
+        EdgeBoundaryInput side1,
+        EdgeBoundaryInput side2,
+        BlendParameters parameters,
+        double? referenceMeanChord,
+        double positionTolerance,
+        int uDegree,
+        int uSpans,
+        int vDegree,
+        int vSpans,
+        IReadOnlyList<double>? mandatoryBreaks = null)
+    {
+        int maxCtrl = System.Math.Max(uDegree + uSpans, (side1.Samples.Length * 3) / 4);
+        var sampleU = new double[side1.Samples.Length];
+        for (int i = 0; i < sampleU.Length; i++)
+            sampleU[i] = side1.Samples[i].NormalizedU;
+        double[] curvWeights = RibbonStructureEngine.ComputeBoundaryCurvatureWeights(side1.Samples, side2.Samples);
 
-            if (span >= 12 && stagnantSteps >= 2 && bestPrio.G0Ratio <= 1.2)
-                break;
+        return RibbonStructureEngine.SolveExplicitOptimizedC2Bezier(
+            uDegree: uDegree,
+            targetPatches: uSpans,
+            maxControlPoints: maxCtrl,
+            solveWithKnots: uKnots => SolveCandidateWithUKnots(
+                side1, side2, parameters, referenceMeanChord, positionTolerance,
+                uDegree, uKnots, vDegree, vSpans, mandatoryBreaks),
+            sampleUForSeeding: sampleU,
+            curvatureWeightsForSeeding: curvWeights,
+            maxRebalanceIterations: 5,
+            mandatoryBreaks: mandatoryBreaks);
+    }
 
-            lastFailSpan = span;
-        }
+    private static RibbonCandidate<BlendSolveResult> SolveCandidateWithUKnots(
+        EdgeBoundaryInput side1,
+        EdgeBoundaryInput side2,
+        BlendParameters parameters,
+        double? referenceMeanChord,
+        double positionTolerance,
+        int uDegree,
+        double[] uKnots,
+        int vDegree,
+        int vSpans,
+        IReadOnlyList<double>? pinnedUFractions = null)
+    {
+        int distinctSpans = BSplineBasis.CountDistinctSpans(uKnots, uDegree);
+        var res = SolveFixedStructureCore(
+            side1, side2, parameters, referenceMeanChord,
+            uDegree, distinctSpans, vDegree, vSpans,
+            overrideUKnots: uKnots,
+            out EdgeBoundaryInput evalSide1,
+            out EdgeBoundaryInput evalSide2,
+            pinnedUFractions);
 
-        if (isNominal)
-            return evalBest;
+        var score = ComputeRibbonScore(res, evalSide1, evalSide2, parameters, positionTolerance);
+        var sampleU = new double[evalSide1.Samples.Length];
+        for (int i = 0; i < sampleU.Length; i++)
+            sampleU[i] = evalSide1.Samples[i].NormalizedU;
 
-        return bestSpans == clampedMinSpans && bestUDeg == clampedBaseUDeg
-            ? first
-            : SolveFixedStructure(
-                side1, side2, parameters, referenceMeanChord,
-                bestUDeg, bestSpans, clampedBaseVDeg, clampedBaseVSpans);
+        double[] residuals = ContinuityAnalyzer.EvaluatePairSampleResiduals(
+            res.Surface, evalSide1.Samples, evalSide2.Samples,
+            parameters.Side1Continuity, parameters.Side2Continuity, positionTolerance);
+
+        return new RibbonCandidate<BlendSolveResult>(res, score, sampleU, residuals);
+    }
+
+    private static RibbonPriorityScore ComputeRibbonScore(
+        BlendSolveResult result,
+        EdgeBoundaryInput side1,
+        EdgeBoundaryInput side2,
+        BlendParameters parameters,
+        double positionTolerance)
+    {
+        bool s1Surf = Array.Exists(side1.Samples, s => s.HasSurface);
+        bool s2Surf = Array.Exists(side2.Samples, s => s.HasSurface);
+        return RibbonStructureEngine.ComputePairPriorityScore(
+            result.Side1Metrics, result.Side2Metrics,
+            s1Surf, s2Surf,
+            parameters.Side1Continuity, parameters.Side2Continuity,
+            positionTolerance);
     }
 
     private static bool MeetsContinuityTolerances(
@@ -230,95 +309,10 @@ public static class SingleSpanBlendSolver
         BlendParameters parameters,
         double positionTolerance)
     {
-        return ComputeNormalizedToleranceScore(result, side1, side2, parameters, positionTolerance) <= 1.0;
+        return ComputeRibbonScore(result, side1, side2, parameters, positionTolerance).Passes;
     }
 
-    private readonly record struct PriorityScore(double G0Ratio, double G1Ratio, double G2Ratio);
-
-    private static PriorityScore ComputePriorityScore(
-        BlendSolveResult result,
-        EdgeBoundaryInput side1,
-        EdgeBoundaryInput side2,
-        BlendParameters parameters,
-        double positionTolerance)
-    {
-        bool s1Surf = Array.Exists(side1.Samples, s => s.HasSurface);
-        bool s2Surf = Array.Exists(side2.Samples, s => s.HasSurface);
-        double g0Tol = System.Math.Max(positionTolerance, 1e-6);
-
-        double g0 = System.Math.Max(result.Side1Metrics.MaxPositionError, result.Side2Metrics.MaxPositionError) / g0Tol;
-        double g1 = 0.0;
-        if (s1Surf && parameters.Side1Continuity >= ContinuityOrder.G1)
-            g1 = System.Math.Max(g1, result.Side1Metrics.MaxTangentAngleDeg / 0.1);
-        if (s2Surf && parameters.Side2Continuity >= ContinuityOrder.G1)
-            g1 = System.Math.Max(g1, result.Side2Metrics.MaxTangentAngleDeg / 0.1);
-
-        double g2 = 0.0;
-        if (s1Surf && parameters.Side1Continuity >= ContinuityOrder.G2 && result.Side1Metrics.MaxCurvatureAbsoluteError > 1e-4)
-            g2 = System.Math.Max(g2, result.Side1Metrics.MaxCurvatureAliasError / 0.05);
-        if (s2Surf && parameters.Side2Continuity >= ContinuityOrder.G2 && result.Side2Metrics.MaxCurvatureAbsoluteError > 1e-4)
-            g2 = System.Math.Max(g2, result.Side2Metrics.MaxCurvatureAliasError / 0.05);
-
-        return new PriorityScore(g0, g1, g2);
-    }
-
-    private static bool IsBetterPriorityScore(PriorityScore cand, PriorityScore best)
-    {
-        // Strict lexicographic priority: G0 -> G1 -> G2.
-        if (cand.G0Ratio > 1.0 || best.G0Ratio > 1.0)
-        {
-            if (cand.G0Ratio <= 1.0 && best.G0Ratio > 1.0) return true;
-            if (best.G0Ratio <= 1.0 && cand.G0Ratio > 1.0) return false;
-            return cand.G0Ratio < best.G0Ratio;
-        }
-        if (cand.G1Ratio > 1.0 || best.G1Ratio > 1.0)
-        {
-            if (cand.G1Ratio <= 1.0 && best.G1Ratio > 1.0) return true;
-            if (best.G1Ratio <= 1.0 && cand.G1Ratio > 1.0) return false;
-            return cand.G1Ratio < best.G1Ratio;
-        }
-        if (cand.G2Ratio > 1.0 || best.G2Ratio > 1.0)
-        {
-            if (cand.G2Ratio <= 1.0 && best.G2Ratio > 1.0) return true;
-            if (best.G2Ratio <= 1.0 && cand.G2Ratio > 1.0) return false;
-            return cand.G2Ratio < best.G2Ratio;
-        }
-        return (cand.G0Ratio + 0.5 * cand.G1Ratio + 0.25 * cand.G2Ratio)
-             < (best.G0Ratio + 0.5 * best.G1Ratio + 0.25 * best.G2Ratio);
-    }
-
-    private static double ComputeNormalizedToleranceScore(
-        BlendSolveResult result,
-        EdgeBoundaryInput side1,
-        EdgeBoundaryInput side2,
-        BlendParameters parameters,
-        double positionTolerance)
-    {
-        bool s1Surf = Array.Exists(side1.Samples, s => s.HasSurface);
-        bool s2Surf = Array.Exists(side2.Samples, s => s.HasSurface);
-        double g0Tol = System.Math.Max(positionTolerance, 1e-6);
-
-        static double SideMaxRatio(BoundaryContinuityMetrics m, ContinuityOrder target, bool hasSurf, double g0Tol)
-        {
-            double ratio = m.MaxPositionError / g0Tol;
-            if (!hasSurf)
-                return ratio;
-
-            if (target >= ContinuityOrder.G1)
-                ratio = System.Math.Max(ratio, m.MaxTangentAngleDeg / 0.1);
-            if (target >= ContinuityOrder.G2 && m.MaxCurvatureAbsoluteError > 1e-4)
-                ratio = System.Math.Max(ratio, m.MaxCurvatureAliasError / 0.05);
-            if (target >= ContinuityOrder.G3)
-                ratio = System.Math.Max(ratio, m.MaxCurvatureRateError / 0.02);
-            return ratio;
-        }
-
-        double r1 = SideMaxRatio(result.Side1Metrics, parameters.Side1Continuity, s1Surf, g0Tol);
-        double r2 = SideMaxRatio(result.Side2Metrics, parameters.Side2Continuity, s2Surf, g0Tol);
-        return System.Math.Max(r1, r2);
-    }
-
-    internal static BlendSolveResult SolveWithCustomUKnots(
+    public static BlendSolveResult SolveWithCustomUKnots(
         EdgeBoundaryInput side1,
         EdgeBoundaryInput side2,
         BlendParameters parameters,
@@ -327,7 +321,7 @@ public static class SingleSpanBlendSolver
         int vDegree,
         int vSpans)
     {
-        int uSpans = System.Math.Max(1, customUKnots.Length - 2 * uDegree - 1);
+        int uSpans = BSplineBasis.CountDistinctSpans(customUKnots, uDegree);
         return SolveFixedStructure(
             side1, side2, parameters, referenceMeanChord: null,
             uDegree, uSpans, vDegree, vSpans, overrideUKnots: customUKnots);
@@ -342,7 +336,28 @@ public static class SingleSpanBlendSolver
         int uSpans,
         int vDegree,
         int vSpans,
-        double[]? overrideUKnots = null)
+        double[]? overrideUKnots = null,
+        IReadOnlyList<double>? pinnedUFractions = null)
+    {
+        return SolveFixedStructureCore(
+            side1, side2, parameters, referenceMeanChord,
+            uDegree, uSpans, vDegree, vSpans, overrideUKnots,
+            out _, out _, pinnedUFractions);
+    }
+
+    private static BlendSolveResult SolveFixedStructureCore(
+        EdgeBoundaryInput side1,
+        EdgeBoundaryInput side2,
+        BlendParameters parameters,
+        double? referenceMeanChord,
+        int uDegree,
+        int uSpans,
+        int vDegree,
+        int vSpans,
+        double[]? overrideUKnots,
+        out EdgeBoundaryInput workSide1Out,
+        out EdgeBoundaryInput workSide2Out,
+        IReadOnlyList<double>? pinnedUFractions = null)
     {
         int sampleCount = side1.Samples.Length;
         bool side1HasSurface = Array.Exists(side1.Samples, s => s.HasSurface);
@@ -364,7 +379,7 @@ public static class SingleSpanBlendSolver
         int minVDegree = parameters.MinimumVDegree(side1HasSurface, side2HasSurface);
         uDegree = System.Math.Clamp(uDegree, 1, 9);
         uSpans = overrideUKnots is not null
-            ? System.Math.Max(1, overrideUKnots.Length - 2 * uDegree - 1)
+            ? BSplineBasis.CountDistinctSpans(overrideUKnots, uDegree)
             : System.Math.Clamp(uSpans, 1, MaxExplicitSpans);
         vDegree = System.Math.Clamp(System.Math.Max(vDegree, minVDegree), 1, 9);
         vSpans = System.Math.Clamp(vSpans, 1, MaxExplicitSpans);
@@ -384,23 +399,24 @@ public static class SingleSpanBlendSolver
             ? shape1
             : System.Math.Clamp(parameters.FormFactor2, 0.05, 5.0);
 
-        bool exact1 = !isCustomVsr && parameters.UseExactCvToCv
+        bool canUseExactKnotMatch = overrideUKnots is null || uSpans <= 1;
+        bool exact1 = canUseExactKnotMatch && !isCustomVsr && parameters.UseExactCvToCv
             && CanUseExactCvWithFlow(side1, c1, uDegree, uSpans, parameters.StartAlign, parameters.EndAlign);
-        bool exact2 = !isCustomVsr && parameters.UseExactCvToCv
+        bool exact2 = canUseExactKnotMatch && !isCustomVsr && parameters.UseExactCvToCv
             && CanUseExactCvWithFlow(side2, c2, uDegree, uSpans, parameters.StartAlign, parameters.EndAlign);
 
         // Layered Exact G0: even when full G1/G2 CV-to-CV strip does not apply (Custom VSR,
         // non-orthogonal Flow Control, low parent cross-degree, or non-iso polynomial curve),
         // lock Row 0 exactly to the non-rational boundary CVs whenever degree/spans are compatible.
-        var exactG0Src1 = parameters.UseExactCvToCv ? GetExactG0Source(side1) : null;
-        var exactG0Src2 = parameters.UseExactCvToCv ? GetExactG0Source(side2) : null;
+        var exactG0Src1 = (canUseExactKnotMatch && parameters.UseExactCvToCv) ? GetExactG0Source(side1) : null;
+        var exactG0Src2 = (canUseExactKnotMatch && parameters.UseExactCvToCv) ? GetExactG0Source(side2) : null;
         bool exactG0_1 = !exact1 && CanUseExactG0(exactG0Src1, uDegree, uSpans);
         bool exactG0_2 = !exact2 && CanUseExactG0(exactG0Src2, uDegree, uSpans);
 
-        bool useC2BezierUKnots = overrideUKnots is null && parameters.ExplicitControl && parameters.BezierSurfaces
+        bool effectiveBezier = RibbonStructureEngine.EffectiveBezierSurfaces(parameters.OutputType, parameters.BezierSurfaces);
+        bool useC2BezierUKnots = overrideUKnots is null && parameters.ExplicitControl && effectiveBezier
             && uSpans > 1 && uDegree >= 4
-            && !exact1 && !exact2 && !exactG0_1 && !exactG0_2 && !isCustomVsr
-            && side1.UntrimmedStrip is null && side2.UntrimmedStrip is null;
+            && !exact1 && !exact2 && !exactG0_1 && !exactG0_2 && !isCustomVsr;
         var uKnots = overrideUKnots is not null
             ? (double[])overrideUKnots.Clone()
             : (useC2BezierUKnots
@@ -409,17 +425,19 @@ public static class SingleSpanBlendSolver
                 : BSplineBasis.CreateClampedUniformKnots(uDegree, uSpans));
         int uCount = uKnots.Length - uDegree - 1;
 
-        // Optimize shared monotone U-parameterization (Joint Hoschek) for explicit non-exact rails so
+        // Optimize shared monotone U-parameterization (Joint Hoschek) for explicit or custom-knot non-exact rails so
         // curves with varying curvature/speed do not waste polynomial DOFs fighting tangential parameterization.
         EdgeBoundaryInput workSide1 = side1;
         EdgeBoundaryInput workSide2 = side2;
-        if (parameters.ExplicitControl && !exact1 && !exact2 && !exactG0_1 && !exactG0_2 && !isCustomVsr
-            && side1.UntrimmedStrip is null && side2.UntrimmedStrip is null
+        if ((parameters.ExplicitControl || overrideUKnots is not null)
+            && !exact1 && !exact2 && !exactG0_1 && !exactG0_2 && !isCustomVsr
             && sampleCount >= uCount + 4)
         {
             double optD3 = ComputeRow0AutoD3Fairing(uDegree, uSpans, uCount);
-            OptimizeJointRailParameters(side1, side2, uDegree, uKnots, optD3, out workSide1, out workSide2);
+            OptimizeJointRailParameters(side1, side2, uDegree, uKnots, optD3, out workSide1, out workSide2, pinnedUFractions);
         }
+        workSide1Out = workSide1;
+        workSide2Out = workSide2;
 
         // Determine whether each exact side can use exact linear-lambda(u) Bernstein product
         // (requires single-span target UDegree >= parent AlongDegree + 1 and varying scale along U).
@@ -522,11 +540,15 @@ public static class SingleSpanBlendSolver
             }
         }
 
-        Vec3? startConnectPlane = parameters.StartAlign == EdgeAlignMode.ConnectEnds
-            && EdgeAligner.TryComputeConnectPlaneNormal(side1.Samples[0], side2.Samples[0], out var startPlaneN)
+        Vec3? startConnectPlane = EdgeAligner.TryResolveEndPlaneNormal(
+            parameters.StartAlign, side1.Samples[0], side2.Samples[0],
+            side1.AdjacentStartTangent, side2.AdjacentStartTangent,
+            parameters.ProjectPlaneNormal, out var startPlaneN)
             ? startPlaneN : null;
-        Vec3? endConnectPlane = parameters.EndAlign == EdgeAlignMode.ConnectEnds
-            && EdgeAligner.TryComputeConnectPlaneNormal(side1.Samples[^1], side2.Samples[^1], out var endPlaneN)
+        Vec3? endConnectPlane = EdgeAligner.TryResolveEndPlaneNormal(
+            parameters.EndAlign, side1.Samples[^1], side2.Samples[^1],
+            side1.AdjacentEndTangent, side2.AdjacentEndTangent,
+            parameters.ProjectPlaneNormal, out var endPlaneN)
             ? endPlaneN : null;
 
         // Step 1B: General differential-geometry boundary rows for non-exact side(s).
@@ -1874,12 +1896,29 @@ public static class SingleSpanBlendSolver
         }
 
         // Never apply D2 fairing regularization to G0 contact rows (0 / last), as shrinking CVs toward the chord breaks G0!
-        // For non-exact high-degree single-span Row 0, apply light zero-cubic-bias D3 anti-Runge regularization.
+        // For non-exact boundary contact rows, apply monotone-guarded IRLS minimax fitting to suppress peak G0 errors.
         void FitAndStoreRow(int rowIdx, double rowFairing, double rowAutoD3 = 0.0, Vec3? startSurfN = null, Vec3? endSurfN = null)
         {
-            var fitted = (rowFairing == 0.0 && (startSurfN.HasValue || endSurfN.HasValue))
-                ? BSplineBasis.FitCurvePinnedEndsWithTangentPlanes(uParams, rowSamples[rowIdx], uDegree, uKnots, startSurfN, endSurfN, rowAutoD3)
-                : BSplineBasis.FitCurvePinnedEnds(uParams, rowSamples[rowIdx], uDegree, uKnots, rowFairing, rowAutoD3);
+            bool isContactRow = rowIdx == 0 || rowIdx == last;
+            Vec3[] fitted;
+            if (isContactRow && rowFairing == 0.0)
+            {
+                fitted = BSplineBasis.FitCurvePinnedEndsIrls(
+                    uParams, rowSamples[rowIdx], uDegree, uKnots,
+                    fairingWeight: 0.0, autoD3Weight: rowAutoD3,
+                    startSurfaceNormal: startSurfN, endSurfaceNormal: endSurfN,
+                    maxIterations: 4);
+            }
+            else if (rowFairing == 0.0 && (startSurfN.HasValue || endSurfN.HasValue))
+            {
+                fitted = BSplineBasis.FitCurvePinnedEndsWithTangentPlanes(
+                    uParams, rowSamples[rowIdx], uDegree, uKnots, startSurfN, endSurfN, rowAutoD3);
+            }
+            else
+            {
+                fitted = BSplineBasis.FitCurvePinnedEnds(
+                    uParams, rowSamples[rowIdx], uDegree, uKnots, rowFairing, rowAutoD3);
+            }
             for (int i = 0; i < uCount; i++)
                 controlPoints[i, rowIdx] = fitted[i];
             fixedRows[rowIdx] = true;
@@ -2252,13 +2291,15 @@ public static class SingleSpanBlendSolver
 
             Vec3 crownDir = crownDirs[i];
             Vec3? colPlane = i == 0 ? startConnectPlane : (i == uCount - 1 ? endConnectPlane : null);
-            if (colPlane.HasValue)
-                crownDir = crownDir.ProjectOntoPlane(colPlane.Value).UnitizeOrDefault(crownDir);
+            bool colPlaneCoplanar = colPlane.HasValue &&
+                System.Math.Abs(Vec3.Dot(chordVec, colPlane.Value)) <= 0.08 * chordLen;
+            if (colPlaneCoplanar)
+                crownDir = crownDir.ProjectOntoPlane(colPlane!.Value).UnitizeOrDefault(crownDir);
 
             Vec3 uniformNormalLift = crownDir * (height * normFactor);
             Vec3 freeSpanVec = (controlPoints[i, rightAnchorIdx] - controlPoints[i, leftAnchorIdx]).ProjectOntoPlane(crownDir);
-            if (colPlane.HasValue)
-                freeSpanVec = freeSpanVec.ProjectOntoPlane(colPlane.Value);
+            if (colPlaneCoplanar)
+                freeSpanVec = freeSpanVec.ProjectOntoPlane(colPlane!.Value);
 
             foreach (int j in freeIndices)
                 controlPoints[i, j] += freeSpanVec * rowLocalDelta[j] + uniformNormalLift;
@@ -3242,7 +3283,8 @@ public static class SingleSpanBlendSolver
         double[] uKnots,
         double row0AutoD3,
         out EdgeBoundaryInput optSide1,
-        out EdgeBoundaryInput optSide2)
+        out EdgeBoundaryInput optSide2,
+        IReadOnlyList<double>? pinnedUFractions = null)
     {
         optSide1 = side1;
         optSide2 = side2;
@@ -3259,6 +3301,43 @@ public static class SingleSpanBlendSolver
             pts1[i] = side1.Samples[i].Position;
             pts2[i] = side2.Samples[i].Position;
             baseU[i] = side1.Samples[i].NormalizedU;
+        }
+
+        // Pin mandatory parent-seam sample positions so Joint Hoschek never slides seam geometry off its split knot.
+        var isPinned = new bool[n];
+        isPinned[0] = true;
+        isPinned[n - 1] = true;
+        bool hasInteriorPins = false;
+        if (pinnedUFractions is { Count: > 0 })
+        {
+            for (int p = 0; p < pinnedUFractions.Count; p++)
+            {
+                double b = pinnedUFractions[p];
+                if (!double.IsFinite(b) || b <= 1e-4 || b >= 1.0 - 1e-4)
+                    continue;
+
+                int closest = 0;
+                double bestDiff = double.MaxValue;
+                for (int i = 0; i < n; i++)
+                {
+                    double d = System.Math.Abs(baseU[i] - b);
+                    if (d < bestDiff)
+                    {
+                        bestDiff = d;
+                        closest = i;
+                    }
+                }
+
+                isPinned[closest] = true;
+                if (bestDiff > 1e-4)
+                {
+                    if (baseU[closest] < b && closest + 1 < n)
+                        isPinned[closest + 1] = true;
+                    else if (baseU[closest] > b && closest - 1 >= 0)
+                        isPinned[closest - 1] = true;
+                }
+                hasInteriorPins = true;
+            }
         }
 
         double EvaluateFitError(double[] uVec, out BSplineCurveData c1, out BSplineCurveData c2)
@@ -3285,20 +3364,55 @@ public static class SingleSpanBlendSolver
         if (baseErr <= 1e-6)
             return;
 
-        // Seed with combined chord-length parameterization of Side 1 and Side 2.
+        // Seed with combined chord-length parameterization piecewise between consecutive pinned indices.
         var workU = new double[n];
-        double totalChord = 0.0;
-        for (int i = 1; i < n; i++)
+        if (!hasInteriorPins)
         {
-            totalChord += 0.5 * (Vec3.Distance(pts1[i - 1], pts1[i]) + Vec3.Distance(pts2[i - 1], pts2[i]));
-            workU[i] = totalChord;
+            double totalChord = 0.0;
+            for (int i = 1; i < n; i++)
+            {
+                totalChord += 0.5 * (Vec3.Distance(pts1[i - 1], pts1[i]) + Vec3.Distance(pts2[i - 1], pts2[i]));
+                workU[i] = totalChord;
+            }
+            if (totalChord <= 1e-9)
+                return;
+            for (int i = 1; i < n - 1; i++)
+                workU[i] /= totalChord;
+            workU[0] = 0.0;
+            workU[n - 1] = 1.0;
         }
-        if (totalChord <= 1e-9)
-            return;
-        for (int i = 1; i < n - 1; i++)
-            workU[i] /= totalChord;
-        workU[0] = 0.0;
-        workU[n - 1] = 1.0;
+        else
+        {
+            int segStart = 0;
+            while (segStart < n - 1)
+            {
+                int segEnd = segStart + 1;
+                while (segEnd < n - 1 && !isPinned[segEnd])
+                    segEnd++;
+
+                workU[segStart] = baseU[segStart];
+                workU[segEnd] = baseU[segEnd];
+                double segChord = 0.0;
+                for (int i = segStart + 1; i <= segEnd; i++)
+                {
+                    segChord += 0.5 * (Vec3.Distance(pts1[i - 1], pts1[i]) + Vec3.Distance(pts2[i - 1], pts2[i]));
+                    workU[i] = segChord;
+                }
+                double uSpan = baseU[segEnd] - baseU[segStart];
+                if (segChord > 1e-9)
+                {
+                    for (int i = segStart + 1; i < segEnd; i++)
+                        workU[i] = baseU[segStart] + (workU[i] / segChord) * uSpan;
+                }
+                else
+                {
+                    for (int i = segStart + 1; i < segEnd; i++)
+                        workU[i] = baseU[i];
+                }
+                workU[segEnd] = baseU[segEnd];
+                segStart = segEnd;
+            }
+        }
 
         double bestErr = baseErr;
         double[]? bestU = null;
@@ -3319,10 +3433,16 @@ public static class SingleSpanBlendSolver
             if (iter == maxIterations - 1)
                 break;
 
-            nextU[0] = 0.0;
-            nextU[n - 1] = 1.0;
+            nextU[0] = baseU[0];
+            nextU[n - 1] = baseU[n - 1];
             for (int i = 1; i < n - 1; i++)
             {
+                if (isPinned[i])
+                {
+                    nextU[i] = baseU[i];
+                    continue;
+                }
+
                 BSplineBasis.EvaluateCurve(c1, workU[i], out Vec3 q1, out Vec3 d1, out _, out _);
                 BSplineBasis.EvaluateCurve(c2, workU[i], out Vec3 q2, out Vec3 d2, out _, out _);
                 Vec3 r1 = pts1[i] - q1;

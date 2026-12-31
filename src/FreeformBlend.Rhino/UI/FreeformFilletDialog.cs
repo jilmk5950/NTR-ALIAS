@@ -230,9 +230,11 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
     private readonly NumericStepper _vSpansNum = ControlWindowPrimitives.CreateStepper(1, 8, 1, 0, 46, "V Spans (cross-section)");
 
     private readonly DropDown _outputType = ControlWindowPrimitives.CreateCompactDropDown("Single Surface", "Multiple Surfaces");
+    private readonly Panel _bezierPanel = new();
+    private readonly Panel _shortTolPanel = new();
     private readonly CheckBox _bezierCheck = ControlWindowPrimitives.CreateCheckBox(
         "Bezier Surfaces",
-        "Split multi-span fillet into single-span Bezier patches");
+        "Solve as strict 1x1 single-span C2 Bezier patches");
     private readonly NumericStepper _shortEdgeTolNum = ControlWindowPrimitives.CreateStepper(
         0.0001, 100.0, 0.005, 4, 62, "Short edge tolerance for merging tiny interior patches");
 
@@ -570,8 +572,20 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
         };
         stack.Items.Add(_rangePanel);
 
-        // 5. Explicit Control & Surface Structure
+        // 5. Surface Structure (unified Ribbon layout: Output Type -> Bezier -> Short Tol -> Explicit Control)
         stack.Items.Add(ControlWindowPrimitives.MakeSectionHeader("Surface Structure"));
+        stack.Items.Add(ControlWindowPrimitives.MakeLabeledRow("Output Type", _outputType, 74));
+
+        _bezierPanel.Content = new StackLayout
+        {
+            Padding = new Padding(14, 0, 0, 0),
+            Items = { _bezierCheck }
+        };
+        stack.Items.Add(_bezierPanel);
+
+        _shortTolPanel.Content = ControlWindowPrimitives.MakeLabeledRow("Short Tol", _shortEdgeTolNum, 74, stretchControl: false);
+        stack.Items.Add(_shortTolPanel);
+
         stack.Items.Add(_explicitControlCheck);
 
         _explicitPanel.Content = new StackLayout
@@ -579,7 +593,7 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
             Orientation = Orientation.Vertical,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             Spacing = 3,
-            Padding = new Padding(4, 1, 0, 2),
+            Padding = new Padding(14, 1, 0, 2),
             Items =
             {
                 new TableLayout
@@ -611,19 +625,6 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
             }
         };
         stack.Items.Add(_explicitPanel);
-
-        stack.Items.Add(ControlWindowPrimitives.MakeLabeledRow("Output Type", _outputType, 74));
-        stack.Items.Add(new TableLayout
-        {
-            Spacing = new Size(4, 0),
-            Rows =
-            {
-                new TableRow(
-                    new TableCell(_bezierCheck, true),
-                    new TableCell(ControlWindowPrimitives.MakeLeftLabel("Short Tol", 50), false),
-                    new TableCell(_shortEdgeTolNum, false))
-            }
-        });
 
         // 6. Trimming
         stack.Items.Add(ControlWindowPrimitives.MakeSectionHeader("Trimming"));
@@ -1040,12 +1041,11 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
         }
 
         _lastMeasuredCenterRadius = res.MeasuredCenterRadius;
-        string patchTag = res.PatchSurfaces is { Count: > 1 } patches
-            ? $"{patches.Count} patches"
-            : $"U({res.EffectiveUDegree}/{res.EffectiveUSpans}sp) V({res.EffectiveVDegree}/{res.EffectiveVSpans}sp)";
-        string ratTag = res.Surface.IsRational ? " · Rational" : (res.PatchSurfaces is { Count: > 1 } && _definition.Parameters.BezierSurfaces ? " · Bezier" : "");
+        int patchCount = res.PatchSurfaces is { Count: > 0 } ps ? ps.Count : 1;
+        string structTag = $"{patchCount} surf · U deg {res.EffectiveUDegree} ({res.EffectiveUSpans} sp) · V deg {res.EffectiveVDegree} ({res.EffectiveVSpans} sp)";
+        string ratTag = res.Surface.IsRational ? " · Rational" : "";
         string loopTag = res.IsClosedLoop ? " · Closed Loop" : "";
-        _statusLabel.Text = $"{patchTag}{ratTag}{loopTag} · MinR={res.MeasuredMinRadius:F3}";
+        _statusLabel.Text = $"{structTag}{ratTag}{loopTag} · MinR={res.MeasuredMinRadius:F3}";
 
         bool openEnds = !res.IsClosedLoop;
         _startFlow.Enabled = openEnds;
@@ -1316,6 +1316,23 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
 
         UpdateSizeLabel();
         _rangePanel.Visible = _modifyRangeCheck.Checked == true;
+
+        bool isMultiple = _outputType.SelectedIndex == (int)BlendOutputType.MultipleSurfaces;
+        _bezierPanel.Visible = isMultiple;
+        _bezierCheck.Enabled = isMultiple;
+        _shortTolPanel.Visible = isMultiple;
+        _shortEdgeTolNum.Enabled = isMultiple;
+
+        bool isCircular = section == FilletSectionType.G1Circular;
+        _vSpansNum.Enabled = !isCircular;
+        if (isCircular && System.Math.Abs(_vSpansNum.Value - 1.0) > 1e-6)
+        {
+            bool prevSup = _suppressEvents;
+            _suppressEvents = true;
+            _vSpansNum.Value = 1;
+            _suppressEvents = prevSup;
+        }
+
         _explicitPanel.Visible = _explicitControlCheck.Checked == true;
         _trimSidesPanel.Visible = _trimType.SelectedIndex > 0;
         _combOptionsPanel.Visible = _showCombCheck.Checked == true;
@@ -1684,6 +1701,9 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
             && specify == FilletSpecifyMode.Both
             && (new FilletParameters { ConstructionType = construction, SectionType = section, SpecifyMode = specify }).IsBothSpecifyActive;
 
+        var outputType = (BlendOutputType)System.Math.Clamp(_outputType.SelectedIndex, 0, 1);
+        bool isMultiple = outputType == BlendOutputType.MultipleSurfaces;
+
         _definition.Parameters = _definition.Parameters with
         {
             ConstructionType = construction,
@@ -1713,9 +1733,9 @@ public sealed class FreeformFilletDialog : AliasControlFormBase
             UDegree = (int)System.Math.Clamp(System.Math.Round(_uDegNum.Value), 1, 9),
             USpans = (int)System.Math.Clamp(System.Math.Round(_uSpansNum.Value), 1, 32),
             VDegree = (int)System.Math.Clamp(System.Math.Round(_vDegNum.Value), System.Math.Clamp((int)System.Math.Round(_vDegNum.MinValue), 1, 9), 9),
-            VSpans = (int)System.Math.Clamp(System.Math.Round(_vSpansNum.Value), 1, 8),
-            OutputType = (BlendOutputType)System.Math.Clamp(_outputType.SelectedIndex, 0, 1),
-            BezierSurfaces = _bezierCheck.Checked == true,
+            VSpans = section == FilletSectionType.G1Circular ? 1 : (int)System.Math.Clamp(System.Math.Round(_vSpansNum.Value), 1, 8),
+            OutputType = outputType,
+            BezierSurfaces = isMultiple && _bezierCheck.Checked == true,
             ShortEdgeTolerance = System.Math.Clamp(_shortEdgeTolNum.Value, 0.0001, 100.0)
         };
     }

@@ -604,9 +604,10 @@ public class DraftSolverTests
     }
 
     [Fact]
-    public void ExplicitControl_StraightLineWithHighDegreeAndMaxSpans_NeverExplodesAndStaysSingleSpan()
+    public void ExplicitControl_StraightLineWithHighDegreeAndExactUSpans_NeverExplodesAndClampsSafely()
     {
-        // Reproduces T16 screenshot bug: straight line with only 9 samples under Explicit UDeg=5, MaxSpans=6, Bezier=true.
+        // Reproduces T16 screenshot bug: straight line with only 9 samples under Explicit UDeg=5, USpans=6, Bezier=true.
+        // Under exact-target Explicit Control, USpans is safely clamped to maxSafeSpans (9 - 5 - 2 = 2) with zero CV explosion.
         var samples = CreateLineSamples(Vec3.Zero, new Vec3(40.0, 0.0, 0.0), Vec3.ZAxis, count: 9);
         var input = new DraftSubChainInput { Samples = samples, SubChainIndex = 0 };
 
@@ -614,7 +615,7 @@ public class DraftSolverTests
         {
             ExplicitControl = true,
             UDegree = 5,
-            MaxSpans = 6,
+            USpans = 6,
             OutputType = BlendOutputType.MultipleSurfaces,
             BezierSurfaces = true,
             Length = 10.0,
@@ -622,9 +623,13 @@ public class DraftSolverTests
         });
 
         AssertAllNonRational(res);
-        Assert.Single(res.Patches);
-        Assert.Equal(5, res.Patches[0].Surface.UDegree);
-        Assert.Equal(1, res.Patches[0].Surface.USpans);
+        Assert.Equal(2, res.Patches.Count);
+        Assert.All(res.Patches, p =>
+        {
+            Assert.Equal(5, p.Surface.UDegree);
+            Assert.Equal(1, p.Surface.USpans);
+            Assert.Equal(1, p.Surface.VSpans);
+        });
         Assert.InRange(res.MaxBaseG0Error, 0.0, 1e-9);
     }
 

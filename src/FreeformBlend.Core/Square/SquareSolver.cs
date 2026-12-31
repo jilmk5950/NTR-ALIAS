@@ -4,6 +4,7 @@ using FreeformBlend.Core.Align;
 using FreeformBlend.Core.Analysis;
 using FreeformBlend.Core.Math;
 using FreeformBlend.Core.Models;
+using FreeformBlend.Core.Solver;
 
 namespace FreeformBlend.Core.Square;
 
@@ -125,123 +126,71 @@ public static class SquareSolver
                      || (effCont[3] != SquareEdgeContinuity.Free && parameters.Edge4.Rebuild);
 
         // Probe natural degree/spans from non-Free boundaries when Rebuild is off; rebuilt axes start at 1 span.
-        InferAxisStructure(
-            edges[0], effCont[0], parameters.Edge1.Rebuild,
-            edges[2], effCont[2], parameters.Edge3.Rebuild,
-            minUDeg, uRebuilt, out int baseUDeg, out int baseUSpans);
+        PatchAutoRefinementEngine.InferAxisStructure(
+            edges[0], effCont[0] == SquareEdgeContinuity.Free, parameters.Edge1.Rebuild,
+            edges[2], effCont[2] == SquareEdgeContinuity.Free, parameters.Edge3.Rebuild,
+            minUDeg, uRebuilt, defaultUnknownDegree: 5, maxAutoInitialSpans: MaxAutoInitialSpans,
+            out int baseUDeg, out int baseUSpans);
 
-        InferAxisStructure(
-            edges[3], effCont[3], parameters.Edge4.Rebuild,
-            edges[1], effCont[1], parameters.Edge2.Rebuild,
-            minVDeg, vRebuilt, out int baseVDeg, out int baseVSpans);
+        PatchAutoRefinementEngine.InferAxisStructure(
+            edges[3], effCont[3] == SquareEdgeContinuity.Free, parameters.Edge4.Rebuild,
+            edges[1], effCont[1] == SquareEdgeContinuity.Free, parameters.Edge2.Rebuild,
+            minVDeg, vRebuilt, defaultUnknownDegree: 5, maxAutoInitialSpans: MaxAutoInitialSpans,
+            out int baseVDeg, out int baseVSpans);
 
         double[] curUKnots = BSplineBasis.CreateClampedUniformKnots(baseUDeg, baseUSpans);
         double[] curVKnots = BSplineBasis.CreateClampedUniformKnots(baseVDeg, baseVSpans);
-
-        var best = SolveFixedKnots(
-            edges, hasSamples, effCont, parameters, baseUDeg, curUKnots, baseVDeg, curVKnots, warnings);
-        if (!best.Success || best.Surface == null)
-            return best;
-
         double g0Tol = System.Math.Max(positionTolerance, 1e-6);
-        double bestScore = ComputeWorstToleranceScore(best, effCont, g0Tol, out bool uNeedsRefine, out bool vNeedsRefine);
-        if (bestScore <= 1.0)
-            return best;
-
         int maxNew = System.Math.Clamp(parameters.MaxNewSpans, 0, MaxAutoNewSpansLimit);
-        int uInserted = 0;
-        int vInserted = 0;
-        var curResult = best;
 
-        // Iterative Alias-style single-knot refinement bounded by MaxNewSpans per axis.
-        while (bestScore > 1.0)
+        static ContinuityOrder? ToOrder(SquareEdgeContinuity c) => c switch
         {
-            bool canInsertU = uNeedsRefine && uInserted < maxNew;
-            bool canInsertV = vNeedsRefine && vInserted < maxNew;
-            if (!canInsertU && !canInsertV)
-                break;
+            SquareEdgeContinuity.G0 => ContinuityOrder.G0,
+            SquareEdgeContinuity.G1 => ContinuityOrder.G1,
+            SquareEdgeContinuity.G2 => ContinuityOrder.G2,
+            _ => null
+        };
 
-            int curNU = curUKnots.Length - baseUDeg - 1;
-            int curNV = curVKnots.Length - baseVDeg - 1;
-
-            int nextNU = curNU + (canInsertU ? 1 : 0);
-            int nextNV = curNV + (canInsertV ? 1 : 0);
-            if (nextNU * nextNV > MaxAutoTotalCvs)
+        SquareSolveResult best = PatchAutoRefinementEngine.RunIterativeRefinement(
+            baseUDeg, baseVDeg, curUKnots, curVKnots,
+            maxNewSpans: maxNew,
+            insertAtMidpoint: parameters.InsertAtMidpoint,
+            maxAutoTotalCvs: MaxAutoTotalCvs,
+            solveStep: (uKnots, vKnots) =>
             {
-                // If inserting on both axes exceeds CV cap, try inserting only on the worse axis if it fits.
-                if (canInsertU && canInsertV)
-                {
-                    double uWorst = System.Math.Max(
-                        EdgeToleranceRatio(curResult.Edge1Metrics, effCont[0], g0Tol),
-                        EdgeToleranceRatio(curResult.Edge3Metrics, effCont[2], g0Tol));
-                    double vWorst = System.Math.Max(
-                        EdgeToleranceRatio(curResult.Edge2Metrics, effCont[1], g0Tol),
-                        EdgeToleranceRatio(curResult.Edge4Metrics, effCont[3], g0Tol));
+                var res = SolveFixedKnots(
+                    edges, hasSamples, effCont, parameters, baseUDeg, uKnots, baseVDeg, vKnots, warnings);
+                if (!res.Success || res.Surface == null)
+                    return new PatchRefinementStep<SquareSolveResult>(res, null, false, double.MaxValue, false, false, 0.0, 0.0);
 
-                    if (uWorst >= vWorst && (curNU + 1) * curNV <= MaxAutoTotalCvs)
-                        canInsertV = false;
-                    else if ((curNV + 1) * curNU <= MaxAutoTotalCvs)
-                        canInsertU = false;
-                    else
-                        break;
-                }
-                else
-                {
-                    break;
-                }
-            }
-
-            double[] nextUKnots = curUKnots;
-            double[] nextVKnots = curVKnots;
-            int nextUInserted = uInserted;
-            int nextVInserted = vInserted;
-
-            if (canInsertU)
+                double score = ComputeWorstToleranceScore(res, effCont, g0Tol, out bool uNeeds, out bool vNeeds);
+                double uWorst = System.Math.Max(
+                    EdgeToleranceRatio(res.Edge1Metrics, effCont[0], g0Tol),
+                    EdgeToleranceRatio(res.Edge3Metrics, effCont[2], g0Tol));
+                double vWorst = System.Math.Max(
+                    EdgeToleranceRatio(res.Edge2Metrics, effCont[1], g0Tol),
+                    EdgeToleranceRatio(res.Edge4Metrics, effCont[3], g0Tol));
+                return new PatchRefinementStep<SquareSolveResult>(res, res.Surface, true, score, uNeeds, vNeeds, uWorst, vWorst);
+            },
+            findWorstParameters: (curRes, surf, needU, needV) =>
             {
-                double tWorstU = FindWorstAxisParameter(
-                    curResult.Surface!, edges[0], SurfaceBoundarySide.SouthVMin, effCont[0],
-                    edges[2], SurfaceBoundarySide.NorthVMax, effCont[2], g0Tol);
-                double tInsU = ComputeInsertionKnot(curUKnots, baseUDeg, tWorstU, parameters.InsertAtMidpoint);
-                nextUKnots = InsertSimpleKnot(curUKnots, tInsU);
-                nextUInserted++;
-            }
+                double tU = needU
+                    ? PatchAutoRefinementEngine.FindWorstAxisParameter(
+                        surf, edges[0], SurfaceBoundarySide.SouthVMin, ToOrder(effCont[0]),
+                        edges[2], SurfaceBoundarySide.NorthVMax, ToOrder(effCont[2]), g0Tol, out double _)
+                    : 0.5;
+                double tV = needV
+                    ? PatchAutoRefinementEngine.FindWorstAxisParameter(
+                        surf, edges[3], SurfaceBoundarySide.WestUMin, ToOrder(effCont[3]),
+                        edges[1], SurfaceBoundarySide.EastUMax, ToOrder(effCont[1]), g0Tol, out double _)
+                    : 0.5;
+                return (tU, tV);
+            },
+            acceptSurfaceGuard: null,
+            maxStagnantSteps: null,
+            out bool exhaustedMaxNew);
 
-            if (canInsertV)
-            {
-                double tWorstV = FindWorstAxisParameter(
-                    curResult.Surface!, edges[3], SurfaceBoundarySide.WestUMin, effCont[3],
-                    edges[1], SurfaceBoundarySide.EastUMax, effCont[1], g0Tol);
-                double tInsV = ComputeInsertionKnot(curVKnots, baseVDeg, tWorstV, parameters.InsertAtMidpoint);
-                nextVKnots = InsertSimpleKnot(curVKnots, tInsV);
-                nextVInserted++;
-            }
-
-            var cand = SolveFixedKnots(
-                edges, hasSamples, effCont, parameters, baseUDeg, nextUKnots, baseVDeg, nextVKnots, warnings);
-            if (!cand.Success || cand.Surface == null)
-                break;
-
-            double candScore = ComputeWorstToleranceScore(cand, effCont, g0Tol, out bool nextUNeeds, out bool nextVNeeds);
-
-            curResult = cand;
-            curUKnots = nextUKnots;
-            curVKnots = nextVKnots;
-            uInserted = nextUInserted;
-            vInserted = nextVInserted;
-            uNeedsRefine = nextUNeeds;
-            vNeedsRefine = nextVNeeds;
-
-            if (candScore < bestScore)
-            {
-                best = cand;
-                bestScore = candScore;
-            }
-
-            if (candScore <= 1.0)
-                return cand;
-        }
-
-        if (bestScore > 1.0 && ((uNeedsRefine && uInserted >= maxNew) || (vNeedsRefine && vInserted >= maxNew)))
+        if (exhaustedMaxNew)
         {
             var finalWarnings = new List<string>(best.Warnings.Count + 1);
             finalWarnings.AddRange(best.Warnings);
@@ -266,237 +215,8 @@ public static class SquareSolver
         return best;
     }
 
-    private static double FindWorstAxisParameter(
-        BSplineSurfaceData surface,
-        EdgeBoundaryInput edgeA,
-        SurfaceBoundarySide sideA,
-        SquareEdgeContinuity contA,
-        EdgeBoundaryInput edgeB,
-        SurfaceBoundarySide sideB,
-        SquareEdgeContinuity contB,
-        double g0Tol)
-    {
-        FindWorstBoundaryParameter(surface, edgeA, sideA, contA, g0Tol, out double ratioA, out double tA);
-        FindWorstBoundaryParameter(surface, edgeB, sideB, contB, g0Tol, out double ratioB, out double tB);
-        return ratioA >= ratioB ? tA : tB;
-    }
-
-    private static void FindWorstBoundaryParameter(
-        BSplineSurfaceData surface,
-        EdgeBoundaryInput edge,
-        SurfaceBoundarySide side,
-        SquareEdgeContinuity cont,
-        double g0Tol,
-        out double worstRatio,
-        out double worstT)
-    {
-        worstRatio = -1.0;
-        worstT = 0.5;
-        if (cont == SquareEdgeContinuity.Free || edge.Samples == null || edge.Samples.Length == 0)
-            return;
-
-        var canonical = AlignCanonicalizer.ToCanonical(surface, side, out _);
-        foreach (var sample in edge.Samples)
-        {
-            double u = System.Math.Clamp(sample.NormalizedU, 0.0, 1.0);
-            BSplineBasis.EvaluateSurface(
-                canonical, u, 0.0,
-                out var p, out var su, out var sv, out _, out _, out var svv);
-
-            double ratio = Vec3.Distance(p, sample.Position) / g0Tol;
-
-            if (sample.HasSurface && cont >= SquareEdgeContinuity.G1)
-            {
-                double tanAngleDeg = 0.0;
-                if (sv.TryUnitize(out var unitDep))
-                {
-                    double sinAngle = System.Math.Clamp(System.Math.Abs(Vec3.Dot(unitDep, sample.SurfaceNormal)), 0.0, 1.0);
-                    tanAngleDeg = System.Math.Asin(sinAngle) * (180.0 / System.Math.PI);
-                    if (Vec3.Dot(unitDep, sample.CrossTangent) < 0.0)
-                        tanAngleDeg = 180.0 - tanAngleDeg;
-
-                    Vec3 blendNormal = Vec3.Cross(su, sv);
-                    if (blendNormal.TryUnitize(out var bn))
-                    {
-                        if (Vec3.Dot(bn, sample.SurfaceNormal) < 0.0 && Vec3.Dot(unitDep, sample.CrossTangent) >= 0.0)
-                            bn = -bn;
-                        tanAngleDeg = System.Math.Max(tanAngleDeg, Vec3.AngleDegrees(bn, sample.SurfaceNormal));
-                    }
-                }
-                ratio = System.Math.Max(ratio, tanAngleDeg / 0.1);
-
-                if (cont >= SquareEdgeContinuity.G2)
-                {
-                    double svLenSq = sv.LengthSquared;
-                    if (svLenSq > 1e-12 && sv.ProjectOntoPlane(sample.SurfaceNormal).TryUnitize(out var tanDir))
-                    {
-                        double blendKappaN = Vec3.Dot(svv, sample.SurfaceNormal) / svLenSq;
-                        double parentKappaN = sample.NormalCurvatureAlong(tanDir);
-                        double absErr = System.Math.Abs(blendKappaN - parentKappaN);
-                        if (absErr > FlatCurvatureAbsoluteTolerance)
-                        {
-                            double sumMag = System.Math.Abs(blendKappaN) + System.Math.Abs(parentKappaN);
-                            double aliasErr = sumMag > 1e-6 ? System.Math.Clamp(absErr / sumMag, 0.0, 1.0) : 0.0;
-                            ratio = System.Math.Max(ratio, aliasErr / 0.05);
-                        }
-                    }
-                }
-            }
-
-            if (ratio > worstRatio)
-            {
-                worstRatio = ratio;
-                worstT = u;
-            }
-        }
-    }
-
-    private static double ComputeInsertionKnot(double[] knots, int degree, double tWorst, bool insertAtMidpoint)
-    {
-        int nCtrl = knots.Length - degree - 1;
-        double uMin = knots[degree];
-        double uMax = knots[nCtrl];
-        double t = System.Math.Clamp(tWorst, uMin, uMax);
-
-        int span = BSplineBasis.FindSpan(nCtrl, degree, knots, t);
-        double lo = knots[span];
-        double hi = knots[span + 1];
-        double spanLen = hi - lo;
-
-        if (spanLen <= 1e-12)
-        {
-            // Fallback to the widest non-degenerate knot span.
-            double bestLen = -1.0;
-            int bestSpan = degree;
-            for (int k = degree; k < nCtrl; k++)
-            {
-                double len = knots[k + 1] - knots[k];
-                if (len > bestLen)
-                {
-                    bestLen = len;
-                    bestSpan = k;
-                }
-            }
-            lo = knots[bestSpan];
-            hi = knots[bestSpan + 1];
-            spanLen = hi - lo;
-        }
-
-        double mid = 0.5 * (lo + hi);
-        if (insertAtMidpoint)
-            return mid;
-
-        double margin = System.Math.Max(1e-3, 0.08 * spanLen);
-        if (spanLen <= 2.0 * margin)
-            return mid;
-
-        return System.Math.Clamp(t, lo + margin, hi - margin);
-    }
-
-    private static double[] InsertSimpleKnot(double[] knots, double tIns)
-    {
-        var result = new double[knots.Length + 1];
-        int insertPos = 0;
-        while (insertPos < knots.Length && knots[insertPos] <= tIns)
-        {
-            result[insertPos] = knots[insertPos];
-            insertPos++;
-        }
-
-        result[insertPos] = tIns;
-        for (int i = insertPos; i < knots.Length; i++)
-            result[i + 1] = knots[i];
-
-        return result;
-    }
-
     private static bool IsUniformClampedKnots(double[] knots, int degree, int spans)
-    {
-        if (spans <= 1)
-            return true;
-
-        double invSpans = 1.0 / spans;
-        for (int i = 1; i < spans; i++)
-        {
-            if (System.Math.Abs(knots[degree + i] - i * invSpans) > 1e-9)
-                return false;
-        }
-        return true;
-    }
-
-    private static void InferAxisStructure(
-        EdgeBoundaryInput edgeA,
-        SquareEdgeContinuity contA,
-        bool rebuildA,
-        EdgeBoundaryInput edgeB,
-        SquareEdgeContinuity contB,
-        bool rebuildB,
-        int minDegree,
-        bool axisRebuilt,
-        out int outDeg,
-        out int outSpans)
-    {
-        if (axisRebuilt)
-        {
-            outDeg = System.Math.Clamp(System.Math.Max(minDegree, 5), 1, 9);
-            outSpans = 1;
-            return;
-        }
-
-        int degA = 0, spansA = 0, degB = 0, spansB = 0;
-        bool hasA = contA != SquareEdgeContinuity.Free && !rebuildA && TryProbeBoundaryStructure(edgeA, out degA, out spansA);
-        bool hasB = contB != SquareEdgeContinuity.Free && !rebuildB && TryProbeBoundaryStructure(edgeB, out degB, out spansB);
-
-        if (hasA && hasB)
-        {
-            outDeg = System.Math.Clamp(System.Math.Max(minDegree, System.Math.Max(degA, degB)), 1, 9);
-            outSpans = System.Math.Clamp(System.Math.Max(spansA, spansB), 1, MaxAutoInitialSpans);
-        }
-        else if (hasA)
-        {
-            outDeg = System.Math.Clamp(System.Math.Max(minDegree, degA), 1, 9);
-            outSpans = System.Math.Clamp(spansA, 1, MaxAutoInitialSpans);
-        }
-        else if (hasB)
-        {
-            outDeg = System.Math.Clamp(System.Math.Max(minDegree, degB), 1, 9);
-            outSpans = System.Math.Clamp(spansB, 1, MaxAutoInitialSpans);
-        }
-        else
-        {
-            outDeg = System.Math.Clamp(System.Math.Max(minDegree, 5), 1, 9);
-            outSpans = 1;
-        }
-    }
-
-    private static bool TryProbeBoundaryStructure(EdgeBoundaryInput edge, out int deg, out int spans)
-    {
-        if (edge.UntrimmedStrip != null &&
-            edge.UntrimmedStrip.IsAlongUniform &&
-            edge.UntrimmedStrip.AlongDegree >= 1 &&
-            edge.UntrimmedStrip.AlongSpans >= 1 &&
-            edge.UntrimmedStrip.Row0.Length == edge.UntrimmedStrip.AlongDegree + edge.UntrimmedStrip.AlongSpans)
-        {
-            deg = edge.UntrimmedStrip.AlongDegree;
-            spans = edge.UntrimmedStrip.AlongSpans;
-            return true;
-        }
-
-        if (edge.ExactCurve != null &&
-            edge.ExactCurve.IsUniform &&
-            edge.ExactCurve.Degree >= 1 &&
-            edge.ExactCurve.Spans >= 1 &&
-            edge.ExactCurve.ControlPoints.Length == edge.ExactCurve.Degree + edge.ExactCurve.Spans)
-        {
-            deg = edge.ExactCurve.Degree;
-            spans = edge.ExactCurve.Spans;
-            return true;
-        }
-
-        deg = 0;
-        spans = 0;
-        return false;
-    }
+        => PatchAutoRefinementEngine.IsUniformClampedKnots(knots, degree, spans);
 
     private static double ComputeWorstToleranceScore(
         SquareSolveResult result,

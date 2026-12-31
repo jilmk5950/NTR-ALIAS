@@ -123,6 +123,9 @@ public static class MultiSurfaceBlendSolver
         for (int k = 1; k < mergedStations.Count - 1; k++)
             splitFracs.Add(0.5 * (mergedStations[k].U1 + mergedStations[k].U2));
 
+        bool effectiveBezier = RibbonStructureEngine.EffectiveBezierSurfaces(
+            BlendOutputType.MultipleSurfaces, parameters.BezierSurfaces);
+
         // Path A: Interior = Free (or single segment split into Bezier spans).
         // Solves ONE smooth multi-span surface across the entire chain and losslessly splits at the
         // exact interior seams (and optional Bezier spans), guaranteeing exact machine-zero inter-patch G0/G1/G2!
@@ -148,21 +151,69 @@ public static class MultiSurfaceBlendSolver
                 : 1;
 
             BlendSolveResult unified;
+            bool bakedSplitFracs = false;
             if (!parameters.ExplicitControl)
             {
-                unified = SingleSpanBlendSolver.SolveAutoRefined(
-                    fullSide1, fullSide2, parameters, referenceMeanChord: null,
+                if (effectiveBezier &&
+                    parameters.CustomCvOffsets is not { Count: > 0 } &&
+                    parameters.BlendControl != BlendControlMode.Custom)
+                {
+                    // Mode R5: Pin parent segment seams directly inside the native adaptive C2 Bezier knot vector
+                    // so multi-face chains never fall back to rigid simple-knot B-splines + post-shattering.
+                    unified = SingleSpanBlendSolver.SolveAutoAdaptiveC2Bezier(
+                        fullSide1, fullSide2,
+                        parameters with { OutputType = BlendOutputType.MultipleSurfaces },
+                        referenceMeanChord: null,
+                        positionTolerance: positionTolerance,
+                        baseUDegree: targetUDeg,
+                        baseVDegree: targetVDeg,
+                        baseVSpans: 1,
+                        mandatoryBreaks: splitFracs);
+                    bakedSplitFracs = true;
+                }
+                else
+                {
+                    unified = SingleSpanBlendSolver.SolveAutoRefined(
+                        fullSide1, fullSide2, parameters, referenceMeanChord: null,
+                        positionTolerance: positionTolerance,
+                        minUSpans: System.Math.Max(1, segmentCount),
+                        baseUDegree: targetUDeg,
+                        baseVDegree: targetVDeg,
+                        baseVSpans: 1);
+                }
+            }
+            else if (effectiveBezier && targetUSpans > 1 && targetUDeg >= 4 &&
+                     parameters.CustomCvOffsets is not { Count: > 0 } &&
+                     parameters.BlendControl != BlendControlMode.Custom)
+            {
+                // Mode R6: Pin parent seams and optimize any remaining free C2 Bezier breaks without extra sliver splits.
+                var unifiedParams = parameters with
+                {
+                    ExplicitControl = true,
+                    OutputType = BlendOutputType.MultipleSurfaces,
+                    SurfaceStructure = BlendSurfaceStructure.ExplicitMultiSpan,
+                    UDegree = targetUDeg,
+                    USpans = targetUSpans,
+                    VDegree = targetVDeg,
+                    VSpans = targetVSpans
+                };
+                unified = SingleSpanBlendSolver.SolveExplicitOptimizedC2Bezier(
+                    fullSide1, fullSide2, unifiedParams,
+                    referenceMeanChord: null,
                     positionTolerance: positionTolerance,
-                    minUSpans: System.Math.Max(1, segmentCount),
-                    baseUDegree: targetUDeg,
-                    baseVDegree: targetVDeg,
-                    baseVSpans: 1);
+                    uDegree: targetUDeg,
+                    uSpans: targetUSpans,
+                    vDegree: targetVDeg,
+                    vSpans: targetVSpans,
+                    mandatoryBreaks: splitFracs);
+                bakedSplitFracs = true;
             }
             else
             {
                 var unifiedParams = parameters with
                 {
                     ExplicitControl = true,
+                    OutputType = BlendOutputType.MultipleSurfaces,
                     SurfaceStructure = targetUSpans > 1 ? BlendSurfaceStructure.ExplicitMultiSpan : BlendSurfaceStructure.SingleSpanBezier,
                     UDegree = targetUDeg,
                     USpans = targetUSpans,
@@ -172,19 +223,29 @@ public static class MultiSurfaceBlendSolver
                 unified = SingleSpanBlendSolver.Solve(fullSide1, fullSide2, unifiedParams, positionTolerance: positionTolerance);
             }
 
-            List<BSplineSurfaceData> patches = splitFracs.Count > 0
+            List<BSplineSurfaceData> uPatches = (!bakedSplitFracs && splitFracs.Count > 0)
                 ? BSplineBasis.SplitSurfaceU(unified.Surface, splitFracs)
                 : new List<BSplineSurfaceData> { unified.Surface };
 
-            if (parameters.BezierSurfaces)
+            if (effectiveBezier)
             {
-                var bezierPatches = new List<BSplineSurfaceData>();
-                foreach (var patch in patches)
-                    bezierPatches.AddRange(BSplineBasis.DecomposeSurfaceUToBezier(patch));
-                patches = bezierPatches;
+                var uBezier = new List<BSplineSurfaceData>();
+                foreach (var patch in uPatches)
+                    uBezier.AddRange(BSplineBasis.DecomposeSurfaceUToBezier(patch));
+                uPatches = uBezier;
             }
 
-            var interMetrics = patches.Count > 1 ? MeasureInterPatchContinuity(patches) : null;
+            // Measure U-seam continuity across consecutive U-strips before lossless V-decomposition.
+            var interMetrics = uPatches.Count > 1 ? MeasureInterPatchContinuity(uPatches) : null;
+
+            List<BSplineSurfaceData> patches = uPatches;
+            if (effectiveBezier)
+            {
+                var uvBezier = new List<BSplineSurfaceData>();
+                foreach (var patch in uPatches)
+                    uvBezier.AddRange(BSplineBasis.DecomposeSurfaceVToBezier(patch));
+                patches = uvBezier;
+            }
 
             return new BlendSolveResult
             {
@@ -221,22 +282,31 @@ public static class MultiSurfaceBlendSolver
             globalMeanChord += Vec3.Distance(fullSide1.Samples[s].Position, fullSide2.Samples[s].Position);
         globalMeanChord = fullN > 0 ? System.Math.Max(globalMeanChord / fullN, 1e-6) : 1.0;
 
+        int totalExplicitUSpans = parameters.ExplicitControl
+            ? System.Math.Max(perPatchInputs.Count, System.Math.Clamp(parameters.USpans, 1, SingleSpanBlendSolver.MaxExplicitSpans))
+            : perPatchInputs.Count;
+        int baseSegUSpans = totalExplicitUSpans / perPatchInputs.Count;
+        int remSegUSpans = totalExplicitUSpans % perPatchInputs.Count;
+
         for (int k = 0; k < perPatchInputs.Count; k++)
         {
             var (sub1, sub2) = perPatchInputs[k];
+            int segUSpans = parameters.ExplicitControl
+                ? System.Math.Max(1, baseSegUSpans + (k < remSegUSpans ? 1 : 0))
+                : 1;
+            int segVSpans = parameters.ExplicitControl
+                ? System.Math.Clamp(parameters.VSpans, 1, SingleSpanBlendSolver.MaxExplicitSpans)
+                : 1;
             var subParams = parameters with
             {
+                OutputType = BlendOutputType.MultipleSurfaces,
                 StartAlign = k == 0 ? parameters.StartAlign : interiorAlign,
                 EndAlign = k == perPatchInputs.Count - 1 ? parameters.EndAlign : interiorAlign,
-                SurfaceStructure = parameters.BezierSurfaces
-                    ? BlendSurfaceStructure.SingleSpanBezier
-                    : parameters.SurfaceStructure,
-                USpans = parameters.ExplicitControl
-                    ? (parameters.BezierSurfaces ? 1 : System.Math.Clamp(parameters.USpans, 1, SingleSpanBlendSolver.MaxExplicitSpans))
-                    : 1,
-                VSpans = parameters.ExplicitControl
-                    ? (parameters.BezierSurfaces ? 1 : System.Math.Clamp(parameters.VSpans, 1, SingleSpanBlendSolver.MaxExplicitSpans))
-                    : 1
+                SurfaceStructure = (parameters.ExplicitControl && (segUSpans > 1 || segVSpans > 1))
+                    ? BlendSurfaceStructure.ExplicitMultiSpan
+                    : BlendSurfaceStructure.SingleSpanBezier,
+                USpans = segUSpans,
+                VSpans = segVSpans
             };
 
             if (isCustomVsr)
@@ -255,16 +325,17 @@ public static class MultiSurfaceBlendSolver
         int effC2 = Array.Exists(fullSide2.Samples, s => s.HasSurface) ? (int)parameters.Side2Continuity : 0;
         CoupleAdjacentPatches(rawPatches, perPatchInputs, effC1, effC2);
 
-        // Optional Bezier decomposition if any sub-patch is multi-span along U.
-        var finalPatches = new List<BSplineSurfaceData>();
+        // Optional Bezier decomposition: decompose U first so U-seam continuity metrics compare adjacent U strips,
+        // then losslessly decompose V so every output patch is strictly 1x1 single-span Bezier.
+        var uChainPatches = new List<BSplineSurfaceData>();
         if (parameters.BezierSurfaces)
         {
             foreach (var p in rawPatches)
-                finalPatches.AddRange(BSplineBasis.DecomposeSurfaceUToBezier(p));
+                uChainPatches.AddRange(BSplineBasis.DecomposeSurfaceUToBezier(p));
         }
         else
         {
-            finalPatches = rawPatches;
+            uChainPatches = rawPatches;
         }
 
         // Re-evaluate worst-case boundary metrics across all coupled sub-patches.
@@ -277,7 +348,15 @@ public static class MultiSurfaceBlendSolver
             worstS2 = CombineWorstMetrics(worstS2, m2);
         }
 
-        var inter = finalPatches.Count > 1 ? MeasureInterPatchContinuity(finalPatches) : null;
+        var inter = uChainPatches.Count > 1 ? MeasureInterPatchContinuity(uChainPatches) : null;
+
+        List<BSplineSurfaceData> finalPatches = uChainPatches;
+        if (parameters.BezierSurfaces)
+        {
+            finalPatches = new List<BSplineSurfaceData>();
+            foreach (var p in uChainPatches)
+                finalPatches.AddRange(BSplineBasis.DecomposeSurfaceVToBezier(p));
+        }
 
         return new BlendSolveResult
         {

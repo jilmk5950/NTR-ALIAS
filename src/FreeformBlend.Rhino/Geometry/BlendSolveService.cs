@@ -41,7 +41,8 @@ public sealed class RhinoBlendOutput : IDisposable
 {
     public required BlendSolveResult SolveResult { get; init; }
     public required NurbsSurface Surface { get; init; }
-    public required Brep Brep { get; init; }
+    public required IReadOnlyList<Brep> Breps { get; init; }
+    public Brep Brep => Breps[0];
     public required EdgeBoundaryInput Side1Input { get; init; }
     public required EdgeBoundaryInput Side2Input { get; init; }
 
@@ -144,7 +145,8 @@ public sealed class RhinoBlendOutput : IDisposable
     public void Dispose()
     {
         Surface.Dispose();
-        Brep.Dispose();
+        foreach (var b in Breps)
+            b.Dispose();
         FullEdgeCurve1?.Dispose();
         FullEdgeCurve2?.Dispose();
         ParamSlideCurve1?.Dispose();
@@ -186,6 +188,7 @@ public sealed class BlendBoundaryCache : IDisposable
         bool FlipTan1, bool FlipTan2,
         EdgeAlignMode StartAlign, EdgeAlignMode EndAlign,
         BlendOutputType OutputType,
+        bool BezierSurfaces,
         double ShortEdgeTol,
         InteriorFlowMode InteriorFlow,
         int TargetSamples,
@@ -270,7 +273,7 @@ public static class BlendSolveService
         SampledBoundaryContext? ctx2 = null;
         bool ownContexts = false;
         NurbsSurface? nurbs = null;
-        Brep? brep = null;
+        List<Brep>? breps = null;
         Curve? fullCrv1 = null;
         Curve? fullCrv2 = null;
         Curve? slideCrv1 = null;
@@ -297,13 +300,18 @@ public static class BlendSolveService
             double p2Shift = p.ModifyParameter ? p.Side2Parameter : 0.0;
 
             int segMax = System.Math.Max(def.Side1Segments.Count, def.Side2Segments.Count);
-            int explicitUCount = System.Math.Clamp(p.UDegree, 1, 9) + System.Math.Clamp(p.USpans, 1, SingleSpanBlendSolver.MaxExplicitSpans);
+            bool effectiveBezier = RibbonStructureEngine.EffectiveBezierSurfaces(p.OutputType, p.BezierSurfaces);
+            int clampedUDeg = System.Math.Clamp(p.UDegree, 1, 9);
+            int clampedUSpans = System.Math.Clamp(p.USpans, 1, SingleSpanBlendSolver.MaxExplicitSpans);
+            int explicitUCount = (effectiveBezier && clampedUSpans > 1 && clampedUDeg >= 4)
+                ? clampedUDeg + 1 + (clampedUSpans - 1) * System.Math.Max(1, clampedUDeg - 2)
+                : clampedUDeg + clampedUSpans;
             int targetSamples = !p.ExplicitControl
                 ? System.Math.Clamp(System.Math.Max(97, segMax * 25), 97, 161)
-                : System.Math.Clamp(System.Math.Max(33, System.Math.Max(segMax * 17, explicitUCount * 3 + 1)), 33, 161);
+                : System.Math.Clamp(System.Math.Max(33, System.Math.Max(segMax * 17, explicitUCount * 3 + 1)), 33, 193);
             int subSamples = !p.ExplicitControl
                 ? 81
-                : System.Math.Clamp(System.Math.Max(25, explicitUCount * 3 + 1), 25, 129);
+                : System.Math.Clamp(System.Math.Max(25, explicitUCount * 3 + 1), 25, 161);
 
             var s1PrimarySeg = def.Side1Segments[0];
             var s2PrimarySeg = def.Side2Segments[0];
@@ -335,6 +343,7 @@ public static class BlendSolveService
                 p.StartAlign,
                 p.EndAlign,
                 p.OutputType,
+                effectiveBezier,
                 p.ShortEdgeTolerance,
                 p.InteriorFlow,
                 targetSamples,
@@ -423,7 +432,8 @@ public static class BlendSolveService
                     mergedStations = ResolveMergedMultiPatchStations(
                         ctx1, r1s, r1e, p.FlipSide1Direction,
                         ctx2, r2s, r2e, p.FlipSide2Direction,
-                        p.ShortEdgeTolerance);
+                        p.ShortEdgeTolerance,
+                        p.InteriorFlow);
 
                     if (p.InteriorFlow != InteriorFlowMode.Free && mergedStations.Count > 2)
                     {
@@ -456,7 +466,7 @@ public static class BlendSolveService
                 : SingleSpanBlendSolver.Solve(side1, side2, p, positionTolerance: posTol);
 
             nurbs = RhinoSurfaceBuilder.ToNurbsSurface(solved.Surface);
-            brep = BuildOutputBrep(solved, nurbs, doc.ModelAbsoluteTolerance);
+            breps = BuildOutputBreps(solved, nurbs);
 
             int mid = side1.Samples.Length / 2;
             var s1Mid = side1.Samples[mid];
@@ -612,7 +622,7 @@ public static class BlendSolveService
             {
                 SolveResult = solved,
                 Surface = nurbs,
-                Brep = brep,
+                Breps = breps,
                 Side1Input = side1,
                 Side2Input = side2,
                 FullEdgeCurve1 = fullCrv1,
@@ -709,7 +719,7 @@ public static class BlendSolveService
             if (!transferredToOutput)
             {
                 nurbs?.Dispose();
-                brep?.Dispose();
+                if (breps is not null) { foreach (var b in breps) b.Dispose(); }
                 fullCrv1?.Dispose();
                 fullCrv2?.Dispose();
                 slideCrv1?.Dispose();
@@ -800,12 +810,16 @@ public static class BlendSolveService
         midPatchU = patches.Count % 2 == 0 ? 0.0 : 0.5;
     }
 
-    private static Brep BuildOutputBrep(BlendSolveResult solved, NurbsSurface primaryNurbs, double modelTol)
+    private static List<Brep> BuildOutputBreps(BlendSolveResult solved, NurbsSurface primaryNurbs)
     {
         var patches = solved.PatchSurfaces;
         if (patches is null || patches.Count <= 1)
-            return primaryNurbs.ToBrep() ?? throw new InvalidOperationException("Failed to convert NurbsSurface to Brep.");
+        {
+            var single = primaryNurbs.ToBrep() ?? throw new InvalidOperationException("Failed to convert NurbsSurface to Brep.");
+            return new List<Brep> { single };
+        }
 
+        // ADR-0003: Multiple Surfaces emit separate unjoined single-face Brep objects (grouped on commit).
         var patchBreps = new List<Brep>(patches.Count);
         try
         {
@@ -818,41 +832,26 @@ public static class BlendSolveService
             }
 
             if (patchBreps.Count == 0)
-                return primaryNurbs.ToBrep() ?? throw new InvalidOperationException("Failed to build patch Breps.");
-
-            double joinTol = System.Math.Max(modelTol * 2.0, 1e-3);
-            Brep[]? joined = Brep.JoinBreps(patchBreps, joinTol);
-            if (joined is { Length: 1 })
-                return joined[0];
-
-            if (joined is { Length: > 1 })
             {
-                try
-                {
-                    Brep merged = Brep.MergeBreps(joined, joinTol);
-                    if (merged is not null)
-                        return merged;
-                }
-                finally
-                {
-                    foreach (var j in joined) j.Dispose();
-                }
+                var fallback = primaryNurbs.ToBrep() ?? throw new InvalidOperationException("Failed to build patch Breps.");
+                patchBreps.Add(fallback);
             }
 
-            Brep fallback = Brep.MergeBreps(patchBreps, joinTol);
-            return fallback ?? primaryNurbs.ToBrep() ?? throw new InvalidOperationException("Failed to join multi-surface Breps.");
+            return patchBreps;
         }
-        finally
+        catch
         {
             foreach (var b in patchBreps)
                 b.Dispose();
+            throw;
         }
     }
 
     private static List<MultiPatchStation> ResolveMergedMultiPatchStations(
         SampledBoundaryContext ctx1, double r1s, double r1e, bool flip1,
         SampledBoundaryContext ctx2, double r2s, double r2e, bool flip2,
-        double shortEdgeTolerance)
+        double shortEdgeTolerance,
+        InteriorFlowMode interiorFlow)
     {
         var raw = new List<MultiPatchStation>();
 
@@ -914,7 +913,8 @@ public static class BlendSolveService
                 else
                 {
                     break1RawIndex![i] = raw.Count;
-                    raw.Add(new MultiPatchStation(u1, u2Proj));
+                    // Under Interior = Free, keep single-sided seams exact at u1 so 0.5*(U1+U2) never drifts on skewed ends.
+                    raw.Add(new MultiPatchStation(u1, interiorFlow == InteriorFlowMode.Free ? u1 : u2Proj));
                 }
             }
         }
@@ -960,7 +960,8 @@ public static class BlendSolveService
                 }
                 else
                 {
-                    raw.Add(new MultiPatchStation(u1Proj, u2));
+                    // Under Interior = Free, keep single-sided seams exact at u2 so 0.5*(U1+U2) never drifts on skewed ends.
+                    raw.Add(new MultiPatchStation(interiorFlow == InteriorFlowMode.Free ? u2 : u1Proj, u2));
                 }
             }
         }

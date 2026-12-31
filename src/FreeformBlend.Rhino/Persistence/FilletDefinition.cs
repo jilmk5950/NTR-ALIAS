@@ -36,6 +36,18 @@ public sealed class FilletDefinition
     /// </summary>
     public Guid OwnerObjectId { get; set; } = Guid.Empty;
 
+    /// <summary>Shared identifier binding all sibling single-face Brep objects in a Multiple Surfaces group.</summary>
+    public Guid GroupFeatureId { get; set; } = Guid.Empty;
+
+    /// <summary>0-based patch index of this object within its feature group.</summary>
+    public int MemberIndex { get; set; } = 0;
+
+    /// <summary>Ordered Rhino object IDs of all sibling Breps belonging to this feature group.</summary>
+    public List<Guid> MemberObjectIds { get; set; } = new();
+
+    /// <summary>Rhino document group index containing sibling Breps when count &gt; 1, or -1 if ungrouped.</summary>
+    public int RhinoGroupIndex { get; set; } = -1;
+
     /// <summary>Input face set 1 (Pink).</summary>
     public List<FilletFaceRef> Side1Faces { get; set; } = new();
 
@@ -131,6 +143,10 @@ public sealed class FilletDefinition
         var copy = new FilletDefinition
         {
             OwnerObjectId = OwnerObjectId,
+            GroupFeatureId = GroupFeatureId,
+            MemberIndex = MemberIndex,
+            MemberObjectIds = new List<Guid>(MemberObjectIds),
+            RhinoGroupIndex = RhinoGroupIndex,
             Side1Faces = new List<FilletFaceRef>(Side1Faces),
             Side2Faces = new List<FilletFaceRef>(Side2Faces),
             Parameters = Parameters with
@@ -168,6 +184,12 @@ public sealed class FilletDefinition
         var d = new ArchivableDictionary(HistoryVersion, DictionaryKey);
 
         d.Set("OwnerObjectId", OwnerObjectId);
+        d.Set("GroupFeatureId", GroupFeatureId);
+        d.Set("MemberIndex", MemberIndex);
+        d.Set("RhinoGroupIndex", RhinoGroupIndex);
+        d.Set("MemberCount", MemberObjectIds.Count);
+        for (int i = 0; i < MemberObjectIds.Count; i++)
+            d.Set($"Member_{i}", MemberObjectIds[i]);
         WriteFaces(d, "Side1Face", Side1Faces);
         WriteFaces(d, "Side2Face", Side2Faces);
 
@@ -255,9 +277,22 @@ public sealed class FilletDefinition
         double rStart = ClampFinite(d.GetDouble("RangeStart", 0.0), 0.0, 1.0 - 1e-4, 0.0);
         double rEnd = ClampFinite(d.GetDouble("RangeEnd", 1.0), rStart + 1e-4, 1.0, 1.0);
 
+        var memberIds = new List<Guid>();
+        int memberCount = d.GetInteger("MemberCount", 0);
+        for (int i = 0; i < memberCount; i++)
+        {
+            Guid mid = d.GetGuid($"Member_{i}", Guid.Empty);
+            if (mid != Guid.Empty)
+                memberIds.Add(mid);
+        }
+
         definition = new FilletDefinition
         {
             OwnerObjectId = d.GetGuid("OwnerObjectId", Guid.Empty),
+            GroupFeatureId = d.GetGuid("GroupFeatureId", Guid.Empty),
+            MemberIndex = System.Math.Max(0, d.GetInteger("MemberIndex", 0)),
+            MemberObjectIds = memberIds,
+            RhinoGroupIndex = d.GetInteger("RhinoGroupIndex", -1),
             Side1Faces = side1,
             Side2Faces = side2,
             TrimType = (FilletTrimType)System.Math.Clamp(d.GetInteger("TrimType", (int)FilletTrimType.Off), 0, 2),

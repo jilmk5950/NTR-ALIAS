@@ -167,16 +167,16 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
     private readonly DropDown _outputType = ControlWindowPrimitives.CreateCompactDropDown(
         "Single Surface", "Multiple Surfaces");
     private readonly CheckBox _bezierCheck = ControlWindowPrimitives.CreateCheckBox(
-        "Bezier Surfaces", "Split multi-span flanges into single-span Bezier patches");
+        "Bezier Surfaces", "Solve as strict 1x1 single-span C2 Bezier patches");
     private readonly Panel _bezierPanel = new();
 
     private readonly CheckBox _explicitControlCheck = ControlWindowPrimitives.CreateCheckBox(
-        "Explicit Control", "Specify exact U degree and maximum U spans");
+        "Explicit Control", "Specify exact U degree and U span count");
     private readonly Panel _explicitPanel = new();
     private readonly NumericStepper _uDegNum = ControlWindowPrimitives.CreateStepper(
         1, 9, 1, 0, 48, "U Degree along input chain (1..9)");
     private readonly NumericStepper _maxSpansNum = ControlWindowPrimitives.CreateStepper(
-        1, SingleSpanBlendSolver.MaxExplicitSpans, 1, 0, 48, "Maximum U spans along input chain");
+        1, SingleSpanBlendSolver.MaxExplicitSpans, 1, 0, 48, "Exact target U spans along input chain");
 
     private readonly CheckBox _showCvHullCheck = ControlWindowPrimitives.CreateCheckBox(
         "Show Control Polygon", "Display orange control hull and yellow CVs");
@@ -447,7 +447,7 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
                     new TableCell(ControlWindowPrimitives.MakeLeftLabel("U Deg", 38), false),
                     new TableCell(_uDegNum, false),
                     new TableCell(null, true),
-                    new TableCell(ControlWindowPrimitives.MakeLeftLabel("Max Spans", 58), false),
+                    new TableCell(ControlWindowPrimitives.MakeLeftLabel("U Spans", 52), false),
                     new TableCell(_maxSpansNum, false))
             }
         };
@@ -461,7 +461,7 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
             Items =
             {
                 ControlWindowPrimitives.MakeSectionHeader("Surface Structure"),
-                ControlWindowPrimitives.MakeLabeledRow("Surface Type", _outputType, 76),
+                ControlWindowPrimitives.MakeLabeledRow("Output Type", _outputType, 76),
                 _bezierPanel,
                 _explicitControlCheck,
                 _explicitPanel,
@@ -906,7 +906,7 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
             _bezierCheck.Checked = p.BezierSurfaces;
             _explicitControlCheck.Checked = p.ExplicitControl;
             _uDegNum.Value = p.EffectiveUDegree;
-            _maxSpansNum.Value = p.EffectiveMaxSpans;
+            _maxSpansNum.Value = p.EffectiveUSpans;
 
             _showCvHullCheck.Checked = _definition.ShowControlPolygon;
             _showPullVectorCheck.Checked = _definition.ShowPullVector;
@@ -1190,6 +1190,9 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
             varStations[idx] = varStations[idx] with { Length = baseLen, AngleDegrees = baseAng };
         }
 
+        var outputType = (BlendOutputType)System.Math.Clamp(_outputType.SelectedIndex, 0, 1);
+        bool isMultiple = outputType == BlendOutputType.MultipleSurfaces;
+
         updated.Parameters = updated.Parameters with
         {
             Type = chosenType,
@@ -1209,11 +1212,11 @@ public sealed class FreeformDraftDialog : AliasControlFormBase
             ModifyRange = _chainCount <= 1 && !_isClosedLoop && _modifyRangeCheck.Checked == true,
             RangeStart = System.Math.Clamp(_rangeStartNum.Value, 0.0, 0.98),
             RangeEnd = System.Math.Clamp(_rangeEndNum.Value, System.Math.Clamp(_rangeStartNum.Value, 0.0, 0.98) + 0.02, 1.0),
-            OutputType = (BlendOutputType)System.Math.Clamp(_outputType.SelectedIndex, 0, 1),
-            BezierSurfaces = _bezierCheck.Checked == true,
+            OutputType = outputType,
+            BezierSurfaces = isMultiple && _bezierCheck.Checked == true,
             ExplicitControl = _explicitControlCheck.Checked == true,
             UDegree = System.Math.Clamp((int)System.Math.Round(_uDegNum.Value), 1, 9),
-            MaxSpans = System.Math.Clamp((int)System.Math.Round(_maxSpansNum.Value), 1, SingleSpanBlendSolver.MaxExplicitSpans),
+            USpans = System.Math.Clamp((int)System.Math.Round(_maxSpansNum.Value), 1, SingleSpanBlendSolver.MaxExplicitSpans),
             CrownMode = (CrownMode)System.Math.Clamp(_crownMode.SelectedIndex, 0, 2),
             Crown = System.Math.Max(0.0, _crownNum.Value),
             FlipCrown = _flipCrownCheck.Checked == true,

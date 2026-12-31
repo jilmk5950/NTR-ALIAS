@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using FreeformBlend.Core.Math;
 using FreeformBlend.Core.Models;
+using FreeformBlend.Core.Solver;
 
 namespace FreeformBlend.Core.Draft;
 
@@ -202,6 +203,13 @@ public static class DraftSurfaceSolver
             topPos[i] = basePts[i] + dirsPos[i] * localLen;
         }
 
+        IReadOnlyList<double>? mandatoryBreaks =
+            allowBreakSplit &&
+            parameters.OutputType == BlendOutputType.MultipleSurfaces &&
+            subChain.SegmentBreakFractions is { Length: > 0 }
+                ? subChain.SegmentBreakFractions
+                : null;
+
         // Determine U-direction structure and fit base + offset rows.
         ResolveUStructureAndFit(
             subChain,
@@ -210,10 +218,12 @@ public static class DraftSurfaceSolver
             basePts,
             topPos,
             positionTolerance,
+            mandatoryBreaks,
             out int uDegree,
             out double[] uKnots,
             out Vec3[] rowBase,
-            out Vec3[] rowTopPos);
+            out Vec3[] rowTopPos,
+            out bool bakedMandatoryBreaks);
 
         // Opposite side for DoubleSided is algebraically collinear: C - L*d = 2*C - (C + L*d).
         Vec3[]? rowTopNeg = null;
@@ -282,15 +292,15 @@ public static class DraftSurfaceSolver
             if (parameters.OutputType == BlendOutputType.MultipleSurfaces)
             {
                 List<BSplineSurfaceData> splitPatches =
-                    allowBreakSplit && subChain.SegmentBreakFractions is { Length: > 0 }
+                    !bakedMandatoryBreaks && allowBreakSplit && subChain.SegmentBreakFractions is { Length: > 0 }
                         ? BSplineBasis.SplitSurfaceU(baseSurf, subChain.SegmentBreakFractions)
                         : new List<BSplineSurfaceData> { baseSurf };
 
-                if (parameters.BezierSurfaces)
+                if (RibbonStructureEngine.EffectiveBezierSurfaces(parameters.OutputType, parameters.BezierSurfaces))
                 {
                     finalPatches = new List<BSplineSurfaceData>();
                     foreach (var segSurf in splitPatches)
-                        finalPatches.AddRange(BSplineBasis.DecomposeSurfaceUToBezier(segSurf));
+                        finalPatches.AddRange(BSplineBasis.DecomposeSurfaceUVToBezier(segSurf));
                 }
                 else
                 {
@@ -328,28 +338,36 @@ public static class DraftSurfaceSolver
         Vec3[] basePts,
         Vec3[] topPos,
         double positionTolerance,
+        IReadOnlyList<double>? mandatoryBreaks,
         out int uDegree,
         out double[] uKnots,
         out Vec3[] rowBase,
-        out Vec3[] rowTopPos)
+        out Vec3[] rowTopPos,
+        out bool bakedMandatoryBreaks)
     {
+        bakedMandatoryBreaks = false;
         double targetTol = System.Math.Max(positionTolerance, 1e-4);
         bool isVariable = parameters.HasActiveVariableStations;
+        bool effectiveBezier = RibbonStructureEngine.EffectiveBezierSurfaces(parameters.OutputType, parameters.BezierSurfaces);
+        bool useClosedC2 = subChain.IsClosedLoop && subChain.IsC2ContinuousAtSeam;
 
         // Case A: Exact non-rational NURBS curve with full normalized knots (machine-zero G0 base lock).
+        // Under Auto + Bezier Surfaces, preserve exact single-span inputs directly; multi-span inputs fall through
+        // to Mode R5 native adaptive C2 Bezier solving so they are not over-shattered.
         if (!parameters.ExplicitControl &&
             subChain.ExactDraftCurve is { } exactDraft &&
             !exactDraft.IsPeriodicClosed &&
             exactDraft.Degree >= 1 &&
             exactDraft.ControlPoints.Length > exactDraft.Degree &&
-            exactDraft.Knots.Length == exactDraft.ControlPoints.Length + exactDraft.Degree + 1)
+            exactDraft.Knots.Length == exactDraft.ControlPoints.Length + exactDraft.Degree + 1 &&
+            (!effectiveBezier || (BSplineBasis.CountDistinctSpans(exactDraft.Knots, exactDraft.Degree) <= 1 && mandatoryBreaks is not { Count: > 0 })))
         {
             int candDeg = exactDraft.Degree;
             double[] candKnots = (double[])exactDraft.Knots.Clone();
             Vec3[] candBase = (Vec3[])exactDraft.ControlPoints.Clone();
             Vec3[] candTop = (candDeg == 1 && candBase.Length == 2)
                 ? new[] { topPos[0], topPos[^1] }
-                : BSplineBasis.FitCurvePinnedEnds(uParams, topPos, candDeg, candKnots);
+                : BSplineBasis.FitCurvePinnedEndsIrls(uParams, topPos, candDeg, candKnots);
 
             // When Variable Draft bends the top edge away from a low-degree base (e.g., straight line),
             // fall through to adaptive fitting so the variable top curve is captured accurately.
@@ -363,13 +381,12 @@ public static class DraftSurfaceSolver
             }
         }
 
-        bool useClosedC2 = subChain.IsClosedLoop && subChain.IsC2ContinuousAtSeam;
-
         // Case B: Legacy ExactBoundaryCurve (uniform knots).
         if (!parameters.ExplicitControl &&
             subChain.ExactCurve is { } exact &&
             exact.ControlPoints.Length > exact.Degree &&
-            exact.Degree >= 1)
+            exact.Degree >= 1 &&
+            (!effectiveBezier || (exact.Spans <= 1 && mandatoryBreaks is not { Count: > 0 })))
         {
             int candDeg = exact.Degree;
             int nCtrl = exact.ControlPoints.Length;
@@ -400,42 +417,99 @@ public static class DraftSurfaceSolver
             return System.Math.Max(bErr, tErr);
         }
 
+        RibbonCandidate<(double[] Knots, Vec3[] BaseRow, Vec3[] TopRow)> BuildDraftCandidate(int deg, double[] knots)
+        {
+            Vec3[] bRow = useClosedC2
+                ? FitRow(uParams, basePts, deg, knots, isClosedLoop: true)
+                : BSplineBasis.FitCurvePinnedEndsIrls(uParams, basePts, deg, knots);
+            Vec3[] tRow = useClosedC2
+                ? FitRow(uParams, topPos, deg, knots, isClosedLoop: true)
+                : BSplineBasis.FitCurvePinnedEndsIrls(uParams, topPos, deg, knots);
+
+            var cBase = new BSplineCurveData { Degree = deg, Knots = knots, ControlPoints = bRow };
+            var cTop = isVariable ? new BSplineCurveData { Degree = deg, Knots = knots, ControlPoints = tRow } : null;
+            var residuals = new double[nSamples];
+            double maxErr = 0.0;
+            for (int i = 0; i < nSamples; i++)
+            {
+                BSplineBasis.EvaluateCurve(cBase, uParams[i], out Vec3 pb, out _, out _, out _);
+                double err = Vec3.Distance(pb, basePts[i]);
+                if (cTop is not null)
+                {
+                    BSplineBasis.EvaluateCurve(cTop, uParams[i], out Vec3 pt, out _, out _, out _);
+                    err = System.Math.Max(err, Vec3.Distance(pt, topPos[i]));
+                }
+                if (err > maxErr) maxErr = err;
+                residuals[i] = err / targetTol;
+            }
+            var score = new RibbonPriorityScore(maxErr / targetTol, 0.0, 0.0, 0.0);
+            return new RibbonCandidate<(double[], Vec3[], Vec3[])>((knots, bRow, tRow), score, uParams, residuals);
+        }
+
         if (parameters.ExplicitControl)
         {
-            uDegree = System.Math.Min(parameters.EffectiveUDegree, System.Math.Max(1, nSamples - 1));
+            int explicitDeg = System.Math.Min(parameters.EffectiveUDegree, System.Math.Max(1, nSamples - 1));
+            uDegree = explicitDeg;
             // Guarantee an overdetermined linear system (nCtrl < nSamples) so low-sample inputs can never explode.
-            int maxSafeSpans = System.Math.Max(1, nSamples - uDegree - 2);
-            int maxSpans = System.Math.Min(parameters.EffectiveMaxSpans, maxSafeSpans);
-            int startSpans = (useClosedC2 && uDegree >= 2)
-                ? System.Math.Min(maxSpans, System.Math.Max(1, 6 - uDegree))
+            int maxSafeSpans = System.Math.Max(1, nSamples - explicitDeg - 2);
+            int minSpans = (useClosedC2 && explicitDeg >= 2)
+                ? System.Math.Min(maxSafeSpans, System.Math.Max(1, 6 - explicitDeg))
                 : 1;
+            int targetSpans = System.Math.Clamp(parameters.EffectiveUSpans, minSpans, maxSafeSpans);
 
-            // Treat MaxSpans as a true upper bound (Alias "Max. Spans" semantics): stop at the fewest spans meeting tolerance.
-            uKnots = BSplineBasis.CreateClampedUniformKnots(uDegree, startSpans);
-            rowBase = FitRow(uParams, basePts, uDegree, uKnots, useClosedC2);
-            rowTopPos = FitRow(uParams, topPos, uDegree, uKnots, useClosedC2);
-            double bestExplicitErr = EvalCombinedErr(uDegree, uKnots, rowBase, rowTopPos);
-
-            for (int spans = startSpans + 1; spans <= maxSpans && bestExplicitErr > targetTol; spans++)
+            if (effectiveBezier && (targetSpans > 1 || mandatoryBreaks is { Count: > 0 }) && explicitDeg >= 4)
             {
-                double[] trialKnots = BSplineBasis.CreateClampedUniformKnots(uDegree, spans);
-                Vec3[] trialBase = FitRow(uParams, basePts, uDegree, trialKnots, useClosedC2);
-                Vec3[] trialTop = FitRow(uParams, topPos, uDegree, trialKnots, useClosedC2);
-                double trialErr = EvalCombinedErr(uDegree, trialKnots, trialBase, trialTop);
-                if (trialErr < bestExplicitErr)
-                {
-                    uKnots = trialKnots;
-                    rowBase = trialBase;
-                    rowTopPos = trialTop;
-                    bestExplicitErr = trialErr;
-                }
+                // Mode R6: Fixed-span C2 Bezier with adaptive break rebalancing + IRLS minimax row fitting.
+                int maxCtrl = System.Math.Max(explicitDeg + targetSpans, (nSamples * 3) / 4);
+                double[] curvWeights = RibbonStructureEngine.ComputeBoundaryCurvatureWeights(subChain.Samples);
+                var solved = RibbonStructureEngine.SolveExplicitOptimizedC2Bezier(
+                    uDegree: explicitDeg,
+                    targetPatches: targetSpans,
+                    maxControlPoints: maxCtrl,
+                    solveWithKnots: knots => BuildDraftCandidate(explicitDeg, knots),
+                    sampleUForSeeding: uParams,
+                    curvatureWeightsForSeeding: curvWeights,
+                    maxRebalanceIterations: 5,
+                    mandatoryBreaks: mandatoryBreaks);
+                uKnots = solved.Knots;
+                rowBase = solved.BaseRow;
+                rowTopPos = solved.TopRow;
+                bakedMandatoryBreaks = true;
+                return;
             }
+
+            // Mode R2 / R4: Exact target (uDegree, targetSpans) on clamped uniform knots.
+            uKnots = BSplineBasis.CreateClampedUniformKnots(explicitDeg, targetSpans);
+            rowBase = useClosedC2
+                ? FitRow(uParams, basePts, explicitDeg, uKnots, isClosedLoop: true)
+                : BSplineBasis.FitCurvePinnedEndsIrls(uParams, basePts, explicitDeg, uKnots);
+            rowTopPos = useClosedC2
+                ? FitRow(uParams, topPos, explicitDeg, uKnots, isClosedLoop: true)
+                : BSplineBasis.FitCurvePinnedEndsIrls(uParams, topPos, explicitDeg, uKnots);
             return;
         }
 
-        // Case C: Adaptive tolerance-driven non-rational fitting (rational circles/arcs, closed loops,
-        // variable multi-station drafts, or multi-segment G1 chains merged into Single Surface).
-        // For open rational arcs, prefer single-span cubic or quintic Bezier before introducing interior knots.
+        // Mode R5: Auto + Multiple Surfaces + Bezier Surfaces (open & closed) -> native adaptive C2 Bezier minimal-patch solve.
+        if (effectiveBezier)
+        {
+            int bezDeg = System.Math.Min(5, System.Math.Max(1, nSamples - 1));
+            int maxCtrl = System.Math.Max(bezDeg + 2, (nSamples * 3) / 4);
+            var solved = RibbonStructureEngine.SolveAutoAdaptiveC2Bezier(
+                uDegree: bezDeg,
+                maxPatches: SingleSpanBlendSolver.MaxExplicitSpans,
+                maxControlPoints: maxCtrl,
+                solveNominalWithKnots: knots => BuildDraftCandidate(bezDeg, knots),
+                mandatoryBreaks: mandatoryBreaks,
+                minPatches: useClosedC2 ? 2 : 1);
+            uDegree = bezDeg;
+            uKnots = solved.Knots;
+            rowBase = solved.BaseRow;
+            rowTopPos = solved.TopRow;
+            bakedMandatoryBreaks = true;
+            return;
+        }
+
+        // Case C (Mode R1 / R3): Adaptive tolerance-driven non-rational fitting.
         if (!subChain.IsClosedLoop && nSamples >= 12)
         {
             foreach (int singleDeg in new[] { 3, 5 })
@@ -443,8 +517,8 @@ public static class DraftSurfaceSolver
                 if (singleDeg >= nSamples - 1)
                     continue;
                 double[] singleKnots = BSplineBasis.CreateClampedUniformKnots(singleDeg, 1);
-                Vec3[] singleBase = FitRow(uParams, basePts, singleDeg, singleKnots, isClosedLoop: false);
-                Vec3[] singleTop = FitRow(uParams, topPos, singleDeg, singleKnots, isClosedLoop: false);
+                Vec3[] singleBase = BSplineBasis.FitCurvePinnedEndsIrls(uParams, basePts, singleDeg, singleKnots);
+                Vec3[] singleTop = BSplineBasis.FitCurvePinnedEndsIrls(uParams, topPos, singleDeg, singleKnots);
                 if (EvalCombinedErr(singleDeg, singleKnots, singleBase, singleTop) <= targetTol)
                 {
                     uDegree = singleDeg;
@@ -456,37 +530,34 @@ public static class DraftSurfaceSolver
             }
         }
 
-        uDegree = System.Math.Min(3, System.Math.Max(1, nSamples - 1));
-        int maxWellConditionedSpans = System.Math.Clamp((nSamples - uDegree - 1) / 2, 1, 48);
-        int[] candidates = subChain.IsClosedLoop
-            ? new[] { 8, 12, 16, 24, 32 }
-            : new[] { 4, 8, 12, 16, 24, 32 };
+        int autoDeg = System.Math.Min(3, System.Math.Max(1, nSamples - 1));
+        int maxWellConditionedSpans = System.Math.Clamp((nSamples - autoDeg - 1) / 2, 1, 32);
+        int minAutoSpans = subChain.IsClosedLoop
+            ? System.Math.Min(8, maxWellConditionedSpans)
+            : System.Math.Min(4, maxWellConditionedSpans);
 
-        uKnots = BSplineBasis.CreateClampedUniformKnots(uDegree, System.Math.Min(candidates[0], maxWellConditionedSpans));
-        rowBase = FitRow(uParams, basePts, uDegree, uKnots, useClosedC2);
-        rowTopPos = FitRow(uParams, topPos, uDegree, uKnots, useClosedC2);
-        double bestErr = EvalCombinedErr(uDegree, uKnots, rowBase, rowTopPos);
-
-        for (int c = 1; c < candidates.Length && bestErr > targetTol; c++)
-        {
-            int spans = System.Math.Min(candidates[c], maxWellConditionedSpans);
-            if (useClosedC2 && uDegree >= 2 && uDegree + spans < 6)
-                spans = System.Math.Max(spans, 6 - uDegree);
-
-            double[] trialKnots = BSplineBasis.CreateClampedUniformKnots(uDegree, spans);
-            Vec3[] trialBase = FitRow(uParams, basePts, uDegree, trialKnots, useClosedC2);
-            Vec3[] trialTop = FitRow(uParams, topPos, uDegree, trialKnots, useClosedC2);
-            double trialErr = EvalCombinedErr(uDegree, trialKnots, trialBase, trialTop);
-            if (trialErr < bestErr)
+        var uniformSolved = RibbonStructureEngine.SolveAutoUniformUSpans(
+            baseUDegree: autoDeg,
+            multiUDegree: autoDeg,
+            minUSpans: minAutoSpans,
+            maxUSpans: maxWellConditionedSpans,
+            hintSpan: null,
+            solveNominal: (deg, spans) =>
             {
-                uKnots = trialKnots;
-                rowBase = trialBase;
-                rowTopPos = trialTop;
-                bestErr = trialErr;
-            }
-            if (spans >= maxWellConditionedSpans)
-                break;
-        }
+                int safeSpans = spans;
+                if (useClosedC2 && deg >= 2 && deg + safeSpans < 6)
+                    safeSpans = System.Math.Max(safeSpans, 6 - deg);
+                double[] trialKnots = BSplineBasis.CreateClampedUniformKnots(deg, safeSpans);
+                Vec3[] trialBase = FitRow(uParams, basePts, deg, trialKnots, useClosedC2);
+                Vec3[] trialTop = FitRow(uParams, topPos, deg, trialKnots, useClosedC2);
+                double err = EvalCombinedErr(deg, trialKnots, trialBase, trialTop);
+                return ((trialKnots, trialBase, trialTop), new RibbonPriorityScore(err / targetTol, 0.0, 0.0, 0.0));
+            });
+
+        uDegree = autoDeg;
+        uKnots = uniformSolved.trialKnots;
+        rowBase = uniformSolved.trialBase;
+        rowTopPos = uniformSolved.trialTop;
     }
 
     private static double MeasureCurveError(

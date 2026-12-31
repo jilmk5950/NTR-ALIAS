@@ -61,7 +61,22 @@ public sealed record DraftParameters
     public bool BezierSurfaces { get; init; } = false;
     public bool ExplicitControl { get; init; } = false;
     public int UDegree { get; init; } = 3;
-    public int MaxSpans { get; init; } = 8;
+
+    private readonly int _uSpans = 1;
+
+    /// <summary>Exact target U span count when <see cref="ExplicitControl"/> is enabled.</summary>
+    public int USpans
+    {
+        get => _uSpans;
+        init => _uSpans = value;
+    }
+
+    /// <summary>Backward-compatible alias for <see cref="USpans"/>.</summary>
+    public int MaxSpans
+    {
+        get => _uSpans;
+        init => _uSpans = value;
+    }
 
     // Crown controls (Phase 2 S1, matching Alias 2026 Multi-Surface Draft)
     public CrownMode CrownMode { get; init; } = CrownMode.Off;
@@ -160,8 +175,11 @@ public sealed record DraftParameters
     /// <summary>Returns the sanitized U degree clamped to [1, 9].</summary>
     public int EffectiveUDegree => System.Math.Clamp(UDegree, 1, 9);
 
-    /// <summary>Returns the sanitized maximum U spans clamped to [1, MaxExplicitSpans].</summary>
-    public int EffectiveMaxSpans => System.Math.Clamp(MaxSpans, 1, SingleSpanBlendSolver.MaxExplicitSpans);
+    /// <summary>Returns the sanitized exact target U spans clamped to [1, MaxExplicitSpans].</summary>
+    public int EffectiveUSpans => System.Math.Clamp(_uSpans, 1, SingleSpanBlendSolver.MaxExplicitSpans);
+
+    /// <summary>Backward-compatible alias for <see cref="EffectiveUSpans"/>.</summary>
+    public int EffectiveMaxSpans => EffectiveUSpans;
 }
 
 /// <summary>

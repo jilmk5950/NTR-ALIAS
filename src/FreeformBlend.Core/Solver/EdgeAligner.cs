@@ -206,6 +206,105 @@ public static class EdgeAligner
     }
 
     /// <summary>
+    /// Resolves an end-cap plane normal for planar Flow Control modes so G2/G3 CVs stay strictly coplanar
+    /// with the parent boundary plane rather than bowing inward/outward along the surface normal:
+    /// - <see cref="EdgeAlignMode.ConnectEnds"/>: canonical Connect plane containing both endpoints and mean normal.
+    /// - <see cref="EdgeAlignMode.Edge"/>: common plane containing both endpoints and adjacent parent outer-edge tangents
+    ///   (active whenever the parent outer edges are coplanar within ~5 deg; gracefully returns false on skew edges).
+    /// - <see cref="EdgeAlignMode.ProjectX"/> / <c>Y</c> / <c>Z</c> / <c>ProjectVector</c>: exact projection plane normal.
+    /// </summary>
+    public static bool TryResolveEndPlaneNormal(
+        EdgeAlignMode mode,
+        EdgeSample sampleA,
+        EdgeSample sampleB,
+        Vec3? adjacentTangentA,
+        Vec3? adjacentTangentB,
+        Vec3 customPlaneNormal,
+        out Vec3 planeNormal)
+    {
+        planeNormal = default;
+        switch (mode)
+        {
+            case EdgeAlignMode.ConnectEnds:
+                return TryComputeConnectPlaneNormal(sampleA, sampleB, out planeNormal);
+
+            case EdgeAlignMode.Edge:
+            {
+                Vec3 chord = sampleB.Position - sampleA.Position;
+                if (!chord.TryUnitize(out var cHat))
+                    return false;
+
+                Vec3 dA = default;
+                Vec3 dB = default;
+                bool hasA = adjacentTangentA.HasValue && adjacentTangentA.Value.TryUnitize(out dA);
+                bool hasB = adjacentTangentB.HasValue && adjacentTangentB.Value.TryUnitize(out dB);
+                if (!hasA && !hasB)
+                    return false;
+
+                if (hasA && hasB)
+                {
+                    Vec3 crossA = Vec3.Cross(cHat, dA);
+                    Vec3 crossB = Vec3.Cross(cHat, dB);
+                    double lenA = crossA.Length;
+                    double lenB = crossB.Length;
+                    if (lenA <= 0.08 && lenB <= 0.08)
+                        return false;
+
+                    Vec3 nCand = lenA >= lenB ? (crossA / lenA) : (crossB / lenB);
+                    // Require both parent outer-edge tangents to lie in the same plane within ~5 deg
+                    // so skew non-coplanar outer edges keep their natural 3D surface-normal curvature lift.
+                    if (System.Math.Abs(Vec3.Dot(nCand, dA)) > 0.09 ||
+                        System.Math.Abs(Vec3.Dot(nCand, dB)) > 0.09)
+                    {
+                        return false;
+                    }
+
+                    // Average consistently oriented plane normals for exact A/B symmetry.
+                    if (lenA > 0.08 && lenB > 0.08)
+                    {
+                        Vec3 uA = crossA / lenA;
+                        Vec3 uB = crossB / lenB;
+                        if (Vec3.Dot(uA, uB) < 0.0) uB = -uB;
+                        if ((uA + uB).TryUnitize(out var avgN))
+                            nCand = avgN;
+                    }
+
+                    planeNormal = nCand;
+                    return true;
+                }
+
+                // Single-sided surface (e.g. AcceleratedSurface or Surface-to-Curve Blend):
+                // align G2/G3 CVs inside the plane spanned by the endpoint chord and the parent outer edge.
+                Vec3 dOnly = hasA ? dA : dB;
+                Vec3 crossOnly = Vec3.Cross(cHat, dOnly);
+                if (crossOnly.Length <= 0.08)
+                    return false;
+
+                planeNormal = crossOnly.UnitizeOrDefault(Vec3.ZAxis);
+                return true;
+            }
+
+            case EdgeAlignMode.ProjectX:
+                planeNormal = Vec3.XAxis;
+                return true;
+
+            case EdgeAlignMode.ProjectY:
+                planeNormal = Vec3.YAxis;
+                return true;
+
+            case EdgeAlignMode.ProjectZ:
+                planeNormal = Vec3.ZAxis;
+                return true;
+
+            case EdgeAlignMode.ProjectVector:
+                return customPlaneNormal.TryUnitize(out planeNormal);
+
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>
     /// Computes an in-plane curvature lift vector per unit parent-surface normal height for planar Connect ends:
     /// lies strictly inside the plane defined by <paramref name="planeNormal"/>, is orthogonal to
     /// <paramref name="departureDir"/>, and satisfies <c>Dot(lift, surfaceNormal) == 1</c> so G2/G3 normal
@@ -308,9 +407,9 @@ public static class EdgeAligner
         double cosT = Vec3.Dot(unitProj, sample.CrossTangent);
         double sinT = Vec3.Dot(unitProj, sample.EdgeTangent);
 
-        // Reject nearly-collinear adjacent boundary edges (< 25 deg crossing angle) in Edge Align mode,
-        // falling back cleanly to Default (Iso or natural chord) instead of shooting CVs sideways at +/-75 deg.
-        if (mode == EdgeAlignMode.Edge && cosT < 0.42261826174069944)
+        // Reject nearly-collinear adjacent boundary edges (< 15 deg crossing angle, matching MaxTiltRadians = 75 deg)
+        // in Edge Align mode, falling back cleanly to Default (Iso or natural chord) instead of shooting CVs sideways.
+        if (mode == EdgeAlignMode.Edge && cosT < 0.25881904510252074)
             return allowIsoFlow ? ComputeIsoTiltAngle(sample) : ComputeChordTiltAngle(sample, oppositeSample);
 
         double angle = System.Math.Atan2(sinT, cosT);

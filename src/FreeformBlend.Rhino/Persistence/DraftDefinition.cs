@@ -166,7 +166,8 @@ public sealed class DraftDefinition
         d.Set("BezierSurfaces", p.BezierSurfaces);
         d.Set("ExplicitControl", p.ExplicitControl);
         d.Set("UDegree", p.UDegree);
-        d.Set("MaxSpans", p.MaxSpans);
+        d.Set("USpans", p.USpans);
+        d.Set("MaxSpans", p.USpans);
 
         d.Set("CrownMode", (int)p.CrownMode);
         d.Set("Crown", p.Crown);
@@ -301,7 +302,7 @@ public sealed class DraftDefinition
             BezierSurfaces = d.GetBool("BezierSurfaces", false),
             ExplicitControl = d.GetBool("ExplicitControl", false),
             UDegree = d.GetInteger("UDegree", 3),
-            MaxSpans = d.GetInteger("MaxSpans", 8),
+            USpans = d.ContainsKey("USpans") ? d.GetInteger("USpans", 1) : d.GetInteger("MaxSpans", 1),
             CrownMode = crownMode,
             Crown = System.Math.Clamp(d.GetDouble("Crown", 0.05), 0.0, maxCrown),
             FlipCrown = d.GetBool("FlipCrown", false),

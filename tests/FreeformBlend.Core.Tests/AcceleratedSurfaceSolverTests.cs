@@ -457,10 +457,26 @@ public sealed class AcceleratedSurfaceSolverTests
         Assert.True(multi.WorstContinuityMetrics.MaxTangentAngleDeg < 0.05);
         Assert.True(multi.WorstContinuityMetrics.MaxCurvatureAliasError < 0.01);
 
-        // 3. BezierSurfaces decomposes multi-span U into single-span Bezier patches.
+        // 3. Single Surface hard invariant: BezierSurfaces is ignored when OutputType == SingleSurface.
+        var singleIgnoredBezier = AcceleratedSurfaceSolver.Solve(cylinder, new AcceleratedSurfaceParameters
+        {
+            Continuity = ContinuityOrder.G2,
+            OutputType = BlendOutputType.SingleSurface,
+            ExplicitControl = true,
+            UDegree = 3,
+            USpans = 4,
+            VDegree = 3,
+            VSpans = 2,
+            BezierSurfaces = true,
+            NormalDistance = 5.0
+        });
+        Assert.Single(singleIgnoredBezier.Patches);
+
+        // 4. MultipleSurfaces + BezierSurfaces decomposes BOTH U and V into strict 1x1 Bezier patches (4 x 2 = 8).
         var bezier = AcceleratedSurfaceSolver.Solve(cylinder, new AcceleratedSurfaceParameters
         {
             Continuity = ContinuityOrder.G2,
+            OutputType = BlendOutputType.MultipleSurfaces,
             ExplicitControl = true,
             UDegree = 3,
             USpans = 4,
@@ -470,12 +486,14 @@ public sealed class AcceleratedSurfaceSolverTests
             NormalDistance = 5.0
         });
 
-        Assert.Equal(4, bezier.Patches.Count);
+        Assert.Equal(8, bezier.Patches.Count);
         Assert.All(bezier.Patches, p =>
         {
             Assert.Null(p.Surface.Weights);
             Assert.Equal(1, p.Surface.USpans);
+            Assert.Equal(1, p.Surface.VSpans);
             Assert.Equal(3, p.Surface.UDegree);
+            Assert.Equal(3, p.Surface.VDegree);
         });
     }
 

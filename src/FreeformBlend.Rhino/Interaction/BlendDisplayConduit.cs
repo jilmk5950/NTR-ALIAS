@@ -97,6 +97,7 @@ public sealed class BlendDisplayConduit : DisplayConduit, IDisposable
     public bool IsDraggingWireframe { get; set; }
     public double ModelAbsoluteTolerance { get; set; } = 0.001;
     public Guid HiddenOriginalBlendId { get; set; } = Guid.Empty;
+    public HashSet<Guid> HiddenOriginalBlendIds { get; } = new();
     public HashSet<Guid> HiddenTrimParentIds { get; } = new();
     public BlendHandleId HoveredHandle { get; set; } = BlendHandleId.None;
     public BlendHandleId ActiveHandle { get; set; } = BlendHandleId.None;
@@ -606,6 +607,7 @@ public sealed class BlendDisplayConduit : DisplayConduit, IDisposable
             return;
         Guid id = e.RhinoObject.Id;
         if ((HiddenOriginalBlendId != Guid.Empty && id == HiddenOriginalBlendId) ||
+            HiddenOriginalBlendIds.Contains(id) ||
             HiddenTrimParentIds.Contains(id))
         {
             e.CullObject = true;
@@ -618,7 +620,12 @@ public sealed class BlendDisplayConduit : DisplayConduit, IDisposable
         if (Output is null)
             return;
 
-        var bbox = Output.Brep.GetBoundingBox(false);
+        var bbox = BoundingBox.Empty;
+        foreach (var b in Output.Breps)
+        {
+            if (b is not null)
+                bbox.Union(b.GetBoundingBox(false));
+        }
         foreach (BlendHandleId id in AllHandleIds)
         {
             if (id == BlendHandleId.None) continue;
@@ -744,12 +751,18 @@ public sealed class BlendDisplayConduit : DisplayConduit, IDisposable
         {
             // During WireframeOnDrag, draw crisp live wireframe while skipping heavy Rhino analysis-mesh rebuilds.
             if (IsDraggingWireframe)
-                e.Display.DrawBrepWires(Output.Brep, Color.FromArgb(40, 175, 255), 1);
+            {
+                foreach (var b in Output.Breps)
+                    e.Display.DrawBrepWires(b, Color.FromArgb(40, 175, 255), 1);
+            }
         }
         else
         {
-            e.Display.DrawBrepShaded(Output.Brep, _previewMaterial);
-            e.Display.DrawBrepWires(Output.Brep, Color.FromArgb(20, 120, 200), 1);
+            foreach (var b in Output.Breps)
+            {
+                e.Display.DrawBrepShaded(b, _previewMaterial);
+                e.Display.DrawBrepWires(b, Color.FromArgb(20, 120, 200), 1);
+            }
         }
 
         // Highlight Side 1 (Pink) and Side 2 (Yellow) parent edges & active contact rails matching FilletDisplayConduit.

@@ -2818,8 +2818,9 @@ public static class RhinoEdgeSampler
         if (!pt.IsValid || !crossTan.Unitize() || !normal.Unitize())
             return null;
 
-        // Require crossing angle >= 25 deg against the COS edge direction (cos >= sin(25 deg) = 0.4226).
-        const double minCrossCos = 0.42261826174069944;
+        // Require crossing angle >= 15 deg against the COS edge direction (cos >= sin(15 deg) = 0.2588),
+        // matching EdgeAligner.MaxTiltRadians = 75 deg.
+        const double minCrossCos = 0.25881904510252074;
         double snapTol = System.Math.Clamp(totalLength * 0.005, 2e-3, 0.05);
         double vertexTieTol = System.Math.Max(1e-3, snapTol * 0.1);
 

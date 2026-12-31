@@ -1589,13 +1589,14 @@ public sealed class FilletSolverTests
             ExplicitControl = false
         }, mergedStations: merged, perPatchInputs: perPatch);
         Assert.NotNull(multiExplicitRes.PatchSurfaces);
-        Assert.Equal(2, multiExplicitRes.PatchSurfaces!.Count);
+        // 2 U-segments x 3 V-spans (triple-knot G2 arc layout) = 6 strict 1x1 Bezier patches (Q5).
+        Assert.Equal(6, multiExplicitRes.PatchSurfaces!.Count);
         foreach (var p in multiExplicitRes.PatchSurfaces)
         {
             Assert.False(p.IsRational);
             Assert.Equal(1, p.USpans);
             Assert.Equal(5, p.VDegree);
-            Assert.Equal(3, p.VSpans);
+            Assert.Equal(1, p.VSpans);
         }
         Assert.NotNull(multiExplicitRes.InterPatchMetrics);
         Assert.True(multiExplicitRes.InterPatchMetrics!.MaxPositionError < 1e-6);
@@ -2158,6 +2159,7 @@ public sealed class FilletSolverTests
             var bezRes = FilletSectionSolver.Solve(stations, new FilletParameters
             {
                 SectionType = sectionType,
+                OutputType = BlendOutputType.MultipleSurfaces,
                 ExplicitControl = true,
                 UDegree = deg,
                 USpans = 6,
@@ -2167,7 +2169,11 @@ public sealed class FilletSolverTests
             }, positionTolerance: 0.001);
 
             Assert.Equal(6, bezRes.PatchSurfaces!.Count);
-            Assert.All(bezRes.PatchSurfaces, p => Assert.Equal(1, p.USpans));
+            Assert.All(bezRes.PatchSurfaces, p =>
+            {
+                Assert.Equal(1, p.USpans);
+                Assert.Equal(1, p.VSpans);
+            });
             double g0 = System.Math.Max(bezRes.Side1Metrics.MaxPositionError, bezRes.Side2Metrics.MaxPositionError);
             Assert.True(g0 <= 0.0005, $"{sectionType} Bez U({deg}/6sp) G0={g0:F6}");
             Assert.True(g0 <= prevBezG0 + 1e-4, $"{sectionType} Bez U({deg}/6sp) degraded: {g0:F6} > {prevBezG0:F6}");
@@ -2491,14 +2497,28 @@ public sealed class FilletSolverTests
                 Side2Sample: s2));
         }
 
-        // Auto mode (SingleSurface requested, ExplicitControl = false): should automatically refine into minimal patches.
-        var autoRes = FilletSectionSolver.Solve(
+        // Single Surface hard invariant (Q3): SingleSurface + Auto must NEVER split into multiple patches.
+        var singleAutoRes = FilletSectionSolver.Solve(
             stations,
             new FilletParameters
             {
                 SectionType = FilletSectionType.G2Curvature,
                 Size = radius,
                 OutputType = BlendOutputType.SingleSurface,
+                ExplicitControl = false
+            },
+            positionTolerance: 0.001);
+        Assert.Single(singleAutoRes.PatchSurfaces!);
+
+        // Mode R3 (MultipleSurfaces + Bezier OFF + Auto): should automatically refine into minimal patches.
+        var autoRes = FilletSectionSolver.Solve(
+            stations,
+            new FilletParameters
+            {
+                SectionType = FilletSectionType.G2Curvature,
+                Size = radius,
+                OutputType = BlendOutputType.MultipleSurfaces,
+                BezierSurfaces = false,
                 ExplicitControl = false
             },
             positionTolerance: 0.001);

@@ -54,7 +54,8 @@ public sealed class BlendEditSession : IInteractiveToolSession, IDisposable
 
     private BlendDefinition _definition;
     private RhinoBlendOutput? _currentOutput;
-    private Guid _livePreviewId;
+    private readonly List<Guid> _existingMemberIds = new();
+    private readonly MultiLivePreviewHelper _previewHelper = new();
     private bool _isMutatingLiveObject;
     private bool _isCommitting;
     private bool _pendingDeleteCheck;
@@ -67,7 +68,12 @@ public sealed class BlendEditSession : IInteractiveToolSession, IDisposable
         ? s._existingBlendId
         : Guid.Empty;
 
-    internal static bool IsMutatingLiveObject => _activeSession is { _closed: false, _isMutatingLiveObject: true };
+    public static Guid ActiveEditedBlendGroupId => _activeSession is { _closed: false, _isCommitting: false } s
+        ? s._definition.GroupFeatureId
+        : Guid.Empty;
+
+    internal static bool IsMutatingLiveObject => _activeSession is { _closed: false } s
+        && (s._isMutatingLiveObject || s._previewHelper.IsMutating);
 
     internal static bool WasJustConfirmedByViewportKey()
     {
@@ -91,6 +97,7 @@ public sealed class BlendEditSession : IInteractiveToolSession, IDisposable
 
         if (existingBlendId != Guid.Empty)
         {
+            _existingMemberIds.AddRange(GroupedBrepCommitHelper.CollectLiveMemberIds(doc, existingBlendId, _initialDefinition.MemberObjectIds));
             _activePreTrimParents = BlendDefinition.BuildValidatedPreTrimOverrides(doc, _initialDefinition, logDiagnostics: true);
             _definition.TrimSide1 = _initialDefinition.Side1PreTrim is { ParentObjectId: var p1 } && _activePreTrimParents.ContainsKey(p1);
             _definition.TrimSide2 = _initialDefinition.Side2PreTrim is { ParentObjectId: var p2 } && _activePreTrimParents.ContainsKey(p2);
@@ -150,7 +157,7 @@ public sealed class BlendEditSession : IInteractiveToolSession, IDisposable
     public static void CloseActiveSession() => _activeSession?.CancelAndClose();
 
     uint IInteractiveToolSession.DocumentRuntimeSerialNumber => _doc.RuntimeSerialNumber;
-    bool IInteractiveToolSession.IsMutatingLiveObject => !_closed && _isMutatingLiveObject;
+    bool IInteractiveToolSession.IsMutatingLiveObject => !_closed && (_isMutatingLiveObject || _previewHelper.IsMutating);
     Guid IInteractiveToolSession.ActiveEditedObjectId => !_closed && !_isCommitting ? _existingBlendId : Guid.Empty;
     void IInteractiveToolSession.CancelAndClose() => CancelAndClose();
     void IInteractiveToolSession.NotifyParentsChanged(uint docSerial, IReadOnlyCollection<Guid> changedIds) =>
@@ -206,6 +213,9 @@ public sealed class BlendEditSession : IInteractiveToolSession, IDisposable
         // instead of mutating it in doc.Objects — this keeps its Rhino RuntimeSerialNumber and entire
         // Ctrl+Z Undo chain 100% intact until CommitAndClose() runs inside a real Undo record!
         _conduit.HiddenOriginalBlendId = _existingBlendId;
+        _conduit.HiddenOriginalBlendIds.Clear();
+        foreach (Guid mid in _existingMemberIds)
+            _conduit.HiddenOriginalBlendIds.Add(mid);
 
         _conduit.Enabled = true;
         _mouseCallback.Enabled = true;
@@ -512,7 +522,7 @@ public sealed class BlendEditSession : IInteractiveToolSession, IDisposable
 
     private void OnDeleteRhinoObject(object? sender, RhinoObjectEventArgs e)
     {
-        if (_closed || _isMutatingLiveObject || _isCommitting ||
+        if (_closed || _isMutatingLiveObject || _previewHelper.IsMutating || _isCommitting ||
             e.TheObject?.Document?.RuntimeSerialNumber != _doc.RuntimeSerialNumber)
             return;
 
@@ -520,8 +530,9 @@ public sealed class BlendEditSession : IInteractiveToolSession, IDisposable
         // before adding its replacement! Never close UI or mutate doc.Objects synchronously inside this
         // callback; defer the existence check to RhinoApp.Idle so real Deletes are cleanly distinguished
         // from Replace operations (e.g. moving/editing parent surfaces).
-        bool relevant = (_livePreviewId != Guid.Empty && e.ObjectId == _livePreviewId)
+        bool relevant = _previewHelper.LivePreviewIds.Contains(e.ObjectId)
             || (_existingBlendId != Guid.Empty && e.ObjectId == _existingBlendId)
+            || _existingMemberIds.Contains(e.ObjectId)
             || _definition.ReferencesObject(e.ObjectId);
         if (!relevant)
             return;
@@ -538,15 +549,18 @@ public sealed class BlendEditSession : IInteractiveToolSession, IDisposable
         RhinoApp.Idle -= OnDeferredDeleteCheck;
         _pendingDeleteCheck = false;
 
-        if (_closed || _isMutatingLiveObject || _isCommitting)
+        if (_closed || _isMutatingLiveObject || _previewHelper.IsMutating || _isCommitting)
             return;
 
-        if (_livePreviewId != Guid.Empty && _doc.Objects.FindId(_livePreviewId) is null)
+        foreach (Guid pid in _previewHelper.LivePreviewIds)
         {
-            _livePreviewId = Guid.Empty;
-            RhinoApp.WriteLine("FreeformBlend: Active blend preview was deleted; editing session closed.");
-            CancelAndClose();
-            return;
+            if (pid != Guid.Empty && _doc.Objects.FindId(pid) is null)
+            {
+                _previewHelper.ClearTrackedIds();
+                RhinoApp.WriteLine("FreeformBlend: Active blend preview was deleted; editing session closed.");
+                CancelAndClose();
+                return;
+            }
         }
 
         if (_existingBlendId != Guid.Empty && _doc.Objects.FindId(_existingBlendId) is null)
@@ -827,7 +841,7 @@ public sealed class BlendEditSession : IInteractiveToolSession, IDisposable
             _currentOutput = output;
             if (syncLiveDocument)
             {
-                bool liveSynced = SyncLiveDocumentObject(output.Brep);
+                bool liveSynced = SyncLiveDocumentObjects(output.Breps);
                 _conduit.HasLiveDocumentObject = liveSynced;
             }
             _conduit.Definition = _definition;
@@ -880,11 +894,13 @@ public sealed class BlendEditSession : IInteractiveToolSession, IDisposable
             _pendingDeleteCheck = false;
         }
 
-        // Capture active visual analysis modes (Zebra, EMap, CurvatureAnalysis) from the live preview object
-        // before removing it silently (without Purge, so Rhino's Undo stack is never corrupted).
-        var preservedModes = CaptureActiveAnalysisModes(_livePreviewId);
-        RemoveTemporaryLivePreview();
+        // Capture active visual analysis modes (Zebra, EMap, CurvatureAnalysis) from the live preview objects
+        // before removing them silently (without Purge, so Rhino's Undo stack is never corrupted).
+        var preservedModes = _previewHelper.CaptureModesAndRemove(_doc);
         RemoveAllTrimPreviews();
+
+        if (_definition.GroupFeatureId == Guid.Empty)
+            _definition.GroupFeatureId = Guid.NewGuid();
 
         uint undoSerial = _doc.BeginUndoRecord(_existingBlendId == Guid.Empty ? "FreeformBlend" : "FreeformBlendEdit");
         try
@@ -901,58 +917,27 @@ public sealed class BlendEditSession : IInteractiveToolSession, IDisposable
                 _isMutatingLiveObject = false;
             }
 
-            Guid committedId = Guid.Empty;
-            using var nativeHistory = BlendHistoryManager.BuildSurfaceHistoryRecord(_doc, _definition);
-            _definition.UsesNativeHistory = nativeHistory is not null;
+            int groupIndex = GroupedBrepCommitHelper.ResolveGroupIndex(
+                _doc, _existingMemberIds, _definition.RhinoGroupIndex, needsGroup: _currentOutput.Breps.Count > 1);
 
-            if (_existingBlendId != Guid.Empty && _doc.Objects.FindId(_existingBlendId) is { } existingObj)
-            {
-                _definition.OwnerObjectId = _existingBlendId;
-                var attrs = existingObj.Attributes.Duplicate();
-                attrs.Visible = true;
-                _definition.WriteToAttributes(attrs);
-
-                bool preparedCopy = BlendHistoryManager.PrepareObjectForManagedReplace(existingObj, keepNativeHistory: nativeHistory is not null);
-                using var existingRef = new ObjRef(_doc, _existingBlendId);
-                if (_doc.Objects.Replace(existingRef, _currentOutput.Brep))
+            GroupedBrepCommitHelper.CommitOrUpdateGroup(
+                _doc,
+                _currentOutput.Breps,
+                _existingMemberIds,
+                groupIndex,
+                keepNativeHistory: _definition.AutoUpdateHistory,
+                buildHistoryRecord: () => BlendHistoryManager.BuildSurfaceHistoryRecord(_doc, _definition),
+                applyMemberAttributes: (rhObj, attrs, memberIdx, allMemberIds, grpIdx, hasNativeHistory) =>
                 {
-                    var replaced = _doc.Objects.FindId(_existingBlendId);
-                    if (replaced is not null)
-                    {
-                        _doc.Objects.ModifyAttributes(replaced, attrs, quiet: true);
-                        BlendHistoryManager.FinalizeManagedReplaceHistory(replaced, nativeHistory);
-                    }
-                    committedId = _existingBlendId;
-                }
-                else
-                {
-                    BlendHistoryManager.RevertPreparedReplace(existingObj, preparedCopy);
-                }
-            }
-            else
-            {
-                var attrs = _doc.CreateDefaultAttributes();
-                _definition.WriteToAttributes(attrs);
-                committedId = nativeHistory is not null
-                    ? _doc.Objects.AddBrep(_currentOutput.Brep, attrs, nativeHistory, reference: false)
-                    : _doc.Objects.AddBrep(_currentOutput.Brep, attrs);
-                if (committedId != Guid.Empty)
-                {
-                    _definition.OwnerObjectId = committedId;
-                    var addedObj = _doc.Objects.FindId(committedId);
-                    if (addedObj is not null)
-                    {
-                        var updatedAttrs = addedObj.Attributes.Duplicate();
-                        _definition.WriteToAttributes(updatedAttrs);
-                        _doc.Objects.ModifyAttributes(addedObj, updatedAttrs, quiet: true);
-                        if (nativeHistory is not null && !addedObj.HasHistoryRecord())
-                            addedObj.SetHistory(nativeHistory);
-                    }
-                }
-            }
-
-            if (committedId != Guid.Empty && preservedModes.Count > 0)
-                ApplyAnalysisModes(committedId, preservedModes);
+                    var memberDef = _definition.Clone();
+                    memberDef.OwnerObjectId = rhObj.Id;
+                    memberDef.MemberIndex = memberIdx;
+                    memberDef.MemberObjectIds = new List<Guid>(allMemberIds);
+                    memberDef.RhinoGroupIndex = grpIdx;
+                    memberDef.UsesNativeHistory = hasNativeHistory;
+                    memberDef.WriteToAttributes(attrs);
+                },
+                overrideAnalysisModes: preservedModes);
 
             var r = _currentOutput.SolveResult;
             string FormatG2(BoundaryContinuityMetrics m) => _definition.G2Metric == G2MetricMode.AliasNormalized
@@ -2006,173 +1991,43 @@ public sealed class BlendEditSession : IInteractiveToolSession, IDisposable
         _dialog.Close();
     }
 
-    private bool SyncLiveDocumentObject(Brep brep)
+    private bool SyncLiveDocumentObjects(IReadOnlyList<Brep> breps)
     {
-        bool prevUndo = _doc.UndoRecordingEnabled;
-        _isMutatingLiveObject = true;
-        _doc.UndoRecordingEnabled = false;
-        try
-        {
-            if (_livePreviewId != Guid.Empty && _doc.Objects.FindId(_livePreviewId) is not null)
-            {
-                var activeModes = CaptureActiveAnalysisModes(_livePreviewId);
-                using var liveRef = new ObjRef(_doc, _livePreviewId);
-                bool replaced = _doc.Objects.Replace(liveRef, brep);
-                if (replaced)
-                {
-                    if (activeModes.Count > 0)
-                        ApplyAnalysisModes(_livePreviewId, activeModes);
-                    return true;
-                }
-            }
-
-            // Create a dedicated temporary preview object (never touching _existingBlendId outside a real Undo record!).
-            ObjectAttributes attrs;
-            if (_existingBlendId != Guid.Empty && _doc.Objects.FindId(_existingBlendId) is { } origObj)
-            {
-                attrs = origObj.Attributes.Duplicate();
-                attrs.ObjectId = Guid.Empty;
-                attrs.UserDictionary.Clear();
-                attrs.Visible = true;
-            }
-            else
-            {
-                attrs = _doc.CreateDefaultAttributes();
-            }
-
-            Guid newId = _doc.Objects.AddBrep(brep, attrs);
-            if (newId == Guid.Empty)
-                return false;
-
-            _livePreviewId = newId;
-
-            // Inherit active visual analysis modes (Zebra, EMap, CurvatureAnalysis) from original blend or parent surfaces.
-            if (_existingBlendId != Guid.Empty)
-            {
-                var origModes = CaptureActiveAnalysisModes(_existingBlendId);
-                if (origModes.Count > 0)
-                    ApplyAnalysisModes(_livePreviewId, origModes);
-                else
-                    InheritParentAnalysisModes(_livePreviewId);
-            }
-            else
-            {
-                InheritParentAnalysisModes(_livePreviewId);
-            }
-
-            return true;
-        }
-        finally
-        {
-            _doc.UndoRecordingEnabled = prevUndo;
-            _isMutatingLiveObject = false;
-        }
-    }
-
-    private List<VisualAnalysisMode> CaptureActiveAnalysisModes(Guid objectId)
-    {
-        var result = new List<VisualAnalysisMode>();
-        if (objectId == Guid.Empty)
-            return result;
-
-        var rhObj = _doc.Objects.FindId(objectId);
-        if (rhObj is null)
-            return result;
-
-        var modes = rhObj.GetActiveVisualAnalysisModes();
-        if (modes is not null)
-            result.AddRange(modes);
-
-        return result;
-    }
-
-    private void ApplyAnalysisModes(Guid objectId, IReadOnlyList<VisualAnalysisMode> modes)
-    {
-        var rhObj = _doc.Objects.FindId(objectId);
-        if (rhObj is null)
-            return;
-
-        foreach (var mode in modes)
-        {
-            if (mode is not null && !rhObj.InVisualAnalysisMode(mode))
-                rhObj.EnableVisualAnalysisMode(mode, true);
-        }
-    }
-
-    private void InheritParentAnalysisModes(Guid targetId)
-    {
-        var parentModes = new List<VisualAnalysisMode>();
-        var seenModes = new HashSet<Guid>();
-        var visitedParents = new HashSet<Guid>();
-
-        void CollectFrom(Guid parentId)
-        {
-            if (parentId == Guid.Empty || !visitedParents.Add(parentId)) return;
-            var pObj = _doc.Objects.FindId(parentId);
-            var modes = pObj?.GetActiveVisualAnalysisModes();
-            if (modes is null) return;
-            foreach (var m in modes)
-            {
-                if (m is not null && seenModes.Add(m.Id))
-                    parentModes.Add(m);
-            }
-        }
-
+        var parentIds = new List<Guid>(_definition.Side1Segments.Count + _definition.Side2Segments.Count);
         foreach (var seg in _definition.Side1Segments)
-            CollectFrom(seg.ObjectId);
+            if (seg.ObjectId != Guid.Empty) parentIds.Add(seg.ObjectId);
         foreach (var seg in _definition.Side2Segments)
-            CollectFrom(seg.ObjectId);
+            if (seg.ObjectId != Guid.Empty) parentIds.Add(seg.ObjectId);
 
-        if (parentModes.Count > 0)
-            ApplyAnalysisModes(targetId, parentModes);
+        return _previewHelper.SyncBreps(
+            _doc,
+            breps,
+            originalObjectIds: _existingMemberIds.Count > 0 ? _existingMemberIds : null,
+            inheritParentIds: parentIds);
     }
 
     private void RemoveTemporaryLivePreview()
     {
-        if (_livePreviewId == Guid.Empty)
-            return;
-
-        bool prevUndo = _doc.UndoRecordingEnabled;
-        _isMutatingLiveObject = true;
-        _doc.UndoRecordingEnabled = false;
-        try
-        {
-            var liveObj = _doc.Objects.FindId(_livePreviewId);
-            if (liveObj is not null)
-            {
-                // Delete with UndoRecordingEnabled = false and WITHOUT calling Purge()
-                // so Rhino's document Undo stack remains 100% intact for unlimited Ctrl+Z!
-                _doc.Objects.Delete(liveObj, quiet: true, ignoreModes: true);
-            }
-        }
-        finally
-        {
-            _doc.UndoRecordingEnabled = prevUndo;
-            _isMutatingLiveObject = false;
-            _livePreviewId = Guid.Empty;
-        }
+        _previewHelper.Remove(_doc);
     }
+
+    private List<VisualAnalysisMode> CaptureActiveAnalysisModes(Guid objectId)
+        => LivePreviewObjectHelper.CaptureActiveAnalysisModes(_doc, objectId);
+
+    private void ApplyAnalysisModes(Guid objectId, IReadOnlyList<VisualAnalysisMode> modes)
+        => LivePreviewObjectHelper.ApplyAnalysisModes(_doc, objectId, modes);
 
     private IReadOnlyCollection<Guid> GetExcludedOsnapObjectIds()
     {
-        if (_trimPreviewIdsByParent.Count == 0)
-        {
-            if (_livePreviewId != Guid.Empty && _existingBlendId != Guid.Empty)
-                return [_livePreviewId, _existingBlendId];
-            if (_livePreviewId != Guid.Empty)
-                return [_livePreviewId];
-            if (_existingBlendId != Guid.Empty)
-                return [_existingBlendId];
-            return Array.Empty<Guid>();
-        }
-
-        var ids = new List<Guid>(2 + _trimPreviewIdsByParent.Count);
-        if (_livePreviewId != Guid.Empty) ids.Add(_livePreviewId);
-        if (_existingBlendId != Guid.Empty) ids.Add(_existingBlendId);
+        var ids = new List<Guid>(_previewHelper.LivePreviewIds.Count + _existingMemberIds.Count + _trimPreviewIdsByParent.Count + 1);
+        foreach (Guid pid in _previewHelper.LivePreviewIds)
+            if (pid != Guid.Empty) ids.Add(pid);
+        foreach (Guid mid in _existingMemberIds)
+            if (mid != Guid.Empty) ids.Add(mid);
+        if (_existingBlendId != Guid.Empty && !_existingMemberIds.Contains(_existingBlendId))
+            ids.Add(_existingBlendId);
         foreach (Guid tid in _trimPreviewIdsByParent.Values)
-        {
             if (tid != Guid.Empty) ids.Add(tid);
-        }
         return ids;
     }
 
@@ -2200,6 +2055,7 @@ public sealed class BlendEditSession : IInteractiveToolSession, IDisposable
         _conduit.HasLiveDocumentObject = false;
         _conduit.IsDraggingWireframe = false;
         _conduit.HiddenOriginalBlendId = Guid.Empty;
+        _conduit.HiddenOriginalBlendIds.Clear();
         _conduit.HiddenTrimParentIds.Clear();
         _conduit.Dispose();
 

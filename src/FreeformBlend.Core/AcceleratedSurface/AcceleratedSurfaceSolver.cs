@@ -152,20 +152,54 @@ public static class AcceleratedSurfaceSolver
         double positionTolerance)
     {
         BuildBlendBoundaryPair(input, parameters, out var side1, out var side2, out _);
-        BlendParameters blendParams = BuildBlendParameters(parameters, isMultipleSurfaces: false);
+        bool isMultiple = parameters.OutputType == BlendOutputType.MultipleSurfaces;
+        bool effectiveBezier = RibbonStructureEngine.EffectiveBezierSurfaces(parameters.OutputType, parameters.BezierSurfaces);
+        BlendParameters blendParams = BuildBlendParameters(parameters, isMultipleSurfaces: isMultiple);
 
-        BlendSolveResult blendRes = SingleSpanBlendSolver.Solve(
-            side1, side2, blendParams, referenceMeanChord: null, positionTolerance: positionTolerance);
+        bool hasBreakFracs = isMultiple && input.SegmentBreakFractions is { Length: > 0 };
+        bool bakedBreakFracs = false;
+        BlendSolveResult blendRes;
+        if (effectiveBezier && hasBreakFracs)
+        {
+            if (!blendParams.ExplicitControl)
+            {
+                blendRes = SingleSpanBlendSolver.SolveAutoAdaptiveC2Bezier(
+                    side1, side2, blendParams, referenceMeanChord: null, positionTolerance: positionTolerance,
+                    baseUDegree: SingleSpanBlendSolver.InferAutoUDegree(side1, side2),
+                    baseVDegree: blendParams.VDegree, baseVSpans: 1,
+                    mandatoryBreaks: input.SegmentBreakFractions);
+                bakedBreakFracs = true;
+            }
+            else if (blendParams.UDegree >= 4 && (blendParams.USpans > 1 || input.SegmentBreakFractions!.Length > 0))
+            {
+                blendRes = SingleSpanBlendSolver.SolveExplicitOptimizedC2Bezier(
+                    side1, side2, blendParams, referenceMeanChord: null, positionTolerance: positionTolerance,
+                    uDegree: blendParams.UDegree, uSpans: blendParams.USpans,
+                    vDegree: blendParams.VDegree, vSpans: blendParams.VSpans,
+                    mandatoryBreaks: input.SegmentBreakFractions);
+                bakedBreakFracs = true;
+            }
+            else
+            {
+                blendRes = SingleSpanBlendSolver.Solve(
+                    side1, side2, blendParams, referenceMeanChord: null, positionTolerance: positionTolerance);
+            }
+        }
+        else
+        {
+            blendRes = SingleSpanBlendSolver.Solve(
+                side1, side2, blendParams, referenceMeanChord: null, positionTolerance: positionTolerance);
+        }
 
-        var splitSurfaces = input.SegmentBreakFractions is { Length: > 0 }
+        var splitSurfaces = (!bakedBreakFracs && isMultiple && input.SegmentBreakFractions is { Length: > 0 })
             ? BSplineBasis.SplitSurfaceU(blendRes.Surface, input.SegmentBreakFractions)
             : new List<BSplineSurfaceData> { blendRes.Surface };
 
         var finalSurfaces = new List<BSplineSurfaceData>(splitSurfaces.Count);
         foreach (var surf in splitSurfaces)
         {
-            if (parameters.BezierSurfaces && surf.USpans > 1)
-                finalSurfaces.AddRange(BSplineBasis.DecomposeSurfaceUToBezier(surf));
+            if (effectiveBezier && (surf.USpans > 1 || surf.VSpans > 1))
+                finalSurfaces.AddRange(BSplineBasis.DecomposeSurfaceUVToBezier(surf));
             else
                 finalSurfaces.Add(surf);
         }
@@ -224,7 +258,7 @@ public static class AcceleratedSurfaceSolver
             {
                 StartAlign = (!isClosedChain && k == 0) ? blendParams.StartAlign : EdgeAlignMode.Default,
                 EndAlign = (!isClosedChain && k == segCount - 1) ? blendParams.EndAlign : EdgeAlignMode.Default,
-                OutputType = BlendOutputType.SingleSurface
+                OutputType = parameters.OutputType
             };
 
             BlendSolveResult res = SingleSpanBlendSolver.Solve(
@@ -234,23 +268,7 @@ public static class AcceleratedSurfaceSolver
 
         // Enforce exact G0 position match along shared seam columns ONLY (do not average unit tangents
         // across tiny fillet arcs and long straight edges, which kicks straight-edge interior CVs).
-        int seamPairCount = isClosedChain ? segCount : segCount - 1;
-        for (int k = 0; k < seamPairCount; k++)
-        {
-            var left = rawSurfaces[k];
-            var right = rawSurfaces[(k + 1) % segCount];
-            if (left.VCount != right.VCount || left.UCount < 2 || right.UCount < 2)
-                continue;
-
-            int lLast = left.UCount - 1;
-            int vCount = left.VCount;
-            for (int j = 0; j < vCount; j++)
-            {
-                Vec3 seamPt = (left.ControlPoints[lLast, j] + right.ControlPoints[0, j]) * 0.5;
-                left.ControlPoints[lLast, j] = seamPt;
-                right.ControlPoints[0, j] = seamPt;
-            }
-        }
+        RibbonStructureEngine.CoupleG0SeamColumns(rawSurfaces, isClosedChain);
 
         var patches = new List<AcceleratedSurfacePatchResult>(segCount);
         for (int k = 0; k < segCount; k++)
@@ -263,8 +281,9 @@ public static class AcceleratedSurfaceSolver
                 baseSurf, sub1.Samples, SurfaceBoundarySide.SouthVMin);
             double inputG0 = ComputeMaxRowG0Error(baseSurf, sub2.Samples, v: 1.0);
 
-            var decomposed = (parameters.BezierSurfaces && baseSurf.USpans > 1)
-                ? BSplineBasis.DecomposeSurfaceUToBezier(baseSurf)
+            bool effectiveBezier = RibbonStructureEngine.EffectiveBezierSurfaces(parameters.OutputType, parameters.BezierSurfaces);
+            var decomposed = (effectiveBezier && (baseSurf.USpans > 1 || baseSurf.VSpans > 1))
+                ? BSplineBasis.DecomposeSurfaceUVToBezier(baseSurf)
                 : new List<BSplineSurfaceData> { baseSurf };
 
             foreach (var d in decomposed)
@@ -483,11 +502,67 @@ public static class AcceleratedSurfaceSolver
         Vec3[,] stationRows = BuildClosedLoopStationRows(
             input, departureDirs, targetLastRow, continuityOrder, vCount, vDegree, vSpans, parameters.EffectiveFormFactor);
 
+        bool effectiveBezier = RibbonStructureEngine.EffectiveBezierSurfaces(parameters.OutputType, parameters.BezierSurfaces);
+        IReadOnlyList<double>? mandatoryBreaks = (parameters.OutputType == BlendOutputType.MultipleSurfaces &&
+                                                  input.SegmentBreakFractions is { Length: > 0 })
+            ? input.SegmentBreakFractions
+            : null;
+        bool bakedBreaks = false;
+
+        RibbonCandidate<AcceleratedSurfacePatchResult> EvalClosedKnots(int uDeg, double[] uKnots)
+        {
+            var cand = SolveClosedLoopForKnots(input, uParams, stationRows, targetLastRow, uDeg, uKnots, vDegree, vSpans);
+            double g0Tol = System.Math.Max(positionTolerance, 1e-6);
+            var m = cand.OffsetContinuityMetrics;
+            double g0 = System.Math.Max(m.MaxPositionError, cand.MaxInputEdgeG0Error) / g0Tol;
+            double g1 = continuityOrder >= 1 ? m.MaxTangentAngleDeg / 0.1 : 0.0;
+            double g2 = (continuityOrder >= 2 && m.MaxCurvatureAbsoluteError > 1e-4) ? m.MaxCurvatureAliasError / 0.05 : 0.0;
+            double g3 = continuityOrder >= 3 ? m.MaxCurvatureRateError / 0.02 : 0.0;
+            var score = new RibbonPriorityScore(g0, g1, g2, g3);
+
+            double[] resOffset = ContinuityAnalyzer.EvaluateBoundarySampleResiduals(
+                cand.Surface, input.OffsetBoundarySamples, vParam: 0.0, vInwardSign: 1.0, parameters.Continuity, g0Tol);
+            for (int i = 0; i < uParams.Length; i++)
+            {
+                BSplineBasis.EvaluateSurface(cand.Surface, uParams[i], 1.0, out var pEnd, out _, out _, out _, out _, out _);
+                double endRatio = Vec3.Distance(pEnd, targetLastRow[i]) / g0Tol;
+                if (endRatio > resOffset[i]) resOffset[i] = endRatio;
+            }
+            return new RibbonCandidate<AcceleratedSurfacePatchResult>(cand, score, uParams, resOffset);
+        }
+
         AcceleratedSurfacePatchResult basePatch;
         if (parameters.ExplicitControl)
         {
-            basePatch = SolveClosedLoopFixedU(input, uParams, stationRows, targetLastRow,
-                parameters.EffectiveUDegree, parameters.EffectiveUSpans, vDegree, vSpans);
+            int uDeg = System.Math.Clamp(parameters.EffectiveUDegree, 2, System.Math.Min(9, uParams.Length - 1));
+            int uSpans = parameters.EffectiveUSpans;
+            if (effectiveBezier && uDeg >= 4 && (uSpans > 1 || mandatoryBreaks is { Count: > 0 }))
+            {
+                int maxCtrl = System.Math.Max(uDeg + uSpans, (uParams.Length * 3) / 4);
+                double[] curvWeights = RibbonStructureEngine.ComputeBoundaryCurvatureWeights(input.OffsetBoundarySamples);
+                basePatch = RibbonStructureEngine.SolveExplicitOptimizedC2Bezier(
+                    uDeg, uSpans, maxCtrl,
+                    uKnots => EvalClosedKnots(uDeg, uKnots),
+                    uParams, curvWeights, maxRebalanceIterations: 5,
+                    mandatoryBreaks: mandatoryBreaks);
+                bakedBreaks = true;
+            }
+            else
+            {
+                basePatch = SolveClosedLoopFixedU(input, uParams, stationRows, targetLastRow,
+                    parameters.EffectiveUDegree, parameters.EffectiveUSpans, vDegree, vSpans);
+            }
+        }
+        else if (effectiveBezier)
+        {
+            int bezDeg = System.Math.Clamp(System.Math.Min(5, uParams.Length - 1), 2, 5);
+            int maxCtrl = System.Math.Max(bezDeg + 2, (uParams.Length * 3) / 4);
+            basePatch = RibbonStructureEngine.SolveAutoAdaptiveC2Bezier(
+                bezDeg, maxPatches: 24, maxControlPoints: maxCtrl,
+                uKnots => EvalClosedKnots(bezDeg, uKnots),
+                mandatoryBreaks: mandatoryBreaks,
+                minPatches: 2);
+            bakedBreaks = true;
         }
         else
         {
@@ -495,15 +570,17 @@ public static class AcceleratedSurfaceSolver
                 vDegree, vSpans, continuityOrder, positionTolerance);
         }
 
-        var splitSurfaces = input.SegmentBreakFractions is { Length: > 0 }
+        var splitSurfaces = !bakedBreaks &&
+                            parameters.OutputType == BlendOutputType.MultipleSurfaces &&
+                            input.SegmentBreakFractions is { Length: > 0 }
             ? BSplineBasis.SplitSurfaceU(basePatch.Surface, input.SegmentBreakFractions)
             : new List<BSplineSurfaceData> { basePatch.Surface };
 
         var patches = new List<AcceleratedSurfacePatchResult>();
         foreach (var surf in splitSurfaces)
         {
-            var decomposed = (parameters.BezierSurfaces && surf.USpans > 1)
-                ? BSplineBasis.DecomposeSurfaceUToBezier(surf)
+            var decomposed = (effectiveBezier && (surf.USpans > 1 || surf.VSpans > 1))
+                ? BSplineBasis.DecomposeSurfaceUVToBezier(surf)
                 : new List<BSplineSurfaceData> { surf };
 
             foreach (var d in decomposed)
@@ -576,12 +653,25 @@ public static class AcceleratedSurfaceSolver
         int vSpans)
     {
         int sampleCount = uParams.Length;
-        int vCount = vDegree + vSpans;
         int clampedUDeg = System.Math.Clamp(uDegree, 2, System.Math.Min(9, sampleCount - 1));
         int maxAllowedSpans = System.Math.Max(1, System.Math.Min(MaxAutoUSpans, (sampleCount - 1) / (clampedUDeg + 1)));
         int clampedUSpans = System.Math.Clamp(uSpans, 1, maxAllowedSpans);
-
         double[] uKnots = BSplineBasis.CreateClampedUniformKnots(clampedUDeg, clampedUSpans);
+        return SolveClosedLoopForKnots(input, uParams, stationRows, targetLastRow, clampedUDeg, uKnots, vDegree, vSpans);
+    }
+
+    private static AcceleratedSurfacePatchResult SolveClosedLoopForKnots(
+        AcceleratedSurfaceSegmentInput input,
+        double[] uParams,
+        Vec3[,] stationRows,
+        Vec3[] targetLastRow,
+        int clampedUDeg,
+        double[] uKnots,
+        int vDegree,
+        int vSpans)
+    {
+        int sampleCount = uParams.Length;
+        int vCount = vDegree + vSpans;
         double[] vKnots = BSplineBasis.CreateClampedUniformKnots(vDegree, vSpans);
         int uCount = uKnots.Length - clampedUDeg - 1;
 

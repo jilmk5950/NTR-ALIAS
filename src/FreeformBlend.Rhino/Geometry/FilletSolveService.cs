@@ -40,7 +40,8 @@ public sealed class RhinoFilletOutput : IDisposable
 {
     public required FilletSolveResult SolveResult { get; init; }
     public required NurbsSurface Surface { get; init; }
-    public required Brep Brep { get; init; }
+    public required IReadOnlyList<Brep> Breps { get; init; }
+    public Brep Brep => Breps[0];
 
     public Curve? SpineCurve { get; init; }
     public Curve? FullSpineCurve { get; init; }
@@ -103,7 +104,8 @@ public sealed class RhinoFilletOutput : IDisposable
     public void Dispose()
     {
         Surface.Dispose();
-        Brep.Dispose();
+        foreach (var b in Breps)
+            b.Dispose();
         SpineCurve?.Dispose();
         FullSpineCurve?.Dispose();
         ContactCurve1?.Dispose();
@@ -146,7 +148,7 @@ public static class FilletSolveService
         ResolvedFilletFaceSet? set2 = null;
         FilletRailSolveOutput? railOut = null;
         NurbsSurface? nurbs = null;
-        Brep? brep = null;
+        List<Brep>? breps = null;
         Curve? spineCurve = null;
         Curve? fullSpineCurve = null;
         Curve? contact1 = null;
@@ -165,7 +167,8 @@ public static class FilletSolveService
 
             int maxFaces = System.Math.Max(set1.Faces.Count, set2.Faces.Count);
             int totalFaces = set1.Faces.Count + set2.Faces.Count;
-            int explicitBezierStations = (p.ExplicitControl && p.BezierSurfaces && p.USpans > 1)
+            bool effectiveBezier = RibbonStructureEngine.EffectiveBezierSurfaces(p.OutputType, p.BezierSurfaces);
+            int explicitBezierStations = (p.ExplicitControl && effectiveBezier && p.USpans > 1)
                 ? (p.UDegree + 1 + (p.USpans - 1) * System.Math.Max(1, p.UDegree - 2)) * 2 + 17
                 : 65;
             int multiFaceStations = totalFaces >= 4 ? System.Math.Max(145, totalFaces * 25) : System.Math.Max(97, maxFaces * 33);
@@ -199,11 +202,20 @@ public static class FilletSolveService
             // MultipleSurfaces and minimal-patch SingleSurface fallback can leverage true parent seam locations.
             List<MultiPatchStation>? mergedStations = null;
             List<(EdgeBoundaryInput Side1, EdgeBoundaryInput Side2)>? perPatchInputs = null;
-            if (railOut.SeamBreakFractions.Count > 0)
+            if (railOut.SeamBreaks.Count > 0 || railOut.SeamBreakFractions.Count > 0)
             {
-                var rawInterior = new List<MultiPatchStation>(railOut.SeamBreakFractions.Count);
-                foreach (double uBreak in railOut.SeamBreakFractions)
-                    rawInterior.Add(new MultiPatchStation(uBreak, uBreak));
+                var rawInterior = new List<MultiPatchStation>(
+                    railOut.SeamBreaks.Count > 0 ? railOut.SeamBreaks.Count : railOut.SeamBreakFractions.Count);
+                if (railOut.SeamBreaks.Count > 0)
+                {
+                    foreach (var sb in railOut.SeamBreaks)
+                        rawInterior.Add(new MultiPatchStation(sb.U1, sb.U2));
+                }
+                else
+                {
+                    foreach (double uBreak in railOut.SeamBreakFractions)
+                        rawInterior.Add(new MultiPatchStation(uBreak, uBreak));
+                }
 
                 double len1 = System.Math.Max(railOut.ContactCurve1.GetLength(), 1e-4);
                 double len2 = System.Math.Max(railOut.ContactCurve2.GetLength(), 1e-4);
@@ -216,7 +228,8 @@ public static class FilletSolveService
                     perPatchInputs = BuildPerPatchBoundaryInputs(
                         railOut.Stations, mergedStations,
                         railOut.Side1AdjacentStartTangent, railOut.Side1AdjacentEndTangent,
-                        railOut.Side2AdjacentStartTangent, railOut.Side2AdjacentEndTangent);
+                        railOut.Side2AdjacentStartTangent, railOut.Side2AdjacentEndTangent,
+                        railOut.SeamBreaks);
                 }
             }
 
@@ -237,7 +250,7 @@ public static class FilletSolveService
             def.IsClosedLoop = railOut.IsClosedLoop;
 
             nurbs = RhinoSurfaceBuilder.ToNurbsSurface(solved.Surface);
-            brep = BuildOutputBrep(solved, nurbs, doc.ModelAbsoluteTolerance);
+            breps = BuildOutputBreps(solved, nurbs);
 
             // Sample 1..15 cross-section curvature combs + short parent extensions.
             double combU = System.Math.Clamp(def.CombPositionU, 0.0, 1.0);
@@ -320,7 +333,7 @@ public static class FilletSolveService
             {
                 SolveResult = solved,
                 Surface = nurbs,
-                Brep = brep,
+                Breps = breps,
                 SpineCurve = spineCurve,
                 FullSpineCurve = fullSpineCurve,
                 ContactCurve1 = contact1,
@@ -376,7 +389,7 @@ public static class FilletSolveService
             if (!transferred)
             {
                 nurbs?.Dispose();
-                brep?.Dispose();
+                if (breps is not null) { foreach (var b in breps) b.Dispose(); }
                 spineCurve?.Dispose();
                 fullSpineCurve?.Dispose();
                 contact1?.Dispose();
@@ -387,12 +400,16 @@ public static class FilletSolveService
         }
     }
 
-    private static Brep BuildOutputBrep(FilletSolveResult solved, NurbsSurface primaryNurbs, double modelTol)
+    private static List<Brep> BuildOutputBreps(FilletSolveResult solved, NurbsSurface primaryNurbs)
     {
         var patches = solved.PatchSurfaces;
         if (patches is null || patches.Count <= 1)
-            return primaryNurbs.ToBrep() ?? throw new InvalidOperationException("Failed to convert fillet NurbsSurface to Brep.");
+        {
+            var single = primaryNurbs.ToBrep() ?? throw new InvalidOperationException("Failed to convert fillet NurbsSurface to Brep.");
+            return new List<Brep> { single };
+        }
 
+        // ADR-0003: Multiple Surfaces emit separate unjoined single-face Brep objects (grouped on commit).
         var patchBreps = new List<Brep>(patches.Count);
         try
         {
@@ -405,46 +422,18 @@ public static class FilletSolveService
             }
 
             if (patchBreps.Count == 0)
-                return primaryNurbs.ToBrep() ?? throw new InvalidOperationException("Failed to build fillet patch Breps.");
-
-            double joinTol = System.Math.Max(modelTol * 2.0, 1e-3);
-            Brep[]? joined = Brep.JoinBreps(patchBreps, joinTol);
-            if (joined is { Length: 1 } && joined[0].IsValid)
-                return joined[0];
-
-            if (joined is { Length: > 0 })
             {
-                try
-                {
-                    var combined = new Brep();
-                    foreach (var j in joined)
-                    {
-                        if (j is not null && j.IsValid)
-                            combined.Append(j);
-                    }
-                    if (combined.Faces.Count > 0 && combined.IsValid)
-                        return combined;
-                    combined.Dispose();
-                }
-                finally
-                {
-                    foreach (var j in joined) j?.Dispose();
-                }
+                var fallback = primaryNurbs.ToBrep() ?? throw new InvalidOperationException("Failed to build fillet patch Breps.");
+                patchBreps.Add(fallback);
             }
 
-            var fallbackCombined = new Brep();
-            foreach (var pb in patchBreps)
-                fallbackCombined.Append(pb);
-            if (fallbackCombined.Faces.Count > 0 && fallbackCombined.IsValid)
-                return fallbackCombined;
-            fallbackCombined.Dispose();
-
-            return primaryNurbs.ToBrep() ?? throw new InvalidOperationException("Failed to join multi-patch fillet Breps.");
+            return patchBreps;
         }
-        finally
+        catch
         {
             foreach (var b in patchBreps)
                 b.Dispose();
+            throw;
         }
     }
 
@@ -688,43 +677,95 @@ public static class FilletSolveService
         Vec3? side1AdjStart,
         Vec3? side1AdjEnd,
         Vec3? side2AdjStart,
-        Vec3? side2AdjEnd)
+        Vec3? side2AdjEnd,
+        IReadOnlyList<FilletSeamBreak>? seamBreaks = null)
     {
         int patchCount = mergedStations.Count - 1;
         var list = new List<(EdgeBoundaryInput, EdgeBoundaryInput)>(patchCount);
-        const int subSamples = 25;
+        int subSamples = System.Math.Clamp(System.Math.Max(49, stations.Length / System.Math.Max(patchCount, 1) + 17), 49, 97);
+
+        static FilletSeamBreak? FindClosestSeamBreak(IReadOnlyList<FilletSeamBreak>? seams, MultiPatchStation st)
+        {
+            if (seams is null || seams.Count == 0)
+                return null;
+            FilletSeamBreak? best = null;
+            double bestDist = 0.05;
+            for (int i = 0; i < seams.Count; i++)
+            {
+                double d = System.Math.Abs(seams[i].U1 - st.U1) + System.Math.Abs(seams[i].U2 - st.U2);
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    best = seams[i];
+                }
+            }
+            return best;
+        }
 
         for (int k = 0; k < patchCount; k++)
         {
-            double u0 = 0.5 * (mergedStations[k].U1 + mergedStations[k].U2);
-            double u1 = 0.5 * (mergedStations[k + 1].U1 + mergedStations[k + 1].U2);
-            double span = System.Math.Max(u1 - u0, 1e-6);
+            double u1a = mergedStations[k].U1;
+            double u1b = mergedStations[k + 1].U1;
+            double u2a = mergedStations[k].U2;
+            double u2b = mergedStations[k + 1].U2;
+            double span1 = System.Math.Max(u1b - u1a, 1e-6);
+            double span2 = System.Math.Max(u2b - u2a, 1e-6);
 
             var s1 = new EdgeSample[subSamples];
             var s2 = new EdgeSample[subSamples];
             for (int i = 0; i < subSamples; i++)
             {
                 double localU = (double)i / (subSamples - 1);
-                double globalU = System.Math.Clamp(u0 + localU * span, 0.0, 1.0);
-                InterpolateRailEdgeSamples(stations, globalU, localU, out s1[i], out s2[i]);
+                double g1 = System.Math.Clamp(u1a + localU * span1, 0.0, 1.0);
+                double g2 = System.Math.Clamp(u2a + localU * span2, 0.0, 1.0);
+                s1[i] = InterpolateSingleSideSample(stations, g1, localU, isSide1: true);
+                s2[i] = InterpolateSingleSideSample(stations, g2, localU, isSide1: false);
             }
+
+            FilletSeamBreak? startSeam = k > 0 ? FindClosestSeamBreak(seamBreaks, mergedStations[k]) : null;
+            FilletSeamBreak? endSeam = k < patchCount - 1 ? FindClosestSeamBreak(seamBreaks, mergedStations[k + 1]) : null;
 
             list.Add((
                 new EdgeBoundaryInput
                 {
                     Samples = s1,
-                    AdjacentStartTangent = k == 0 ? side1AdjStart : null,
-                    AdjacentEndTangent = k == patchCount - 1 ? side1AdjEnd : null
+                    AdjacentStartTangent = k == 0 ? side1AdjStart : startSeam?.Side1SeamTangent,
+                    AdjacentEndTangent = k == patchCount - 1 ? side1AdjEnd : endSeam?.Side1SeamTangent
                 },
                 new EdgeBoundaryInput
                 {
                     Samples = s2,
-                    AdjacentStartTangent = k == 0 ? side2AdjStart : null,
-                    AdjacentEndTangent = k == patchCount - 1 ? side2AdjEnd : null
+                    AdjacentStartTangent = k == 0 ? side2AdjStart : startSeam?.Side2SeamTangent,
+                    AdjacentEndTangent = k == patchCount - 1 ? side2AdjEnd : endSeam?.Side2SeamTangent
                 }));
         }
 
         return list;
+    }
+
+    private static EdgeSample InterpolateSingleSideSample(
+        FilletRailStation[] stations,
+        double globalU,
+        double localU,
+        bool isSide1)
+    {
+        int n = stations.Length;
+        if (globalU <= stations[0].NormalizedU)
+            return (isSide1 ? stations[0].Side1Sample : stations[0].Side2Sample) with { NormalizedU = localU };
+        if (globalU >= stations[n - 1].NormalizedU)
+            return (isSide1 ? stations[n - 1].Side1Sample : stations[n - 1].Side2Sample) with { NormalizedU = localU };
+
+        int hi = 1;
+        while (hi < n - 1 && stations[hi].NormalizedU < globalU)
+            hi++;
+        int lo = hi - 1;
+        double denom = System.Math.Max(stations[hi].NormalizedU - stations[lo].NormalizedU, 1e-9);
+        double t = System.Math.Clamp((globalU - stations[lo].NormalizedU) / denom, 0.0, 1.0);
+
+        return LerpSample(
+            isSide1 ? stations[lo].Side1Sample : stations[lo].Side2Sample,
+            isSide1 ? stations[hi].Side1Sample : stations[hi].Side2Sample,
+            t, localU);
     }
 
     private static void InterpolateRailEdgeSamples(

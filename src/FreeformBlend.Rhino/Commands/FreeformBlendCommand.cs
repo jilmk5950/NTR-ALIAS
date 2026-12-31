@@ -53,7 +53,7 @@ public sealed class FreeformBlendCommand : Command
             {
                 Side1Continuity = ContinuityOrder.G2,
                 Side2Continuity = ContinuityOrder.G2,
-                ExplicitControl = true,
+                ExplicitControl = false,
                 SurfaceStructure = BlendSurfaceStructure.SingleSpanBezier,
                 OutputType = BlendOutputType.SingleSurface,
                 BezierSurfaces = false,

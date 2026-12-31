@@ -234,6 +234,12 @@ public static class SurfaceOffsetCurveSolver
         Curve finalOffsetCurve = baseOffsetCurve;
         Vec3? startAligned = null;
         Vec3? endAligned = null;
+        BrepEdge? startHitEdge = null;
+        double startHitT = 0.0;
+        bool startHitOk = false;
+        BrepEdge? endHitEdge = null;
+        double endHitT = 0.0;
+        bool endHitOk = false;
 
         if (!isClosedLoop)
         {
@@ -246,9 +252,9 @@ public static class SurfaceOffsetCurveSolver
                 Curve? trimmed = TryExtendOrTrimToOuterBoundary(
                     finalOffsetCurve, evalSurface, face, originalEdgeIndex, isStart: true,
                     extLen, snapTol, intersectTol,
-                    out _, out _, out bool hitOk);
+                    out startHitEdge, out startHitT, out startHitOk);
 
-                if (hitOk && trimmed is not null)
+                if (startHitOk && trimmed is not null)
                 {
                     finalOffsetCurve.Dispose();
                     finalOffsetCurve = trimmed;
@@ -264,9 +270,9 @@ public static class SurfaceOffsetCurveSolver
                 Curve? trimmed = TryExtendOrTrimToOuterBoundary(
                     finalOffsetCurve, evalSurface, face, originalEdgeIndex, isStart: false,
                     extLen, snapTol, intersectTol,
-                    out _, out _, out bool hitOk);
+                    out endHitEdge, out endHitT, out endHitOk);
 
-                if (hitOk && trimmed is not null)
+                if (endHitOk && trimmed is not null)
                 {
                     finalOffsetCurve.Dispose();
                     finalOffsetCurve = trimmed;
@@ -465,13 +471,36 @@ public static class SurfaceOffsetCurveSolver
         }
 
         // Step 5B: Resolve Edge Align adjacent boundary tangents using the exact same helper as FreeformBlend
-        // directly at the offset curve's endpoints (exact offset position, normal, and cross tangent).
+        // directly at the offset curve's endpoints (falling back to the exact hit outer-loop edge tangent when available).
         if (!isClosedLoop)
         {
+            static Vec3? TangentFromHitEdge(BrepEdge? edge, double edgeT, EdgeSample endpointSample)
+            {
+                if (edge is null)
+                    return null;
+                Vector3d tan = edge.TangentAt(edgeT);
+                Vector3d nrm = RhinoEdgeSampler.ToVector3d(endpointSample.SurfaceNormal);
+                Vector3d cross = RhinoEdgeSampler.ToVector3d(endpointSample.CrossTangent);
+                if (!nrm.Unitize() || !cross.Unitize())
+                    return null;
+                tan -= nrm * Vector3d.Multiply(tan, nrm);
+                if (!tan.Unitize())
+                    return null;
+                if (Vector3d.Multiply(tan, cross) < 0.0)
+                    tan = -tan;
+                return RhinoEdgeSampler.ToVec3(tan);
+            }
+
             if (startFlow == AcceleratedFlowMode.EdgeAlign && allowStartEdgeAlign)
-                startAligned = RhinoEdgeSampler.FindCosEndpointAdjacentBoundaryTangent(face, offsetSamples[0], offLen);
+            {
+                startAligned = RhinoEdgeSampler.FindCosEndpointAdjacentBoundaryTangent(face, offsetSamples[0], offLen)
+                    ?? (startHitOk ? TangentFromHitEdge(startHitEdge, startHitT, offsetSamples[0]) : null);
+            }
             if (endFlow == AcceleratedFlowMode.EdgeAlign && allowEndEdgeAlign)
-                endAligned = RhinoEdgeSampler.FindCosEndpointAdjacentBoundaryTangent(face, offsetSamples[^1], offLen);
+            {
+                endAligned = RhinoEdgeSampler.FindCosEndpointAdjacentBoundaryTangent(face, offsetSamples[^1], offLen)
+                    ?? (endHitOk ? TangentFromHitEdge(endHitEdge, endHitT, offsetSamples[^1]) : null);
+            }
         }
 
         // Step 6: Build ParentTrimEntry with SegmentContactCurve pulled to face and KeepInteriorPoint past offset.

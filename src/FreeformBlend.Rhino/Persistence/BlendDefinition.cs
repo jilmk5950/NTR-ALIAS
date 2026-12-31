@@ -175,6 +175,18 @@ public sealed class BlendDefinition
     /// </summary>
     public Guid OwnerObjectId { get; set; } = Guid.Empty;
 
+    /// <summary>Shared identifier binding all sibling single-face Brep objects in a Multiple Surfaces group.</summary>
+    public Guid GroupFeatureId { get; set; } = Guid.Empty;
+
+    /// <summary>0-based patch index of this object within its feature group.</summary>
+    public int MemberIndex { get; set; } = 0;
+
+    /// <summary>Ordered Rhino object IDs of all sibling Breps belonging to this feature group.</summary>
+    public List<Guid> MemberObjectIds { get; set; } = new();
+
+    /// <summary>Rhino document group index containing sibling Breps when count &gt; 1, or -1 if ungrouped.</summary>
+    public int RhinoGroupIndex { get; set; } = -1;
+
     public List<BoundarySegmentRef> Side1Segments { get; set; } = new();
     public List<BoundarySegmentRef> Side2Segments { get; set; } = new();
 
@@ -293,6 +305,10 @@ public sealed class BlendDefinition
     public BlendDefinition Clone() => new()
     {
         OwnerObjectId = OwnerObjectId,
+        GroupFeatureId = GroupFeatureId,
+        MemberIndex = MemberIndex,
+        MemberObjectIds = new List<Guid>(MemberObjectIds),
+        RhinoGroupIndex = RhinoGroupIndex,
         Side1Segments = new List<BoundarySegmentRef>(Side1Segments),
         Side2Segments = new List<BoundarySegmentRef>(Side2Segments),
         Parameters = Parameters with
@@ -320,6 +336,12 @@ public sealed class BlendDefinition
         var d = new ArchivableDictionary(HistoryVersion, DictionaryKey);
 
         d.Set("OwnerObjectId", OwnerObjectId);
+        d.Set("GroupFeatureId", GroupFeatureId);
+        d.Set("MemberIndex", MemberIndex);
+        d.Set("RhinoGroupIndex", RhinoGroupIndex);
+        d.Set("MemberCount", MemberObjectIds.Count);
+        for (int i = 0; i < MemberObjectIds.Count; i++)
+            d.Set($"Member_{i}", MemberObjectIds[i]);
 
         // Legacy primary keys for backward compatibility.
         d.Set("Side1ObjectId", Side1ObjectId);
@@ -452,9 +474,28 @@ public sealed class BlendDefinition
                 ? ClampFinite((d.GetDouble("CrownPosition01", 0.5) - 0.5) * 2.0, -1.0, 1.0, 0.0)
                 : ClampFinite(d.GetDouble("CrownPosition", 0.0) * 2.0, -1.0, 1.0, 0.0));
 
+        var memberIds = new List<Guid>();
+        int memberCount = d.GetInteger("MemberCount", 0);
+        for (int i = 0; i < memberCount; i++)
+        {
+            Guid mid = d.GetGuid($"Member_{i}", Guid.Empty);
+            if (mid != Guid.Empty)
+                memberIds.Add(mid);
+        }
+
+        // Backward compatibility: legacy .3dm Blend definitions created before ExplicitControl defaulted to false
+        // omitted the ExplicitControl key while saving SurfaceStructure; honor legacy true only when absent.
+        bool explicitControl = d.ContainsKey("ExplicitControl")
+            ? d.GetBool("ExplicitControl", false)
+            : d.ContainsKey("SurfaceStructure");
+
         definition = new BlendDefinition
         {
             OwnerObjectId = d.GetGuid("OwnerObjectId", Guid.Empty),
+            GroupFeatureId = d.GetGuid("GroupFeatureId", Guid.Empty),
+            MemberIndex = System.Math.Max(0, d.GetInteger("MemberIndex", 0)),
+            MemberObjectIds = memberIds,
+            RhinoGroupIndex = d.GetInteger("RhinoGroupIndex", -1),
             Side1Segments = side1Segs,
             Side2Segments = side2Segs,
             AutoUpdate = d.GetBool("AutoUpdate", true),
@@ -499,7 +540,7 @@ public sealed class BlendDefinition
                 FlipCrown = d.GetBool("FlipCrown", false),
                 CrownShape = ClampFinite(d.GetDouble("CrownShape", 1.0), 0.20, 2.00, 1.0),
                 CrownPosition = crownPos,
-                ExplicitControl = d.GetBool("ExplicitControl", true),
+                ExplicitControl = explicitControl,
                 SurfaceStructure = (BlendSurfaceStructure)System.Math.Clamp(d.GetInteger("SurfaceStructure", (int)BlendSurfaceStructure.SingleSpanBezier), 0, 1),
                 OutputType = (BlendOutputType)System.Math.Clamp(d.GetInteger("OutputType", (int)BlendOutputType.SingleSurface), 0, 1),
                 BezierSurfaces = d.GetBool("BezierSurfaces", false),

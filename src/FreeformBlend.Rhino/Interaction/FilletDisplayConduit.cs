@@ -72,6 +72,7 @@ public sealed class FilletDisplayConduit : DisplayConduit, IDisposable
     public bool IsDraggingWireframe { get; set; }
     public double ModelAbsoluteTolerance { get; set; } = 0.001;
     public Guid HiddenOriginalObjectId { get; set; } = Guid.Empty;
+    public HashSet<Guid> HiddenOriginalObjectIds { get; } = new();
     public HashSet<Guid> HiddenTrimParentIds { get; } = new();
 
     public IReadOnlyList<Curve>? Set1BoundaryCurves { get; set; }
@@ -544,6 +545,7 @@ public sealed class FilletDisplayConduit : DisplayConduit, IDisposable
 
             Guid id = e.RhinoObject.Id;
             if ((HiddenOriginalObjectId != Guid.Empty && id == HiddenOriginalObjectId) ||
+                HiddenOriginalObjectIds.Contains(id) ||
                 HiddenTrimParentIds.Contains(id))
             {
                 e.CullObject = true;
@@ -583,8 +585,11 @@ public sealed class FilletDisplayConduit : DisplayConduit, IDisposable
 
             if (Output is { } output)
             {
-                if (output.Brep is not null)
-                    bbox.Union(output.Brep.GetBoundingBox(false));
+                foreach (var b in output.Breps)
+                {
+                    if (b is not null)
+                        bbox.Union(b.GetBoundingBox(false));
+                }
 
                 ConduitPrimitives.UnionControlPoints(ref bbox, output.SolveResult.Surface);
 
@@ -672,16 +677,20 @@ public sealed class FilletDisplayConduit : DisplayConduit, IDisposable
                 return;
 
             // 2. Fallback shaded/wireframe fillet preview when live document object is absent or wireframe-dragging.
-            if (output.Brep is not null)
+            if (output.Breps.Count > 0)
             {
                 if (IsDraggingWireframe)
                 {
-                    e.Display.DrawBrepWires(output.Brep, Color.FromArgb(65, 195, 255), 1);
+                    foreach (var b in output.Breps)
+                        e.Display.DrawBrepWires(b, Color.FromArgb(65, 195, 255), 1);
                 }
                 else if (!HasLiveDocumentObject)
                 {
-                    e.Display.DrawBrepShaded(output.Brep, _previewMaterial);
-                    e.Display.DrawBrepWires(output.Brep, Color.FromArgb(40, 110, 165), 1);
+                    foreach (var b in output.Breps)
+                    {
+                        e.Display.DrawBrepShaded(b, _previewMaterial);
+                        e.Display.DrawBrepWires(b, Color.FromArgb(40, 110, 165), 1);
+                    }
                 }
             }
 

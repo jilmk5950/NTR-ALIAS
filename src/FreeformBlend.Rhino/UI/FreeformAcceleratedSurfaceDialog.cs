@@ -69,7 +69,7 @@ public sealed class FreeformAcceleratedSurfaceDialog : AliasControlFormBase
     private readonly DropDown _outputType = ControlWindowPrimitives.CreateCompactDropDown(
         "Single Surface", "Multiple Surfaces");
     private readonly CheckBox _bezierCheck = ControlWindowPrimitives.CreateCheckBox(
-        "Bezier Surfaces", "Decompose multi-span output into single-span Bezier patches");
+        "Bezier Surfaces", "Solve as strict 1x1 single-span C2 Bezier patches");
     private readonly Panel _bezierPanel = new();
 
     private readonly CheckBox _explicitControlCheck = ControlWindowPrimitives.CreateCheckBox(
@@ -835,6 +835,9 @@ public sealed class FreeformAcceleratedSurfaceDialog : AliasControlFormBase
         else if (System.Math.Abs(len) < MinLengthMag)
             len = len < 0.0 ? -MinLengthMag : MinLengthMag;
 
+        var outputType = (BlendOutputType)System.Math.Clamp(_outputType.SelectedIndex, 0, 1);
+        bool isMultiple = outputType == BlendOutputType.MultipleSurfaces;
+
         updated.Parameters = updated.Parameters with
         {
             Length = len,
@@ -843,8 +846,8 @@ public sealed class FreeformAcceleratedSurfaceDialog : AliasControlFormBase
             FormFactor = System.Math.Clamp(_formFactorNum.Value, 0.10, 2.00),
             StartFlow = (AcceleratedFlowMode)System.Math.Clamp(_startFlow.SelectedIndex, 0, 2),
             EndFlow = (AcceleratedFlowMode)System.Math.Clamp(_endFlow.SelectedIndex, 0, 2),
-            OutputType = (BlendOutputType)System.Math.Clamp(_outputType.SelectedIndex, 0, 1),
-            BezierSurfaces = _bezierCheck.Checked == true,
+            OutputType = outputType,
+            BezierSurfaces = isMultiple && _bezierCheck.Checked == true,
             ExplicitControl = _explicitControlCheck.Checked == true,
             UDegree = System.Math.Clamp((int)System.Math.Round(_uDegNum.Value), 1, 9),
             USpans = System.Math.Clamp((int)System.Math.Round(_uSpansNum.Value), 1, 32),

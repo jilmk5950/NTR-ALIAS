@@ -179,10 +179,21 @@ public static class AcceleratedSurfaceSolveService
                         AcceleratedFlowMode endFlow = (!isClosedLoop && k == ordered.Count - 1) ? def.Parameters.EndFlow : AcceleratedFlowMode.Default;
 
                         bool segClosed = isClosedLoop && ordered.Count == 1;
+                        bool effectiveBezier = def.Parameters.OutputType == BlendOutputType.MultipleSurfaces && def.Parameters.BezierSurfaces;
+                        int segSamples = DefaultSegmentSamples;
+                        if (effectiveBezier)
+                        {
+                            int uDeg = def.Parameters.EffectiveUDegree;
+                            int uSpans = def.Parameters.EffectiveUSpans;
+                            int expCtrl = def.Parameters.ExplicitControl
+                                ? uDeg + 1 + (uSpans - 1) * System.Math.Max(1, uDeg - 2)
+                                : 36;
+                            segSamples = System.Math.Clamp(System.Math.Max(DefaultSegmentSamples, expCtrl * 2 + 17), DefaultSegmentSamples, 161);
+                        }
                         if (!SurfaceOffsetCurveSolver.TryComputeOffset(
                                 supBrep, face, supportObjId, k, segRef.EdgeIndex,
                                 segCurve, def.Parameters.Length, startFlow, endFlow,
-                                DefaultSegmentSamples, segClosed,
+                                segSamples, segClosed,
                                 out SurfaceOffsetResult? offRes, out string? offErr,
                                 allowStartEdgeAlign: !isClosedLoop && k == 0,
                                 allowEndEdgeAlign: !isClosedLoop && k == ordered.Count - 1,

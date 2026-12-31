@@ -36,6 +36,32 @@ public static class BSplineBasis
     }
 
     /// <summary>
+    /// Counts distinct strictly-interior knot spans on a clamped knot vector of the given degree.
+    /// </summary>
+    public static int CountDistinctSpans(double[] knots, int degree)
+    {
+        ArgumentNullException.ThrowIfNull(knots);
+        int nCtrl = knots.Length - degree - 1;
+        if (nCtrl <= degree)
+            return 1;
+
+        double tMin = knots[degree];
+        double tMax = knots[nCtrl];
+        int distinctInterior = 0;
+        double last = tMin;
+        for (int i = degree + 1; i < nCtrl; i++)
+        {
+            double k = knots[i];
+            if (k > tMin + 1e-9 && k < tMax - 1e-9 && k > last + 1e-9)
+            {
+                distinctInterior++;
+                last = k;
+            }
+        }
+        return distinctInterior + 1;
+    }
+
+    /// <summary>
     /// Creates a clamped knot vector on [0, 1] with interior knot multiplicity chosen to preserve exact C2
     /// inter-patch continuity (multiplicity = degree - 2 for degree >= 4) when decomposed into <paramref name="spans"/>
     /// single-span Bezier patches, bounded so the total control point count never exceeds <paramref name="maxControlPoints"/>.
@@ -45,14 +71,52 @@ public static class BSplineBasis
         if (degree < 1) throw new ArgumentOutOfRangeException(nameof(degree));
         if (spans < 1) throw new ArgumentOutOfRangeException(nameof(spans));
 
-        if (spans <= 1 || degree <= 3)
-            return CreateClampedUniformKnots(degree, spans);
+        if (spans <= 1)
+            return CreateClampedUniformKnots(degree, 1);
 
-        int targetMult = degree - 2;
+        var breaks = new double[spans - 1];
+        for (int s = 1; s < spans; s++)
+            breaks[s - 1] = (double)s / spans;
+
+        return CreateClampedC2BezierKnots(degree, breaks, maxControlPoints);
+    }
+
+    /// <summary>
+    /// Creates a clamped knot vector on [0, 1] at arbitrary sorted strictly-interior break positions with
+    /// interior multiplicity chosen to preserve exact C2 inter-patch continuity (multiplicity = degree - 2 for degree >= 4),
+    /// bounded so the total control point count never exceeds <paramref name="maxControlPoints"/>.
+    /// </summary>
+    public static double[] CreateClampedC2BezierKnots(
+        int degree,
+        IReadOnlyList<double> interiorBreaks,
+        int maxControlPoints)
+    {
+        if (degree < 1) throw new ArgumentOutOfRangeException(nameof(degree));
+        ArgumentNullException.ThrowIfNull(interiorBreaks);
+
+        var clean = new List<double>(interiorBreaks.Count);
+        for (int i = 0; i < interiorBreaks.Count; i++)
+        {
+            double b = interiorBreaks[i];
+            if (b > 1e-6 && b < 1.0 - 1e-6)
+                clean.Add(b);
+        }
+
+        if (clean.Count == 0)
+            return CreateClampedUniformKnots(degree, 1);
+
+        clean.Sort();
+        var unique = new List<double>(clean.Count) { clean[0] };
+        for (int i = 1; i < clean.Count; i++)
+        {
+            if (clean[i] - unique[^1] > 1e-5)
+                unique.Add(clean[i]);
+        }
+
+        int spans = unique.Count + 1;
+        int targetMult = degree <= 3 ? 1 : degree - 2;
         int maxAllowedMult = System.Math.Max(1, (maxControlPoints - degree - 1) / (spans - 1));
         int mult = System.Math.Clamp(targetMult, 1, maxAllowedMult);
-        if (mult <= 1)
-            return CreateClampedUniformKnots(degree, spans);
 
         int nCtrl = degree + 1 + (spans - 1) * mult;
         var knots = new double[nCtrl + degree + 1];
@@ -60,9 +124,9 @@ public static class BSplineBasis
             knots[i] = 0.0;
 
         int write = degree + 1;
-        for (int s = 1; s < spans; s++)
+        for (int s = 0; s < unique.Count; s++)
         {
-            double val = (double)s / spans;
+            double val = unique[s];
             for (int m = 0; m < mult; m++)
                 knots[write++] = val;
         }
@@ -758,9 +822,28 @@ public static class BSplineBasis
         double fairingWeight = 0.0,
         double autoD3Weight = 0.0)
     {
+        return FitCurvePinnedEndsWeighted(
+            parameters, targetPoints, sampleWeights: null, degree, knots, fairingWeight, autoD3Weight);
+    }
+
+    /// <summary>
+    /// Fits a clamped B-Spline curve with per-sample non-negative weights (supporting IRLS minimax fitting),
+    /// pinning the first and last control points exactly to targetPoints[0] and targetPoints[^1].
+    /// </summary>
+    public static Vec3[] FitCurvePinnedEndsWeighted(
+        double[] parameters,
+        Vec3[] targetPoints,
+        double[]? sampleWeights,
+        int degree,
+        double[] knots,
+        double fairingWeight = 0.0,
+        double autoD3Weight = 0.0)
+    {
         ArgumentNullException.ThrowIfNull(knots);
         if (parameters.Length != targetPoints.Length || parameters.Length < 2)
             throw new ArgumentException("Parameters and targetPoints must have identical length >= 2.");
+        if (sampleWeights is not null && sampleWeights.Length != parameters.Length)
+            throw new ArgumentException("sampleWeights must match parameters length.", nameof(sampleWeights));
         if (degree < 1)
             throw new ArgumentOutOfRangeException(nameof(degree));
 
@@ -784,9 +867,13 @@ public static class BSplineBasis
         Span<int> termIdx = stackalloc int[3];
         Span<double> termCoeff = stackalloc double[3];
 
-        // Accumulate least-squares normal equations for interior control points [1 .. nCtrl-2].
+        // Accumulate weighted least-squares normal equations for interior control points [1 .. nCtrl-2].
         for (int s = 0; s < parameters.Length; s++)
         {
+            double sw = sampleWeights is null ? 1.0 : System.Math.Max(sampleWeights[s], 0.0);
+            if (sw <= 0.0)
+                continue;
+
             double t = System.Math.Clamp(parameters[s], knots[degree], knots[nCtrl]);
             int span = FindSpan(nCtrl, degree, knots, t);
             EvaluateBasisDerivativesInto(span, t, degree, knots, 0, n);
@@ -808,17 +895,17 @@ public static class BSplineBasis
                 int idxA = iStart + a;
                 if (idxA <= 0 || idxA >= nCtrl - 1) continue;
                 int row = idxA - 1;
-                double na = n[a];
+                double wna = sw * n[a];
 
-                atb[row, 0] += na * rhs.X;
-                atb[row, 1] += na * rhs.Y;
-                atb[row, 2] += na * rhs.Z;
+                atb[row, 0] += wna * rhs.X;
+                atb[row, 1] += wna * rhs.Y;
+                atb[row, 2] += wna * rhs.Z;
 
                 for (int b = 0; b <= degree; b++)
                 {
                     int idxB = iStart + b;
                     if (idxB <= 0 || idxB >= nCtrl - 1) continue;
-                    ata[row, idxB - 1] += na * n[b];
+                    ata[row, idxB - 1] += wna * n[b];
                 }
             }
         }
@@ -937,16 +1024,34 @@ public static class BSplineBasis
         Vec3? endSurfaceNormal,
         double autoD3Weight = 0.0)
     {
+        return FitCurvePinnedEndsWithTangentPlanesWeighted(
+            parameters, targetPoints, sampleWeights: null, degree, knots,
+            startSurfaceNormal, endSurfaceNormal, autoD3Weight);
+    }
+
+    /// <summary>
+    /// Weighted variant of <see cref="FitCurvePinnedEndsWithTangentPlanes"/> supporting IRLS minimax fitting.
+    /// </summary>
+    public static Vec3[] FitCurvePinnedEndsWithTangentPlanesWeighted(
+        double[] parameters,
+        Vec3[] targetPoints,
+        double[]? sampleWeights,
+        int degree,
+        double[] knots,
+        Vec3? startSurfaceNormal,
+        Vec3? endSurfaceNormal,
+        double autoD3Weight = 0.0)
+    {
         int nCtrl = knots.Length - degree - 1;
         if (nCtrl < 4 || (!startSurfaceNormal.HasValue && !endSurfaceNormal.HasValue))
-            return FitCurvePinnedEnds(parameters, targetPoints, degree, knots, fairingWeight: 0.0, autoD3Weight: autoD3Weight);
+            return FitCurvePinnedEndsWeighted(parameters, targetPoints, sampleWeights, degree, knots, fairingWeight: 0.0, autoD3Weight: autoD3Weight);
 
         Vec3 nStart = Vec3.ZAxis;
         Vec3 nEnd = Vec3.ZAxis;
         bool lockStart = startSurfaceNormal.HasValue && startSurfaceNormal.Value.TryUnitize(out nStart);
         bool lockEnd = endSurfaceNormal.HasValue && endSurfaceNormal.Value.TryUnitize(out nEnd);
         if (!lockStart && !lockEnd)
-            return FitCurvePinnedEnds(parameters, targetPoints, degree, knots, fairingWeight: 0.0, autoD3Weight: autoD3Weight);
+            return FitCurvePinnedEndsWeighted(parameters, targetPoints, sampleWeights, degree, knots, fairingWeight: 0.0, autoD3Weight: autoD3Weight);
 
         static void BuildTangentBasis(Vec3 nrm, out Vec3 t1, out Vec3 t2)
         {
@@ -991,6 +1096,10 @@ public static class BSplineBasis
 
         for (int s = 0; s < parameters.Length; s++)
         {
+            double sw = sampleWeights is null ? 1.0 : System.Math.Max(sampleWeights[s], 0.0);
+            if (sw <= 0.0)
+                continue;
+
             double t = System.Math.Clamp(parameters[s], knots[degree], knots[nCtrl]);
             int span = FindSpan(nCtrl, degree, knots, t);
             EvaluateBasisDerivativesInto(span, t, degree, knots, 0, basis);
@@ -1052,11 +1161,11 @@ public static class BSplineBasis
             {
                 int ca = activeCols[a];
                 double ax = cx[ca], ay = cy[ca], az = cz[ca];
-                atb[ca] += ax * rhs.X + ay * rhs.Y + az * rhs.Z;
+                atb[ca] += sw * (ax * rhs.X + ay * rhs.Y + az * rhs.Z);
                 for (int b = a; b < activeCols.Count; b++)
                 {
                     int cb = activeCols[b];
-                    double val = ax * cx[cb] + ay * cy[cb] + az * cz[cb];
+                    double val = sw * (ax * cx[cb] + ay * cy[cb] + az * cz[cb]);
                     if (ca <= cb) ata[ca, cb] += val;
                     else ata[cb, ca] += val;
                 }
@@ -2430,6 +2539,249 @@ public static class BSplineBasis
         }
 
         return SplitSurfaceU(surf, interiorKnots);
+    }
+
+    /// <summary>
+    /// Splits a B-Spline surface losslessly along V at the sorted strictly-interior parameters `splitParams`,
+    /// re-normalizing each sub-surface's V knot vector to [0, 1].
+    /// </summary>
+    public static List<BSplineSurfaceData> SplitSurfaceV(BSplineSurfaceData surf, IReadOnlyList<double> splitParams)
+    {
+        var valid = new List<double>();
+        double vMin = surf.VKnots[surf.VDegree];
+        double vMax = surf.VKnots[surf.VCount];
+        foreach (double rawV in splitParams)
+        {
+            double v = rawV;
+            for (int ki = surf.VDegree + 1; ki < surf.VCount; ki++)
+            {
+                if (System.Math.Abs(surf.VKnots[ki] - v) <= 1e-5)
+                {
+                    v = surf.VKnots[ki];
+                    break;
+                }
+            }
+
+            if (v > vMin + 1e-6 && v < vMax - 1e-6)
+                valid.Add(v);
+        }
+        valid.Sort();
+
+        if (valid.Count == 0)
+            return new List<BSplineSurfaceData> { surf };
+
+        var unique = new List<double> { valid[0] };
+        for (int i = 1; i < valid.Count; i++)
+        {
+            if (valid[i] - unique[^1] > 1e-5)
+                unique.Add(valid[i]);
+        }
+
+        BSplineSurfaceData work = surf;
+        int q = work.VDegree;
+        foreach (double vBar in unique)
+        {
+            int mult = CountKnotMultiplicity(work.VKnots, vBar);
+            for (int r = mult; r < q; r++)
+                work = InsertKnotV(work, vBar);
+        }
+
+        var boundaries = new List<double> { vMin };
+        boundaries.AddRange(unique);
+        boundaries.Add(vMax);
+
+        var patches = new List<BSplineSurfaceData>(boundaries.Count - 1);
+        int uCount = work.UCount;
+
+        for (int seg = 0; seg < boundaries.Count - 1; seg++)
+        {
+            double t0 = boundaries[seg];
+            double t1 = boundaries[seg + 1];
+            double spanLen = t1 - t0;
+            if (spanLen <= 1e-9) continue;
+
+            int ctrlStart = seg == 0 ? 0 : FirstKnotIndex(work.VKnots, t0) - 1;
+            int ctrlEnd = seg == boundaries.Count - 2
+                ? work.VCount - 1
+                : FirstKnotIndex(work.VKnots, t1) - 1;
+
+            int subCount = ctrlEnd - ctrlStart + 1;
+            if (subCount <= q) continue;
+
+            var subCps = new Vec3[uCount, subCount];
+            var subWeights = work.IsRational ? new double[uCount, subCount] : null;
+            for (int i = 0; i < uCount; i++)
+                for (int j = 0; j < subCount; j++)
+                {
+                    subCps[i, j] = work.ControlPoints[i, ctrlStart + j];
+                    if (subWeights != null && work.Weights != null)
+                        subWeights[i, j] = work.Weights[i, ctrlStart + j];
+                }
+
+            var subKnots = new double[subCount + q + 1];
+            for (int j = 0; j <= q; j++) subKnots[j] = 0.0;
+
+            int interiorCount = subCount - q - 1;
+            int knotStartIdx = seg == 0 ? q + 1 : FirstKnotIndex(work.VKnots, t0) + q;
+            for (int j = 0; j < interiorCount; j++)
+            {
+                double rawK = work.VKnots[knotStartIdx + j];
+                subKnots[q + 1 + j] = System.Math.Clamp((rawK - t0) / spanLen, 0.0, 1.0);
+            }
+
+            for (int j = subCount; j < subKnots.Length; j++) subKnots[j] = 1.0;
+
+            patches.Add(new BSplineSurfaceData
+            {
+                UDegree = work.UDegree,
+                VDegree = q,
+                UKnots = (double[])work.UKnots.Clone(),
+                VKnots = subKnots,
+                ControlPoints = subCps,
+                Weights = subWeights
+            });
+        }
+
+        return patches.Count > 0 ? patches : new List<BSplineSurfaceData> { surf };
+    }
+
+    /// <summary>
+    /// Losslessly decomposes a multi-span B-Spline surface along V into single-span V Bezier patches.
+    /// </summary>
+    public static List<BSplineSurfaceData> DecomposeSurfaceVToBezier(BSplineSurfaceData surf)
+    {
+        if (surf.VSpans <= 1)
+            return new List<BSplineSurfaceData> { surf };
+
+        var interiorKnots = new List<double>();
+        double vMin = surf.VKnots[surf.VDegree];
+        double vMax = surf.VKnots[surf.VCount];
+        for (int j = surf.VDegree + 1; j < surf.VCount; j++)
+        {
+            double k = surf.VKnots[j];
+            if (k > vMin + 1e-6 && k < vMax - 1e-6 &&
+                (interiorKnots.Count == 0 || System.Math.Abs(k - interiorKnots[^1]) > 1e-6))
+            {
+                interiorKnots.Add(k);
+            }
+        }
+
+        return SplitSurfaceV(surf, interiorKnots);
+    }
+
+    /// <summary>
+    /// Losslessly decomposes a B-Spline surface along both U and V into strict 1x1 single-span Bezier patches.
+    /// Has zero V overhead when <see cref="BSplineSurfaceData.VSpans"/> is already 1.
+    /// </summary>
+    public static List<BSplineSurfaceData> DecomposeSurfaceUVToBezier(BSplineSurfaceData surf)
+    {
+        var uPatches = DecomposeSurfaceUToBezier(surf);
+        if (surf.VSpans <= 1)
+            return uPatches;
+
+        var result = new List<BSplineSurfaceData>(uPatches.Count * surf.VSpans);
+        foreach (var uPatch in uPatches)
+            result.AddRange(DecomposeSurfaceVToBezier(uPatch));
+        return result;
+    }
+
+    /// <summary>
+    /// Fits a pinned-end clamped B-Spline curve using Iteratively Reweighted Least Squares (IRLS)
+    /// to minimize peak Euclidean (L-infinity) deviation while monotonically guarding against any degradation.
+    /// </summary>
+    public static Vec3[] FitCurvePinnedEndsIrls(
+        double[] parameters,
+        Vec3[] targetPoints,
+        int degree,
+        double[] knots,
+        double fairingWeight = 0.0,
+        double autoD3Weight = 0.0,
+        Vec3? startSurfaceNormal = null,
+        Vec3? endSurfaceNormal = null,
+        int maxIterations = 4)
+    {
+        bool useTangentPlanes = fairingWeight == 0.0 && (startSurfaceNormal.HasValue || endSurfaceNormal.HasValue);
+
+        Vec3[] SolveWeighted(double[]? weights) => useTangentPlanes
+            ? FitCurvePinnedEndsWithTangentPlanesWeighted(
+                parameters, targetPoints, weights, degree, knots, startSurfaceNormal, endSurfaceNormal, autoD3Weight)
+            : FitCurvePinnedEndsWeighted(
+                parameters, targetPoints, weights, degree, knots, fairingWeight, autoD3Weight);
+
+        Vec3[] bestCtrl = SolveWeighted(null);
+        int nCtrl = knots.Length - degree - 1;
+        int n = parameters.Length;
+        if (maxIterations <= 0 || nCtrl <= 2 || n <= nCtrl)
+            return bestCtrl;
+
+        var errs = new double[n];
+        double EvaluateMaxError(Vec3[] ctrl)
+        {
+            var curve = new BSplineCurveData { Degree = degree, Knots = knots, ControlPoints = ctrl };
+            double maxE = 0.0;
+            for (int s = 0; s < n; s++)
+            {
+                EvaluateCurve(curve, parameters[s], out Vec3 p, out _, out _, out _);
+                double e = Vec3.Distance(p, targetPoints[s]);
+                errs[s] = e;
+                if (e > maxE) maxE = e;
+            }
+            return maxE;
+        }
+
+        double bestMaxErr = EvaluateMaxError(bestCtrl);
+        if (bestMaxErr <= 1e-6)
+            return bestCtrl;
+
+        var weights = new double[n];
+        for (int s = 0; s < n; s++)
+            weights[s] = 1.0;
+
+        const double alpha = 0.75;
+        const double maxWeightRatio = 50.0;
+
+        for (int iter = 0; iter < maxIterations; iter++)
+        {
+            double minW = double.MaxValue;
+            double invMax = 1.0 / System.Math.Max(bestMaxErr, 1e-12);
+            for (int s = 0; s < n; s++)
+            {
+                double ratio = System.Math.Max(errs[s] * invMax, 0.05);
+                weights[s] *= System.Math.Pow(ratio, alpha);
+                if (weights[s] < minW) minW = weights[s];
+            }
+
+            // Clamp dynamic range to [1, 50] for numerical conditioning, then normalize mean weight to 1.0.
+            double invMin = 1.0 / System.Math.Max(minW, 1e-12);
+            double sumW = 0.0;
+            for (int s = 0; s < n; s++)
+            {
+                double w = System.Math.Clamp(weights[s] * invMin, 1.0, maxWeightRatio);
+                weights[s] = w;
+                sumW += w;
+            }
+            double meanScale = n / System.Math.Max(sumW, 1e-12);
+            for (int s = 0; s < n; s++)
+                weights[s] *= meanScale;
+
+            Vec3[] candCtrl = SolveWeighted(weights);
+            double candMaxErr = EvaluateMaxError(candCtrl);
+
+            if (candMaxErr < bestMaxErr * (1.0 - 1e-4))
+            {
+                bestMaxErr = candMaxErr;
+                bestCtrl = candCtrl;
+                if (bestMaxErr <= 1e-6)
+                    break;
+            }
+            else
+            {
+                // Re-populate errs from bestCtrl before next damping step or stop early.
+                break;
+            }
+        }
+
+        return bestCtrl;
     }
 
     private static int CountKnotMultiplicity(double[] knots, double uBar)

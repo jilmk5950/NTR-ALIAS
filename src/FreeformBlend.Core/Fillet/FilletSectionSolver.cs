@@ -496,7 +496,11 @@ public static class FilletSectionSolver
             stations, parameters, effectiveFormFactor, mergedStations, perPatchInputs, positionTolerance,
             side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd, isClosedLoop);
 
-        if (!parameters.ExplicitControl && stations.Count >= 17)
+        bool effectiveBezier = RibbonStructureEngine.EffectiveBezierSurfaces(parameters.OutputType, parameters.BezierSurfaces);
+        if (!parameters.ExplicitControl
+            && parameters.OutputType == BlendOutputType.MultipleSurfaces
+            && !effectiveBezier
+            && stations.Count >= 17)
         {
             var (c1Order, c2Order) = parameters.ResolveSideContinuities();
             bool hasS1 = false, hasS2 = false;
@@ -539,7 +543,7 @@ public static class FilletSectionSolver
         if (parameters.SectionType == FilletSectionType.G1Circular)
         {
             return SolveCircularDegree5(
-                stations, parameters, mergedStations, positionTolerance,
+                stations, parameters, mergedStations, perPatchInputs, positionTolerance,
                 side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd, isClosedLoop);
         }
 
@@ -559,6 +563,7 @@ public static class FilletSectionSolver
         IReadOnlyList<FilletRailStation> stations,
         FilletParameters parameters,
         IReadOnlyList<MultiPatchStation>? mergedStations,
+        IReadOnlyList<(EdgeBoundaryInput Side1, EdgeBoundaryInput Side2)>? perPatchInputs,
         double positionTolerance,
         Vec3? side1AdjStart,
         Vec3? side1AdjEnd,
@@ -566,11 +571,22 @@ public static class FilletSectionSolver
         Vec3? side2AdjEnd,
         bool isClosedLoop)
     {
-        if (!isClosedLoop && parameters.OutputType == BlendOutputType.MultipleSurfaces && mergedStations is { Count: > 2 })
+        bool effectiveBezier = RibbonStructureEngine.EffectiveBezierSurfaces(parameters.OutputType, parameters.BezierSurfaces);
+        if (!isClosedLoop && parameters.OutputType == BlendOutputType.MultipleSurfaces &&
+            ((perPatchInputs is { Count: > 1 }) || mergedStations is { Count: > 2 }) &&
+            (!effectiveBezier || parameters.InteriorFlow != InteriorFlowMode.Free))
         {
             return SolveCircularMultiPatch(
-                stations, parameters, mergedStations, positionTolerance,
+                stations, parameters, mergedStations, perPatchInputs, positionTolerance,
                 side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd);
+        }
+
+        List<double>? mandatoryBreaks = null;
+        if (effectiveBezier && mergedStations is { Count: > 2 })
+        {
+            mandatoryBreaks = new List<double>(mergedStations.Count - 2);
+            for (int k = 1; k < mergedStations.Count - 1; k++)
+                mandatoryBreaks.Add(0.5 * (mergedStations[k].U1 + mergedStations[k].U2));
         }
 
         BSplineSurfaceData surface = FitCircularSegment(
@@ -578,22 +594,29 @@ public static class FilletSectionSolver
             side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd,
             parameters.StartFlow, parameters.EndFlow,
             isClosedLoop,
-            out var side1Metrics, out var side2Metrics);
+            out var side1Metrics, out var side2Metrics,
+            mandatoryBreaks: mandatoryBreaks);
 
-        return FinalizeCircularResult(surface, side1Metrics, side2Metrics, parameters, mergedStations, isClosedLoop);
+        return FinalizeCircularResult(
+            surface, side1Metrics, side2Metrics, parameters, mergedStations, isClosedLoop,
+            skipSplitU: mandatoryBreaks is { Count: > 0 });
     }
 
     private static FilletSolveResult SolveCircularMultiPatch(
         IReadOnlyList<FilletRailStation> stations,
         FilletParameters parameters,
-        IReadOnlyList<MultiPatchStation> mergedStations,
+        IReadOnlyList<MultiPatchStation>? mergedStations,
+        IReadOnlyList<(EdgeBoundaryInput Side1, EdgeBoundaryInput Side2)>? perPatchInputs,
         double positionTolerance,
         Vec3? side1AdjStart,
         Vec3? side1AdjEnd,
         Vec3? side2AdjStart,
         Vec3? side2AdjEnd)
     {
-        int patchCount = mergedStations.Count - 1;
+        int patchCount = perPatchInputs is { Count: > 1 }
+            ? perPatchInputs.Count
+            : mergedStations!.Count - 1;
+        bool hasStations = mergedStations is not null && mergedStations.Count == patchCount + 1;
         EdgeAlignMode interiorAlign = parameters.InteriorFlow switch
         {
             InteriorFlowMode.Edge => EdgeAlignMode.Edge,
@@ -608,9 +631,8 @@ public static class FilletSectionSolver
 
         for (int k = 0; k < patchCount; k++)
         {
-            double u0 = 0.5 * (mergedStations[k].U1 + mergedStations[k].U2);
-            double u1 = 0.5 * (mergedStations[k + 1].U1 + mergedStations[k + 1].U2);
-            var subStations = SliceRailStationsForSegment(stations, u0, u1);
+            double u0 = hasStations ? 0.5 * (mergedStations![k].U1 + mergedStations[k].U2) : (double)k / patchCount;
+            double u1 = hasStations ? 0.5 * (mergedStations![k + 1].U1 + mergedStations[k + 1].U2) : (double)(k + 1) / patchCount;
             EdgeAlignMode segStart = k == 0 ? parameters.StartFlow : interiorAlign;
             EdgeAlignMode segEnd = k == patchCount - 1 ? parameters.EndFlow : interiorAlign;
             Vec3? a1Start = k == 0 ? side1AdjStart : null;
@@ -618,8 +640,30 @@ public static class FilletSectionSolver
             Vec3? a2Start = k == 0 ? side2AdjStart : null;
             Vec3? a2End = k == patchCount - 1 ? side2AdjEnd : null;
 
+            List<FilletRailStation> subStations;
+            if (perPatchInputs is { Count: > 1 } && k < perPatchInputs.Count)
+            {
+                var (subIn1, subIn2) = perPatchInputs[k];
+                subStations = BuildSubStationsFromInputs(stations, subIn1.Samples, subIn2.Samples, u0, u1);
+                if (subIn1.AdjacentStartTangent.HasValue) a1Start = subIn1.AdjacentStartTangent;
+                if (subIn1.AdjacentEndTangent.HasValue) a1End = subIn1.AdjacentEndTangent;
+                if (subIn2.AdjacentStartTangent.HasValue) a2Start = subIn2.AdjacentStartTangent;
+                if (subIn2.AdjacentEndTangent.HasValue) a2End = subIn2.AdjacentEndTangent;
+            }
+            else
+            {
+                subStations = SliceRailStationsForSegment(stations, u0, u1);
+            }
+
+            int segUSpans = parameters.ExplicitControl
+                ? System.Math.Max(1, (System.Math.Max(patchCount, parameters.USpans) / patchCount) + (k < (System.Math.Max(patchCount, parameters.USpans) % patchCount) ? 1 : 0))
+                : 1;
+            var patchParams = parameters.ExplicitControl
+                ? parameters with { USpans = segUSpans }
+                : parameters;
+
             var patch = FitCircularSegment(
-                subStations, parameters, positionTolerance,
+                subStations, patchParams, positionTolerance,
                 a1Start, a1End, a2Start, a2End,
                 segStart, segEnd,
                 isClosedLoop: false,
@@ -630,36 +674,28 @@ public static class FilletSectionSolver
         }
 
         // Enforce exact G0 seam matching across adjacent circular patches.
-        for (int k = 0; k < rawPatches.Count - 1; k++)
-        {
-            var left = rawPatches[k];
-            var right = rawPatches[k + 1];
-            if (left.VCount != right.VCount)
-                continue;
-            int lLast = left.UCount - 1;
-            for (int j = 0; j < left.VCount; j++)
-            {
-                Vec3 mid = 0.5 * (left.ControlPoints[lLast, j] + right.ControlPoints[0, j]);
-                left.ControlPoints[lLast, j] = mid;
-                right.ControlPoints[0, j] = mid;
-            }
-        }
+        RibbonStructureEngine.CoupleG0SeamColumns(rawPatches, isClosedChain: false);
 
-        List<BSplineSurfaceData> finalPatches;
-        if (parameters.BezierSurfaces)
+        bool effectiveBezier = RibbonStructureEngine.EffectiveBezierSurfaces(parameters.OutputType, parameters.BezierSurfaces);
+        List<BSplineSurfaceData> uChainPatches = rawPatches;
+        if (effectiveBezier)
         {
-            finalPatches = new List<BSplineSurfaceData>(rawPatches.Count);
+            uChainPatches = new List<BSplineSurfaceData>(rawPatches.Count);
             foreach (var p in rawPatches)
-                finalPatches.AddRange(BSplineBasis.DecomposeSurfaceUToBezier(p));
-        }
-        else
-        {
-            finalPatches = rawPatches;
+                uChainPatches.AddRange(BSplineBasis.DecomposeSurfaceUToBezier(p));
         }
 
-        BoundaryContinuityMetrics? interMetrics = finalPatches.Count > 1
-            ? MeasureInterPatchContinuityRational(finalPatches)
+        BoundaryContinuityMetrics? interMetrics = uChainPatches.Count > 1
+            ? MeasureInterPatchContinuityRational(uChainPatches)
             : null;
+
+        List<BSplineSurfaceData> finalPatches = uChainPatches;
+        if (effectiveBezier)
+        {
+            finalPatches = new List<BSplineSurfaceData>(uChainPatches.Count);
+            foreach (var p in uChainPatches)
+                finalPatches.AddRange(BSplineBasis.DecomposeSurfaceVToBezier(p));
+        }
 
         double minRadius = MeasureMinimumSectionRadiusAcrossPatches(
             finalPatches, out double minRadiusU, out double minRadiusV, out Vec3 minRadiusPt, out Vec3 minRadiusNrm);
@@ -696,8 +732,8 @@ public static class FilletSectionSolver
         double uEnd)
     {
         double span = System.Math.Max(uEnd - uStart, 1e-6);
-        var sub = new List<FilletRailStation>();
-        const int targetCount = 17;
+        int targetCount = System.Math.Clamp(System.Math.Max(49, stations.Count / 2 + 17), 49, 97);
+        var sub = new List<FilletRailStation>(targetCount);
 
         for (int i = 0; i < targetCount; i++)
         {
@@ -779,7 +815,8 @@ public static class FilletSectionSolver
         EdgeAlignMode endAlign,
         bool isClosedLoop,
         out BoundaryContinuityMetrics side1Metrics,
-        out BoundaryContinuityMetrics side2Metrics)
+        out BoundaryContinuityMetrics side2Metrics,
+        IReadOnlyList<double>? mandatoryBreaks = null)
     {
         int n = stations.Count;
         var uParams = new double[n];
@@ -810,11 +847,13 @@ public static class FilletSectionSolver
         Vec3[] dir1 = EdgeAligner.ComputeDepartureDirections(side1Input, side2Input, startAlign, endAlign, Vec3.ZAxis);
         Vec3[] dir2 = EdgeAligner.ComputeDepartureDirections(side2Input, side1Input, startAlign, endAlign, Vec3.ZAxis);
 
-        Vec3? startConnectPlane = startAlign == EdgeAlignMode.ConnectEnds
-            && EdgeAligner.TryComputeConnectPlaneNormal(side1Samples[0], side2Samples[0], out var startPlaneN)
+        Vec3? startConnectPlane = EdgeAligner.TryResolveEndPlaneNormal(
+            startAlign, side1Samples[0], side2Samples[0],
+            side1AdjStart, side2AdjStart, Vec3.ZAxis, out var startPlaneN)
             ? startPlaneN : null;
-        Vec3? endConnectPlane = endAlign == EdgeAlignMode.ConnectEnds
-            && EdgeAligner.TryComputeConnectPlaneNormal(side1Samples[^1], side2Samples[^1], out var endPlaneN)
+        Vec3? endConnectPlane = EdgeAligner.TryResolveEndPlaneNormal(
+            endAlign, side1Samples[^1], side2Samples[^1],
+            side1AdjEnd, side2AdjEnd, Vec3.ZAxis, out var endPlaneN)
             ? endPlaneN : null;
 
         var rows = new Vec3[6][];
@@ -836,9 +875,12 @@ public static class FilletSectionSolver
             var fitted = new Vec3[6][];
             for (int j = 0; j < 6; j++)
             {
+                bool isBoundaryRow = j == 0 || j == 5;
                 fitted[j] = isClosedLoop
                     ? BSplineBasis.FitClosedC2Curve(uParams, rows[j], uDeg, uKnots)
-                    : BSplineBasis.FitCurvePinnedEnds(uParams, rows[j], uDeg, uKnots);
+                    : (isBoundaryRow
+                        ? BSplineBasis.FitCurvePinnedEndsIrls(uParams, rows[j], uDeg, uKnots)
+                        : BSplineBasis.FitCurvePinnedEnds(uParams, rows[j], uDeg, uKnots));
             }
 
             int uCount = fitted[0].Length;
@@ -868,16 +910,18 @@ public static class FilletSectionSolver
             return surf;
         }
 
+        bool effectiveBezier = RibbonStructureEngine.EffectiveBezierSurfaces(parameters.OutputType, parameters.BezierSurfaces);
+
         BSplineSurfaceData BuildDegree5Circular(int uDeg, int uSpans)
         {
-            bool useC2Bezier = !isClosedLoop && parameters.ExplicitControl && parameters.BezierSurfaces && uSpans > 1 && uDeg >= 4;
+            bool useC2Bezier = parameters.ExplicitControl && effectiveBezier && uSpans > 1 && uDeg >= 4;
             var uKnots = useC2Bezier
                 ? BSplineBasis.CreateClampedC2BezierKnots(uDeg, uSpans, System.Math.Max(uDeg + uSpans, (n * 3) / 4))
                 : BSplineBasis.CreateClampedUniformKnots(uDeg, uSpans);
             return BuildDegree5CircularForKnots(uDeg, uKnots);
         }
 
-        if (isClosedLoop && !parameters.ExplicitControl && n >= 25)
+        if (isClosedLoop && !parameters.ExplicitControl && !effectiveBezier && n >= 25)
         {
             int uDeg = System.Math.Clamp(System.Math.Min(5, n - 1), 1, 5);
             return FitClosedAdaptiveSurface(
@@ -890,10 +934,11 @@ public static class FilletSectionSolver
                 out side1Metrics, out side2Metrics);
         }
 
-        int minSpans = isClosedLoop ? 6 : 1;
+        int minSpans = isClosedLoop ? (effectiveBezier ? 2 : 6) : 1;
         return FitCircularWithOptionalAutoRefine(
-            BuildDegree5Circular, side1Samples, side2Samples, parameters, minUSpans: minSpans, positionTolerance,
-            out side1Metrics, out side2Metrics);
+            BuildDegree5Circular, BuildDegree5CircularForKnots, side1Samples, side2Samples,
+            parameters, effectiveBezier, isClosedLoop, minUSpans: minSpans, positionTolerance,
+            out side1Metrics, out side2Metrics, mandatoryBreaks);
     }
 
     private static BoundaryContinuityMetrics CombineWorstMetrics(BoundaryContinuityMetrics a, BoundaryContinuityMetrics b) =>
@@ -912,15 +957,37 @@ public static class FilletSectionSolver
 
     private static BSplineSurfaceData FitCircularWithOptionalAutoRefine(
         Func<int, int, BSplineSurfaceData> buildSurface,
+        Func<int, double[], BSplineSurfaceData> buildSurfaceForKnots,
         EdgeSample[] side1Samples,
         EdgeSample[] side2Samples,
         FilletParameters parameters,
+        bool effectiveBezier,
+        bool isClosedLoop,
         int minUSpans,
         double positionTolerance,
         out BoundaryContinuityMetrics side1Metrics,
-        out BoundaryContinuityMetrics side2Metrics)
+        out BoundaryContinuityMetrics side2Metrics,
+        IReadOnlyList<double>? mandatoryBreaks = null)
     {
         int sampleCount = side1Samples.Length;
+        double g0Tol = System.Math.Max(positionTolerance, 1e-6);
+
+        RibbonCandidate<(BSplineSurfaceData Surf, BoundaryContinuityMetrics M1, BoundaryContinuityMetrics M2)> EvalCircularKnots(
+            int deg, double[] uKnots)
+        {
+            var surf = buildSurfaceForKnots(deg, uKnots);
+            var (m1, m2) = AnalyzeSurfaceRational(surf, side1Samples, side2Samples);
+            var score = RibbonStructureEngine.ComputePairPriorityScore(
+                m1, m2, side1HasSurface: true, side2HasSurface: true,
+                ContinuityOrder.G1, ContinuityOrder.G1, g0Tol);
+            var sampleU = new double[sampleCount];
+            for (int i = 0; i < sampleCount; i++)
+                sampleU[i] = side1Samples[i].NormalizedU;
+            double[] residuals = ContinuityAnalyzer.EvaluatePairSampleResiduals(
+                surf, side1Samples, side2Samples, ContinuityOrder.G1, ContinuityOrder.G1, g0Tol);
+            return new RibbonCandidate<(BSplineSurfaceData, BoundaryContinuityMetrics, BoundaryContinuityMetrics)>(
+                (surf, m1, m2), score, sampleU, residuals);
+        }
 
         if (parameters.ExplicitControl)
         {
@@ -929,96 +996,66 @@ public static class FilletSectionSolver
             if (uDeg + uSpans > sampleCount)
                 uSpans = System.Math.Max(1, sampleCount - uDeg);
 
+            if (effectiveBezier && (uSpans > 1 || mandatoryBreaks is { Count: > 0 }) && uDeg >= 4)
+            {
+                int maxCtrl = System.Math.Max(uDeg + uSpans, (sampleCount * 3) / 4);
+                var sampleU = new double[sampleCount];
+                for (int i = 0; i < sampleCount; i++) sampleU[i] = side1Samples[i].NormalizedU;
+                double[] curvWeights = RibbonStructureEngine.ComputeBoundaryCurvatureWeights(side1Samples, side2Samples);
+                var solved = RibbonStructureEngine.SolveExplicitOptimizedC2Bezier(
+                    uDeg, uSpans, maxCtrl,
+                    uKnots => EvalCircularKnots(uDeg, uKnots),
+                    sampleU, curvWeights, maxRebalanceIterations: 5,
+                    mandatoryBreaks: mandatoryBreaks);
+                side1Metrics = solved.M1;
+                side2Metrics = solved.M2;
+                return solved.Surf;
+            }
+
             var explicitSurf = buildSurface(uDeg, uSpans);
             (side1Metrics, side2Metrics) = AnalyzeSurfaceRational(explicitSurf, side1Samples, side2Samples);
             return explicitSurf;
         }
 
         int baseUDeg = System.Math.Clamp(System.Math.Min(5, sampleCount - 1), 1, 5);
+
+        if (effectiveBezier)
+        {
+            int maxCtrl = System.Math.Max(baseUDeg + 2, (sampleCount * 3) / 4);
+            var solved = RibbonStructureEngine.SolveAutoAdaptiveC2Bezier(
+                baseUDeg, maxPatches: 24, maxControlPoints: maxCtrl,
+                uKnots => EvalCircularKnots(baseUDeg, uKnots),
+                mandatoryBreaks: mandatoryBreaks,
+                minPatches: isClosedLoop ? 2 : 1);
+            side1Metrics = solved.M1;
+            side2Metrics = solved.M2;
+            return solved.Surf;
+        }
+
         int clampedMinSpans = System.Math.Clamp(minUSpans, 1, System.Math.Max(1, sampleCount - baseUDeg));
-        var first = buildSurface(baseUDeg, clampedMinSpans);
-        (side1Metrics, side2Metrics) = AnalyzeSurfaceRational(first, side1Samples, side2Samples);
-
-        double g0Tol = System.Math.Max(positionTolerance, 1e-6);
-        if (MeetsG0G1(side1Metrics, side2Metrics, g0Tol))
-            return first;
-
         int maxAutoSpans = System.Math.Min(
             24,
             System.Math.Max(clampedMinSpans, (sampleCount - 1) / 2 - baseUDeg));
-        if (maxAutoSpans <= clampedMinSpans)
-            return first;
 
-        BSplineSurfaceData bestSurf = first;
-        BoundaryContinuityMetrics bestM1 = side1Metrics;
-        BoundaryContinuityMetrics bestM2 = side2Metrics;
-        double bestScore = ComputeG0G1Score(bestM1, bestM2, g0Tol);
-        int lastFailSpan = clampedMinSpans;
-
-        int[] presetProbes = { 2, 4, 8, 12, 16, 24 };
-        var probes = new List<int>(presetProbes.Length + 1);
-        foreach (int p in presetProbes)
-        {
-            if (p > clampedMinSpans && p <= maxAutoSpans)
-                probes.Add(p);
-        }
-        if (probes.Count == 0 || probes[^1] < maxAutoSpans)
-            probes.Add(maxAutoSpans);
-
-        foreach (int span in probes)
-        {
-            var cand = buildSurface(baseUDeg, span);
-            var (m1, m2) = AnalyzeSurfaceRational(cand, side1Samples, side2Samples);
-            double score = ComputeG0G1Score(m1, m2, g0Tol);
-            bool meaningfulGain = score < bestScore * 0.85;
-            if (score < bestScore)
+        var best = RibbonStructureEngine.SolveAutoUniformUSpans(
+            baseUDegree: baseUDeg,
+            multiUDegree: baseUDeg,
+            minUSpans: clampedMinSpans,
+            maxUSpans: maxAutoSpans,
+            hintSpan: null,
+            solveNominal: (deg, spans) =>
             {
-                bestScore = score;
-                bestSurf = cand;
-                bestM1 = m1;
-                bestM2 = m2;
-            }
+                var cand = buildSurface(deg, spans);
+                var (m1, m2) = AnalyzeSurfaceRational(cand, side1Samples, side2Samples);
+                var score = RibbonStructureEngine.ComputePairPriorityScore(
+                    m1, m2, side1HasSurface: true, side2HasSurface: true,
+                    ContinuityOrder.G1, ContinuityOrder.G1, g0Tol);
+                return ((cand, m1, m2), score);
+            });
 
-            if (MeetsG0G1(m1, m2, g0Tol))
-            {
-                int lo = lastFailSpan;
-                int hi = span;
-                BSplineSurfaceData minPass = cand;
-                BoundaryContinuityMetrics passM1 = m1;
-                BoundaryContinuityMetrics passM2 = m2;
-
-                for (int iter = 0; iter < 4 && hi - lo > 1; iter++)
-                {
-                    int mid = (lo + hi) / 2;
-                    var midSurf = buildSurface(baseUDeg, mid);
-                    var (mm1, mm2) = AnalyzeSurfaceRational(midSurf, side1Samples, side2Samples);
-                    if (MeetsG0G1(mm1, mm2, g0Tol))
-                    {
-                        hi = mid;
-                        minPass = midSurf;
-                        passM1 = mm1;
-                        passM2 = mm2;
-                    }
-                    else
-                    {
-                        lo = mid;
-                    }
-                }
-
-                side1Metrics = passM1;
-                side2Metrics = passM2;
-                return minPass;
-            }
-
-            if (!meaningfulGain && span >= 8 && bestScore <= 5.0)
-                break;
-
-            lastFailSpan = span;
-        }
-
-        side1Metrics = bestM1;
-        side2Metrics = bestM2;
-        return bestSurf;
+        side1Metrics = best.m1;
+        side2Metrics = best.m2;
+        return best.cand;
     }
 
     private static FilletSolveResult FinalizeCircularResult(
@@ -1027,10 +1064,11 @@ public static class FilletSectionSolver
         BoundaryContinuityMetrics side2Metrics,
         FilletParameters parameters,
         IReadOnlyList<MultiPatchStation>? mergedStations,
-        bool isClosedLoop)
+        bool isClosedLoop,
+        bool skipSplitU = false)
     {
         List<BSplineSurfaceData> patches;
-        if (parameters.OutputType == BlendOutputType.MultipleSurfaces && mergedStations is { Count: > 2 })
+        if (!skipSplitU && parameters.OutputType == BlendOutputType.MultipleSurfaces && mergedStations is { Count: > 2 })
         {
             var splitFracs = new List<double>(mergedStations.Count - 2);
             for (int k = 1; k < mergedStations.Count - 1; k++)
@@ -1042,17 +1080,26 @@ public static class FilletSectionSolver
             patches = new List<BSplineSurfaceData> { surface };
         }
 
-        if (parameters.BezierSurfaces)
+        bool effectiveBezier = RibbonStructureEngine.EffectiveBezierSurfaces(parameters.OutputType, parameters.BezierSurfaces);
+        if (effectiveBezier)
         {
-            var bezierPatches = new List<BSplineSurfaceData>();
+            var uBezier = new List<BSplineSurfaceData>();
             foreach (var p in patches)
-                bezierPatches.AddRange(BSplineBasis.DecomposeSurfaceUToBezier(p));
-            patches = bezierPatches;
+                uBezier.AddRange(BSplineBasis.DecomposeSurfaceUToBezier(p));
+            patches = uBezier;
         }
 
         BoundaryContinuityMetrics? interMetrics = patches.Count > 1
             ? MeasureInterPatchContinuityRational(patches, isClosedLoop)
             : null;
+
+        if (effectiveBezier)
+        {
+            var uvBezier = new List<BSplineSurfaceData>();
+            foreach (var p in patches)
+                uvBezier.AddRange(BSplineBasis.DecomposeSurfaceVToBezier(p));
+            patches = uvBezier;
+        }
 
         double minRadius = MeasureMinimumSectionRadiusAcrossPatches(
             patches, out double minRadiusU, out double minRadiusV, out Vec3 minRadiusPt, out Vec3 minRadiusNrm);
@@ -1132,17 +1179,26 @@ public static class FilletSectionSolver
         BoundaryContinuityMetrics side1Metrics;
         BoundaryContinuityMetrics side2Metrics;
         BlendSolveResult? blendResult = null;
+        bool effectiveBezier = RibbonStructureEngine.EffectiveBezierSurfaces(parameters.OutputType, parameters.BezierSurfaces);
+        bool bakedClosedBreaks = false;
 
-        if (isClosedLoop && !parameters.ExplicitControl && n >= 25)
+        if (isClosedLoop && n >= 25 && (!parameters.ExplicitControl || (effectiveBezier && parameters.USpans > 1 && parameters.UDegree >= 4)))
         {
             var (c1Order, c2Order) = parameters.ResolveSideContinuities();
             bool s1Surf = Array.Exists(s1Samples, s => s.HasSurface);
             bool s2Surf = Array.Exists(s2Samples, s => s.HasSurface);
             int c1 = s1Surf ? (int)c1Order : 0;
             int c2 = s2Surf ? (int)c2Order : 0;
-            int uDeg = System.Math.Clamp(System.Math.Min(5, n - 1), 1, 5);
-            int vDeg = System.Math.Clamp(blendParams.MinimumVDegree(s1Surf, s2Surf), 1, 9);
-            const int vSpans = 1;
+            int uDeg = parameters.ExplicitControl
+                ? System.Math.Clamp(parameters.UDegree, 1, System.Math.Min(9, n - 1))
+                : System.Math.Clamp(System.Math.Min(5, n - 1), 1, 5);
+            int minVDeg = blendParams.MinimumVDegree(s1Surf, s2Surf);
+            int vDeg = parameters.ExplicitControl
+                ? System.Math.Clamp(System.Math.Max(parameters.VDegree, minVDeg), 1, 9)
+                : System.Math.Clamp(minVDeg, 1, 9);
+            int vSpans = parameters.ExplicitControl
+                ? System.Math.Clamp(parameters.VSpans, 1, SingleSpanBlendSolver.MaxExplicitSpans)
+                : 1;
 
             List<double>? seedBreaks = null;
             if (mergedStations is { Count: > 2 })
@@ -1152,12 +1208,57 @@ public static class FilletSectionSolver
                     seedBreaks.Add(0.5 * (mergedStations[k].U1 + mergedStations[k].U2));
             }
 
-            solvedSurface = FitClosedAdaptiveSurface(
-                uKnots => BuildClosedBlendSurfaceForKnots(
-                    side1, side2, s1Samples, s2Samples, blendParams, uKnots, uDeg, vDeg, vSpans, c1, c2),
-                s1Samples, s2Samples,
-                c1, c2, uDeg, seedBreaks, positionTolerance,
-                out side1Metrics, out side2Metrics);
+            if (effectiveBezier)
+            {
+                double g0Tol = System.Math.Max(positionTolerance, 1e-6);
+                var sampleU = new double[n];
+                for (int i = 0; i < n; i++) sampleU[i] = s1Samples[i].NormalizedU;
+                int maxCtrl = System.Math.Max(uDeg + 2, (n * 3) / 4);
+
+                RibbonCandidate<(BSplineSurfaceData Surf, BoundaryContinuityMetrics M1, BoundaryContinuityMetrics M2)> EvalClosedKnots(double[] uKnots)
+                {
+                    var surf = BuildClosedBlendSurfaceForKnots(
+                        side1, side2, s1Samples, s2Samples, blendParams, uKnots, uDeg, vDeg, vSpans, c1, c2);
+                    var (m1, m2) = ContinuityAnalyzer.Analyze(surf, s1Samples, s2Samples);
+                    var score = RibbonStructureEngine.ComputePairPriorityScore(
+                        m1, m2, s1Surf, s2Surf, c1Order, c2Order, g0Tol);
+                    double[] residuals = ContinuityAnalyzer.EvaluatePairSampleResiduals(
+                        surf, s1Samples, s2Samples, c1Order, c2Order, g0Tol);
+                    return new RibbonCandidate<(BSplineSurfaceData, BoundaryContinuityMetrics, BoundaryContinuityMetrics)>(
+                        (surf, m1, m2), score, sampleU, residuals);
+                }
+
+                if (parameters.ExplicitControl)
+                {
+                    double[] curvWeights = RibbonStructureEngine.ComputeBoundaryCurvatureWeights(s1Samples, s2Samples);
+                    var solved = RibbonStructureEngine.SolveExplicitOptimizedC2Bezier(
+                        uDeg, parameters.USpans, maxCtrl, EvalClosedKnots,
+                        sampleU, curvWeights, maxRebalanceIterations: 5,
+                        mandatoryBreaks: seedBreaks);
+                    solvedSurface = solved.Surf;
+                    side1Metrics = solved.M1;
+                    side2Metrics = solved.M2;
+                }
+                else
+                {
+                    var solved = RibbonStructureEngine.SolveAutoAdaptiveC2Bezier(
+                        uDeg, maxPatches: 24, maxControlPoints: maxCtrl, EvalClosedKnots,
+                        mandatoryBreaks: seedBreaks, minPatches: 2);
+                    solvedSurface = solved.Surf;
+                    side1Metrics = solved.M1;
+                    side2Metrics = solved.M2;
+                }
+                bakedClosedBreaks = true;
+            }
+            else
+            {
+                solvedSurface = FitClosedAdaptiveSurface(
+                    uKnots => BuildClosedBlendSurfaceForKnots(
+                        side1, side2, s1Samples, s2Samples, blendParams, uKnots, uDeg, vDeg, vSpans, c1, c2),
+                    s1Samples, s2Samples,
+                    c1, c2, uDeg, seedBreaks, positionTolerance,
+                    out side1Metrics, out side2Metrics);
+            }
         }
         else
         {
@@ -1193,31 +1294,38 @@ public static class FilletSectionSolver
         {
             patches = blendResult.PatchSurfaces;
         }
-        else if (isClosedLoop && parameters.OutputType == BlendOutputType.MultipleSurfaces && mergedStations is { Count: > 2 })
+        else if (isClosedLoop && !bakedClosedBreaks && parameters.OutputType == BlendOutputType.MultipleSurfaces && mergedStations is { Count: > 2 })
         {
             var splitFracs = new List<double>(mergedStations.Count - 2);
             for (int k = 1; k < mergedStations.Count - 1; k++)
                 splitFracs.Add(0.5 * (mergedStations[k].U1 + mergedStations[k].U2));
 
             var splitPatches = BSplineBasis.SplitSurfaceU(solvedSurface, splitFracs);
-            if (parameters.BezierSurfaces)
+            if (effectiveBezier)
             {
-                var bezierPatches = new List<BSplineSurfaceData>(splitPatches.Count);
+                var uBezier = new List<BSplineSurfaceData>(splitPatches.Count);
                 foreach (var p in splitPatches)
-                    bezierPatches.AddRange(BSplineBasis.DecomposeSurfaceUToBezier(p));
-                patches = bezierPatches;
+                    uBezier.AddRange(BSplineBasis.DecomposeSurfaceUToBezier(p));
+                interMetrics = uBezier.Count > 1 ? MeasureInterPatchContinuityRational(uBezier, isClosedLoop: true) : null;
+                var uvBezier = new List<BSplineSurfaceData>(uBezier.Count);
+                foreach (var p in uBezier)
+                    uvBezier.AddRange(BSplineBasis.DecomposeSurfaceVToBezier(p));
+                patches = uvBezier;
             }
             else
             {
                 patches = splitPatches;
+                interMetrics = patches.Count > 1 ? MeasureInterPatchContinuityRational(patches, isClosedLoop: true) : null;
             }
-            interMetrics = patches.Count > 1 ? MeasureInterPatchContinuityRational(patches, isClosedLoop: true) : null;
         }
-        else if (parameters.BezierSurfaces && solvedSurface.USpans > 1)
+        else if (effectiveBezier && (solvedSurface.USpans > 1 || solvedSurface.VSpans > 1))
         {
-            var bezierPatches = BSplineBasis.DecomposeSurfaceUToBezier(solvedSurface);
-            patches = bezierPatches;
-            interMetrics = bezierPatches.Count > 1 ? MeasureInterPatchContinuityRational(bezierPatches, isClosedLoop) : null;
+            var uBezier = BSplineBasis.DecomposeSurfaceUToBezier(solvedSurface);
+            interMetrics = uBezier.Count > 1 ? MeasureInterPatchContinuityRational(uBezier, isClosedLoop) : null;
+            var uvBezier = new List<BSplineSurfaceData>(uBezier.Count);
+            foreach (var p in uBezier)
+                uvBezier.AddRange(BSplineBasis.DecomposeSurfaceVToBezier(p));
+            patches = uvBezier;
         }
         else
         {
@@ -1335,7 +1443,7 @@ public static class FilletSectionSolver
                 ? BlendSurfaceStructure.ExplicitMultiSpan
                 : BlendSurfaceStructure.SingleSpanBezier,
             OutputType = parameters.OutputType,
-            BezierSurfaces = parameters.BezierSurfaces,
+            BezierSurfaces = RibbonStructureEngine.EffectiveBezierSurfaces(parameters.OutputType, parameters.BezierSurfaces),
             UseExactCvToCv = false,
             UDegree = parameters.UDegree,
             USpans = parameters.USpans,
@@ -1516,6 +1624,15 @@ public static class FilletSectionSolver
         Vec3? side2AdjEnd,
         bool isClosedLoop)
     {
+        bool effectiveBezier = RibbonStructureEngine.EffectiveBezierSurfaces(parameters.OutputType, parameters.BezierSurfaces);
+        List<double>? mandatoryBreaks = null;
+        if (effectiveBezier && mergedStations is { Count: > 2 })
+        {
+            mandatoryBreaks = new List<double>(mergedStations.Count - 2);
+            for (int k = 1; k < mergedStations.Count - 1; k++)
+                mandatoryBreaks.Add(0.5 * (mergedStations[k].U1 + mergedStations[k].U2));
+        }
+
         if (!isClosedLoop && parameters.OutputType == BlendOutputType.MultipleSurfaces)
         {
             if (parameters.InteriorFlow != InteriorFlowMode.Free &&
@@ -1535,10 +1652,12 @@ public static class FilletSectionSolver
                     parameters.StartFlow, parameters.EndFlow,
                     minUSpans: segmentCount,
                     isClosedLoop: false,
-                    out var m1, out var m2);
+                    out var m1, out var m2,
+                    mandatoryBreaks: mandatoryBreaks);
 
                 return FinalizeG2CurvatureArcResult(
-                    unified, m1, m2, parameters, effectiveFormFactor, mergedStations, isClosedLoop: false);
+                    unified, m1, m2, parameters, effectiveFormFactor, mergedStations, isClosedLoop: false,
+                    skipSplitU: mandatoryBreaks is { Count: > 0 });
             }
         }
 
@@ -1546,12 +1665,14 @@ public static class FilletSectionSolver
             stations, parameters, effectiveFormFactor, positionTolerance,
             side1AdjStart, side1AdjEnd, side2AdjStart, side2AdjEnd,
             parameters.StartFlow, parameters.EndFlow,
-            minUSpans: isClosedLoop ? 6 : 1,
+            minUSpans: isClosedLoop ? (effectiveBezier ? 2 : 6) : 1,
             isClosedLoop: isClosedLoop,
-            out var side1Metrics, out var side2Metrics);
+            out var side1Metrics, out var side2Metrics,
+            mandatoryBreaks: mandatoryBreaks);
 
         return FinalizeG2CurvatureArcResult(
-            surface, side1Metrics, side2Metrics, parameters, effectiveFormFactor, mergedStations, isClosedLoop);
+            surface, side1Metrics, side2Metrics, parameters, effectiveFormFactor, mergedStations, isClosedLoop,
+            skipSplitU: mandatoryBreaks is { Count: > 0 });
     }
 
     private static FilletSolveResult SolveG2CurvatureArcMultiPatchExplicit(
@@ -1610,8 +1731,11 @@ public static class FilletSectionSolver
             EdgeAlignMode segStart = k == 0 ? parameters.StartFlow : interiorAlign;
             EdgeAlignMode segEnd = k == patchCount - 1 ? parameters.EndFlow : interiorAlign;
 
-            var patchParams = parameters.BezierSurfaces && parameters.ExplicitControl
-                ? parameters with { USpans = 1 }
+            int segUSpans = parameters.ExplicitControl
+                ? System.Math.Max(1, (System.Math.Max(patchCount, parameters.USpans) / patchCount) + (k < (System.Math.Max(patchCount, parameters.USpans) % patchCount) ? 1 : 0))
+                : 1;
+            var patchParams = parameters.ExplicitControl
+                ? parameters with { USpans = segUSpans }
                 : parameters;
 
             var patch = FitG2CurvatureArcSegment(
@@ -1639,16 +1763,13 @@ public static class FilletSectionSolver
         int c2 = Array.Exists(patchSideSamples[0].Side2, s => s.HasSurface) ? (int)c2Order : 0;
         CoupleAdjacentG2ArcPatches(rawPatches, patchSideSamples, c1, c2);
 
-        List<BSplineSurfaceData> finalPatches;
-        if (parameters.BezierSurfaces)
+        bool effectiveBezier = RibbonStructureEngine.EffectiveBezierSurfaces(parameters.OutputType, parameters.BezierSurfaces);
+        List<BSplineSurfaceData> uChainPatches = rawPatches;
+        if (effectiveBezier)
         {
-            finalPatches = new List<BSplineSurfaceData>(rawPatches.Count);
+            uChainPatches = new List<BSplineSurfaceData>(rawPatches.Count);
             foreach (var p in rawPatches)
-                finalPatches.AddRange(BSplineBasis.DecomposeSurfaceUToBezier(p));
-        }
-        else
-        {
-            finalPatches = rawPatches;
+                uChainPatches.AddRange(BSplineBasis.DecomposeSurfaceUToBezier(p));
         }
 
         var worstS1 = new BoundaryContinuityMetrics();
@@ -1660,9 +1781,17 @@ public static class FilletSectionSolver
             worstS2 = CombineWorstMetrics(worstS2, m2);
         }
 
-        BoundaryContinuityMetrics? interMetrics = finalPatches.Count > 1
-            ? MeasureInterPatchContinuityRational(finalPatches)
+        BoundaryContinuityMetrics? interMetrics = uChainPatches.Count > 1
+            ? MeasureInterPatchContinuityRational(uChainPatches)
             : null;
+
+        List<BSplineSurfaceData> finalPatches = uChainPatches;
+        if (effectiveBezier)
+        {
+            finalPatches = new List<BSplineSurfaceData>(uChainPatches.Count);
+            foreach (var p in uChainPatches)
+                finalPatches.AddRange(BSplineBasis.DecomposeSurfaceVToBezier(p));
+        }
 
         double minRadius = MeasureMinimumSectionRadiusAcrossPatches(
             finalPatches, out double minRadiusU, out double minRadiusV, out Vec3 minRadiusPt, out Vec3 minRadiusNrm);
@@ -1821,10 +1950,11 @@ public static class FilletSectionSolver
         FilletParameters parameters,
         double effectiveFormFactor,
         IReadOnlyList<MultiPatchStation>? mergedStations,
-        bool isClosedLoop)
+        bool isClosedLoop,
+        bool skipSplitU = false)
     {
         List<BSplineSurfaceData> patches;
-        if (parameters.OutputType == BlendOutputType.MultipleSurfaces && mergedStations is { Count: > 2 })
+        if (!skipSplitU && parameters.OutputType == BlendOutputType.MultipleSurfaces && mergedStations is { Count: > 2 })
         {
             var splitFracs = new List<double>(mergedStations.Count - 2);
             for (int k = 1; k < mergedStations.Count - 1; k++)
@@ -1836,17 +1966,26 @@ public static class FilletSectionSolver
             patches = new List<BSplineSurfaceData> { surface };
         }
 
-        if (parameters.BezierSurfaces)
+        bool effectiveBezier = RibbonStructureEngine.EffectiveBezierSurfaces(parameters.OutputType, parameters.BezierSurfaces);
+        if (effectiveBezier)
         {
-            var bezierPatches = new List<BSplineSurfaceData>();
+            var uBezier = new List<BSplineSurfaceData>();
             foreach (var p in patches)
-                bezierPatches.AddRange(BSplineBasis.DecomposeSurfaceUToBezier(p));
-            patches = bezierPatches;
+                uBezier.AddRange(BSplineBasis.DecomposeSurfaceUToBezier(p));
+            patches = uBezier;
         }
 
         BoundaryContinuityMetrics? interMetrics = patches.Count > 1
             ? MeasureInterPatchContinuityRational(patches, isClosedLoop)
             : null;
+
+        if (effectiveBezier)
+        {
+            var uvBezier = new List<BSplineSurfaceData>();
+            foreach (var p in patches)
+                uvBezier.AddRange(BSplineBasis.DecomposeSurfaceVToBezier(p));
+            patches = uvBezier;
+        }
 
         double minRadius = MeasureMinimumSectionRadiusAcrossPatches(
             patches, out double minRadiusU, out double minRadiusV, out Vec3 minRadiusPt, out Vec3 minRadiusNrm);
@@ -1891,7 +2030,8 @@ public static class FilletSectionSolver
         int minUSpans,
         bool isClosedLoop,
         out BoundaryContinuityMetrics side1Metrics,
-        out BoundaryContinuityMetrics side2Metrics)
+        out BoundaryContinuityMetrics side2Metrics,
+        IReadOnlyList<double>? mandatoryBreaks = null)
     {
         int n = stations.Count;
         var uParams = new double[n];
@@ -1921,11 +2061,13 @@ public static class FilletSectionSolver
         Vec3[] dir1 = EdgeAligner.ComputeDepartureDirections(side1Input, side2Input, startAlign, endAlign, Vec3.ZAxis);
         Vec3[] dir2 = EdgeAligner.ComputeDepartureDirections(side2Input, side1Input, startAlign, endAlign, Vec3.ZAxis);
 
-        Vec3? startConnectPlane = startAlign == EdgeAlignMode.ConnectEnds
-            && EdgeAligner.TryComputeConnectPlaneNormal(side1Samples[0], side2Samples[0], out var startPlaneN)
+        Vec3? startConnectPlane = EdgeAligner.TryResolveEndPlaneNormal(
+            startAlign, side1Samples[0], side2Samples[0],
+            side1AdjStart, side2AdjStart, Vec3.ZAxis, out var startPlaneN)
             ? startPlaneN : null;
-        Vec3? endConnectPlane = endAlign == EdgeAlignMode.ConnectEnds
-            && EdgeAligner.TryComputeConnectPlaneNormal(side1Samples[^1], side2Samples[^1], out var endPlaneN)
+        Vec3? endConnectPlane = EdgeAligner.TryResolveEndPlaneNormal(
+            endAlign, side1Samples[^1], side2Samples[^1],
+            side1AdjEnd, side2AdjEnd, Vec3.ZAxis, out var endPlaneN)
             ? endPlaneN : null;
 
         var (c1Order, c2Order) = parameters.ResolveSideContinuities();
@@ -2000,15 +2142,18 @@ public static class FilletSectionSolver
 
         BSplineSurfaceData BuildG2ArcSurfaceForKnots(int uDeg, double[] uKnots)
         {
-            int uSpans = System.Math.Max(1, uKnots.Length - 2 * uDeg - 1);
+            int uSpans = BSplineBasis.CountDistinctSpans(uKnots, uDeg);
             int uCount = uKnots.Length - uDeg - 1;
 
             var cps = new Vec3[uCount, vCount];
             for (int j = 0; j < vCount; j++)
             {
+                bool isBoundaryRow = j == 0 || j == vCount - 1;
                 Vec3[] fittedRow = isClosedLoop
                     ? BSplineBasis.FitClosedC2Curve(uParams, rows[j], uDeg, uKnots)
-                    : BSplineBasis.FitCurvePinnedEnds(uParams, rows[j], uDeg, uKnots);
+                    : (isBoundaryRow
+                        ? BSplineBasis.FitCurvePinnedEndsIrls(uParams, rows[j], uDeg, uKnots)
+                        : BSplineBasis.FitCurvePinnedEnds(uParams, rows[j], uDeg, uKnots));
                 for (int i = 0; i < uCount; i++)
                     cps[i, j] = fittedRow[i];
             }
@@ -2063,16 +2208,18 @@ public static class FilletSectionSolver
             return surf;
         }
 
+        bool effectiveBezier = RibbonStructureEngine.EffectiveBezierSurfaces(parameters.OutputType, parameters.BezierSurfaces);
+
         BSplineSurfaceData BuildG2ArcSurface(int uDeg, int uSpans)
         {
-            bool useC2Bezier = !isClosedLoop && parameters.ExplicitControl && parameters.BezierSurfaces && uSpans > 1 && uDeg >= 4;
+            bool useC2Bezier = parameters.ExplicitControl && effectiveBezier && uSpans > 1 && uDeg >= 4;
             var uKnots = useC2Bezier
                 ? BSplineBasis.CreateClampedC2BezierKnots(uDeg, uSpans, System.Math.Max(uDeg + uSpans, (n * 3) / 4))
                 : BSplineBasis.CreateClampedUniformKnots(uDeg, uSpans);
             return BuildG2ArcSurfaceForKnots(uDeg, uKnots);
         }
 
-        if (isClosedLoop && !parameters.ExplicitControl && n >= 25)
+        if (isClosedLoop && !parameters.ExplicitControl && !effectiveBezier && n >= 25)
         {
             int uDeg = System.Math.Clamp(System.Math.Min(5, n - 1), 1, 5);
             return FitClosedAdaptiveSurface(
@@ -2083,23 +2230,46 @@ public static class FilletSectionSolver
         }
 
         return FitG2ArcWithOptionalAutoRefine(
-            BuildG2ArcSurface, side1Samples, side2Samples, c1, c2, parameters, minUSpans, positionTolerance,
-            out side1Metrics, out side2Metrics);
+            BuildG2ArcSurface, BuildG2ArcSurfaceForKnots, side1Samples, side2Samples,
+            c1, c2, parameters, effectiveBezier, isClosedLoop, minUSpans, positionTolerance,
+            out side1Metrics, out side2Metrics, mandatoryBreaks);
     }
 
     private static BSplineSurfaceData FitG2ArcWithOptionalAutoRefine(
         Func<int, int, BSplineSurfaceData> buildSurface,
+        Func<int, double[], BSplineSurfaceData> buildSurfaceForKnots,
         EdgeSample[] side1Samples,
         EdgeSample[] side2Samples,
         int c1,
         int c2,
         FilletParameters parameters,
+        bool effectiveBezier,
+        bool isClosedLoop,
         int minUSpans,
         double positionTolerance,
         out BoundaryContinuityMetrics side1Metrics,
-        out BoundaryContinuityMetrics side2Metrics)
+        out BoundaryContinuityMetrics side2Metrics,
+        IReadOnlyList<double>? mandatoryBreaks = null)
     {
         int sampleCount = side1Samples.Length;
+        double g0Tol = System.Math.Max(positionTolerance, 1e-6);
+        ContinuityOrder o1 = (ContinuityOrder)System.Math.Clamp(c1, 0, 3);
+        ContinuityOrder o2 = (ContinuityOrder)System.Math.Clamp(c2, 0, 3);
+
+        RibbonCandidate<(BSplineSurfaceData Surf, BoundaryContinuityMetrics M1, BoundaryContinuityMetrics M2)> EvalG2ArcKnots(
+            int deg, double[] uKnots)
+        {
+            var surf = buildSurfaceForKnots(deg, uKnots);
+            var (m1, m2) = ContinuityAnalyzer.Analyze(surf, side1Samples, side2Samples);
+            var score = RibbonStructureEngine.ComputePairPriorityScore(
+                m1, m2, c1 > 0, c2 > 0, o1, o2, g0Tol);
+            var sampleU = new double[sampleCount];
+            for (int i = 0; i < sampleCount; i++) sampleU[i] = side1Samples[i].NormalizedU;
+            double[] residuals = ContinuityAnalyzer.EvaluatePairSampleResiduals(
+                surf, side1Samples, side2Samples, o1, o2, g0Tol);
+            return new RibbonCandidate<(BSplineSurfaceData, BoundaryContinuityMetrics, BoundaryContinuityMetrics)>(
+                (surf, m1, m2), score, sampleU, residuals);
+        }
 
         if (parameters.ExplicitControl)
         {
@@ -2108,96 +2278,65 @@ public static class FilletSectionSolver
             if (uDeg + uSpans > sampleCount)
                 uSpans = System.Math.Max(1, sampleCount - uDeg);
 
+            if (effectiveBezier && (uSpans > 1 || mandatoryBreaks is { Count: > 0 }) && uDeg >= 4)
+            {
+                int maxCtrl = System.Math.Max(uDeg + uSpans, (sampleCount * 3) / 4);
+                var sampleU = new double[sampleCount];
+                for (int i = 0; i < sampleCount; i++) sampleU[i] = side1Samples[i].NormalizedU;
+                double[] curvWeights = RibbonStructureEngine.ComputeBoundaryCurvatureWeights(side1Samples, side2Samples);
+                var solved = RibbonStructureEngine.SolveExplicitOptimizedC2Bezier(
+                    uDeg, uSpans, maxCtrl,
+                    uKnots => EvalG2ArcKnots(uDeg, uKnots),
+                    sampleU, curvWeights, maxRebalanceIterations: 5,
+                    mandatoryBreaks: mandatoryBreaks);
+                side1Metrics = solved.M1;
+                side2Metrics = solved.M2;
+                return solved.Surf;
+            }
+
             var explicitSurf = buildSurface(uDeg, uSpans);
             (side1Metrics, side2Metrics) = ContinuityAnalyzer.Analyze(explicitSurf, side1Samples, side2Samples);
             return explicitSurf;
         }
 
         int baseUDeg = System.Math.Clamp(System.Math.Min(5, sampleCount - 1), 1, 5);
+
+        if (effectiveBezier)
+        {
+            int maxCtrl = System.Math.Max(baseUDeg + 2, (sampleCount * 3) / 4);
+            var solved = RibbonStructureEngine.SolveAutoAdaptiveC2Bezier(
+                baseUDeg, maxPatches: 24, maxControlPoints: maxCtrl,
+                uKnots => EvalG2ArcKnots(baseUDeg, uKnots),
+                mandatoryBreaks: mandatoryBreaks,
+                minPatches: isClosedLoop ? 2 : 1);
+            side1Metrics = solved.M1;
+            side2Metrics = solved.M2;
+            return solved.Surf;
+        }
+
         int clampedMinSpans = System.Math.Clamp(minUSpans, 1, System.Math.Max(1, sampleCount - baseUDeg));
-        var first = buildSurface(baseUDeg, clampedMinSpans);
-        (side1Metrics, side2Metrics) = ContinuityAnalyzer.Analyze(first, side1Samples, side2Samples);
-
-        double g0Tol = System.Math.Max(positionTolerance, 1e-6);
-        if (ComputeG0G1G2Score(side1Metrics, side2Metrics, c1, c2, g0Tol) <= 1.0)
-            return first;
-
         int maxAutoSpans = System.Math.Min(
             24,
             System.Math.Max(clampedMinSpans, (sampleCount - 1) / 2 - baseUDeg));
-        if (maxAutoSpans <= clampedMinSpans)
-            return first;
 
-        BSplineSurfaceData bestSurf = first;
-        BoundaryContinuityMetrics bestM1 = side1Metrics;
-        BoundaryContinuityMetrics bestM2 = side2Metrics;
-        double bestScore = ComputeG0G1G2Score(bestM1, bestM2, c1, c2, g0Tol);
-        int lastFailSpan = clampedMinSpans;
-
-        int[] presetProbes = { 2, 4, 8, 12, 16, 24 };
-        var probes = new List<int>(presetProbes.Length + 1);
-        foreach (int p in presetProbes)
-        {
-            if (p > clampedMinSpans && p <= maxAutoSpans)
-                probes.Add(p);
-        }
-        if (probes.Count == 0 || probes[^1] < maxAutoSpans)
-            probes.Add(maxAutoSpans);
-
-        foreach (int span in probes)
-        {
-            var cand = buildSurface(baseUDeg, span);
-            var (m1, m2) = ContinuityAnalyzer.Analyze(cand, side1Samples, side2Samples);
-            double score = ComputeG0G1G2Score(m1, m2, c1, c2, g0Tol);
-            bool meaningfulGain = score < bestScore * 0.85;
-            if (score < bestScore)
+        var best = RibbonStructureEngine.SolveAutoUniformUSpans(
+            baseUDegree: baseUDeg,
+            multiUDegree: baseUDeg,
+            minUSpans: clampedMinSpans,
+            maxUSpans: maxAutoSpans,
+            hintSpan: null,
+            solveNominal: (deg, spans) =>
             {
-                bestScore = score;
-                bestSurf = cand;
-                bestM1 = m1;
-                bestM2 = m2;
-            }
+                var cand = buildSurface(deg, spans);
+                var (m1, m2) = ContinuityAnalyzer.Analyze(cand, side1Samples, side2Samples);
+                var score = RibbonStructureEngine.ComputePairPriorityScore(
+                    m1, m2, c1 > 0, c2 > 0, o1, o2, g0Tol);
+                return ((cand, m1, m2), score);
+            });
 
-            if (score <= 1.0)
-            {
-                int lo = lastFailSpan;
-                int hi = span;
-                BSplineSurfaceData minPass = cand;
-                BoundaryContinuityMetrics passM1 = m1;
-                BoundaryContinuityMetrics passM2 = m2;
-
-                for (int iter = 0; iter < 4 && hi - lo > 1; iter++)
-                {
-                    int mid = (lo + hi) / 2;
-                    var midSurf = buildSurface(baseUDeg, mid);
-                    var (mm1, mm2) = ContinuityAnalyzer.Analyze(midSurf, side1Samples, side2Samples);
-                    if (ComputeG0G1G2Score(mm1, mm2, c1, c2, g0Tol) <= 1.0)
-                    {
-                        hi = mid;
-                        minPass = midSurf;
-                        passM1 = mm1;
-                        passM2 = mm2;
-                    }
-                    else
-                    {
-                        lo = mid;
-                    }
-                }
-
-                side1Metrics = passM1;
-                side2Metrics = passM2;
-                return minPass;
-            }
-
-            if (!meaningfulGain && span >= 8 && bestScore <= 5.0)
-                break;
-
-            lastFailSpan = span;
-        }
-
-        side1Metrics = bestM1;
-        side2Metrics = bestM2;
-        return bestSurf;
+        side1Metrics = best.m1;
+        side2Metrics = best.m2;
+        return best.cand;
     }
 
     private static double ComputeG0G1G2Score(
@@ -4909,14 +5048,14 @@ public static class FilletSectionSolver
         List<BoundaryContinuityMetrics> finalPm1;
         List<BoundaryContinuityMetrics> finalPm2;
 
-        if (parameters.BezierSurfaces)
+        if (RibbonStructureEngine.EffectiveBezierSurfaces(parameters.OutputType, parameters.BezierSurfaces))
         {
             finalPatches = new List<BSplineSurfaceData>(bestPatches.Count * 2);
             finalPm1 = new List<BoundaryContinuityMetrics>(bestPatches.Count * 2);
             finalPm2 = new List<BoundaryContinuityMetrics>(bestPatches.Count * 2);
             for (int k = 0; k < bestPatches.Count; k++)
             {
-                var bez = BSplineBasis.DecomposeSurfaceUToBezier(bestPatches[k]);
+                var bez = BSplineBasis.DecomposeSurfaceUVToBezier(bestPatches[k]);
                 foreach (var bp in bez)
                 {
                     finalPatches.Add(bp);
@@ -5394,7 +5533,7 @@ public static class FilletSectionSolver
 
             var segParams = parameters with
             {
-                OutputType = BlendOutputType.SingleSurface,
+                OutputType = parameters.OutputType,
                 StartFlow = (!isClosedLoop && k == 0) ? parameters.StartFlow : EdgeAlignMode.Default,
                 EndFlow = (!isClosedLoop && k == segCount - 1) ? parameters.EndFlow : EdgeAlignMode.Default
             };

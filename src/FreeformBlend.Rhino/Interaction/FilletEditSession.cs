@@ -47,11 +47,12 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
 
     private readonly RhinoDoc _doc;
     private readonly Guid _existingFilletId;
+    private readonly List<Guid> _existingMemberIds = new();
     private readonly FilletDefinition _initialDefinition;
     private readonly FilletDisplayConduit _conduit;
     private readonly FilletMouseCallback _mouseCallback;
     private readonly FreeformFilletDialog _dialog;
-    private readonly LivePreviewObjectHelper _previewHelper = new();
+    private readonly MultiLivePreviewHelper _previewHelper = new();
     private readonly ViewportInputGuard _inputGuard = new();
     private readonly SessionUndoStack<FilletDefinition> _undoStack =
         new(64, FilletDefinitionUndoComparer.Instance, static d => d.Clone());
@@ -87,6 +88,7 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
         // In Query Edit mode, validate and load stored pre-trim parent snapshots so edits stay non-destructive.
         if (existingFilletId != Guid.Empty)
         {
+            _existingMemberIds.AddRange(GroupedBrepCommitHelper.CollectLiveMemberIds(doc, existingFilletId, _initialDefinition.MemberObjectIds));
             var overrides = FilletDefinition.BuildValidatedPreTrimOverrides(doc, _definition);
             foreach (var kv in overrides)
                 _activePreTrimParents[kv.Key] = kv.Value;
@@ -102,6 +104,8 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
             Set1BoundaryCurves = _set1HighlightCurves,
             Set2BoundaryCurves = _set2HighlightCurves
         };
+        foreach (Guid mid in _existingMemberIds)
+            _conduit.HiddenOriginalObjectIds.Add(mid);
 
         _mouseCallback = new FilletMouseCallback(
             _conduit,
@@ -185,6 +189,7 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
         var session = new FilletEditSession(doc, initialDefinition, existingFilletId, existingDialog);
         ActiveSessionManager.RegisterActive(session);
         FilletHistoryHandler.ActiveEditedFilletId = existingFilletId;
+        FilletHistoryHandler.ActiveEditedGroupFeatureId = initialDefinition.GroupFeatureId;
         session.Begin();
     }
 
@@ -322,9 +327,11 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
         if (objectId == Guid.Empty)
             return false;
 
-        if (_previewHelper.LivePreviewId != Guid.Empty && objectId == _previewHelper.LivePreviewId)
+        if (_previewHelper.LivePreviewIds.Contains(objectId))
             return true;
         if (_existingFilletId != Guid.Empty && objectId == _existingFilletId)
+            return true;
+        if (_existingMemberIds.Contains(objectId))
             return true;
         if (_trimPreviewIdsByParent.ContainsValue(objectId))
             return true;
@@ -337,12 +344,15 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
         if (_closed || _isCommitting || _previewHelper.IsMutating || _isMutatingTrimPreview)
             return;
 
-        if (_previewHelper.LivePreviewId != Guid.Empty && _doc.Objects.FindId(_previewHelper.LivePreviewId) is null)
+        foreach (Guid pid in _previewHelper.LivePreviewIds)
         {
-            _previewHelper.ClearTrackedId();
-            RhinoApp.WriteLine("FreeformFillet: Active preview was deleted; session closed.");
-            CancelAndClose();
-            return;
+            if (pid != Guid.Empty && _doc.Objects.FindId(pid) is null)
+            {
+                _previewHelper.ClearTrackedIds();
+                RhinoApp.WriteLine("FreeformFillet: Active preview was deleted; session closed.");
+                CancelAndClose();
+                return;
+            }
         }
 
         if (_existingFilletId != Guid.Empty && _doc.Objects.FindId(_existingFilletId) is null)
@@ -686,10 +696,10 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
 
             if (syncLiveDocument)
             {
-                bool liveSynced = _previewHelper.SyncBrep(
+                bool liveSynced = _previewHelper.SyncBreps(
                     _doc,
-                    output.Brep,
-                    originalObjectId: _existingFilletId,
+                    output.Breps,
+                    originalObjectIds: _existingMemberIds.Count > 0 ? _existingMemberIds : null,
                     inheritParentIds: _definition.GetDistinctParentIds());
                 _conduit.HasLiveDocumentObject = liveSynced;
                 SyncTrimPreviewObjects();
@@ -894,7 +904,7 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
             Recompute(syncLiveDocument: true);
         }
 
-        if (_currentOutput is null || _currentOutput.Brep is null)
+        if (_currentOutput is null || _currentOutput.Breps.Count == 0)
         {
             RhinoApp.WriteLine("FreeformFillet: Cannot commit because the Surface Fillet failed to solve.");
             return;
@@ -907,6 +917,9 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
 
         var preservedModes = _previewHelper.CaptureModesAndRemove(_doc);
         RemoveAllTrimPreviews();
+
+        if (_definition.GroupFeatureId == Guid.Empty)
+            _definition.GroupFeatureId = Guid.NewGuid();
 
         bool isEditMode = _existingFilletId != Guid.Empty;
         string undoLabel = isEditMode ? "FreeformFilletEdit" : "FreeformFillet";
@@ -924,73 +937,28 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
                     // 1. Apply trimming / COS / untrim restoration inside the single UndoRecord.
                     ApplyParentTrimAndCosOnCommit();
 
-                    // 2. Commit the fillet surface / Brep and metadata.
-                    using var commitBrep = _currentOutput.Brep.DuplicateBrep();
-                    using var nativeHistory = _definition.AutoUpdateHistory
-                        ? FilletHistoryHandler.BuildFilletHistoryRecord(_doc, _definition)
-                        : null;
-                    _definition.UsesNativeHistory = nativeHistory is not null;
+                    // 2. Commit the fillet surfaces (grouped separate Breps when Multiple Surfaces) and metadata.
+                    int groupIndex = GroupedBrepCommitHelper.ResolveGroupIndex(
+                        _doc, _existingMemberIds, _definition.RhinoGroupIndex, needsGroup: _currentOutput.Breps.Count > 1);
 
-                    Guid committedId = Guid.Empty;
-
-                    if (isEditMode)
-                    {
-                        var targetObj = _doc.Objects.FindId(_existingFilletId);
-                        if (targetObj is not null)
+                    GroupedBrepCommitHelper.CommitOrUpdateGroup(
+                        _doc,
+                        _currentOutput.Breps,
+                        _existingMemberIds,
+                        groupIndex,
+                        keepNativeHistory: _definition.AutoUpdateHistory,
+                        buildHistoryRecord: () => FilletHistoryHandler.BuildFilletHistoryRecord(_doc, _definition),
+                        applyMemberAttributes: (rhObj, attrs, memberIdx, allMemberIds, grpIdx, hasNativeHistory) =>
                         {
-                            _definition.OwnerObjectId = _existingFilletId;
-                            using var attrs = targetObj.Attributes.Duplicate();
-                            attrs.Visible = true;
-                            _definition.WriteToAttributes(attrs);
-
-                            bool preparedCopy = BlendHistoryManager.PrepareObjectForManagedReplace(
-                                targetObj,
-                                keepNativeHistory: nativeHistory is not null);
-
-                            using var targetRef = new ObjRef(_doc, _existingFilletId);
-                            if (_doc.Objects.Replace(targetRef, commitBrep))
-                            {
-                                var replaced = _doc.Objects.FindId(_existingFilletId);
-                                if (replaced is not null)
-                                {
-                                    _doc.Objects.ModifyAttributes(replaced, attrs, quiet: true);
-                                    BlendHistoryManager.FinalizeManagedReplaceHistory(replaced, nativeHistory);
-                                }
-                                committedId = _existingFilletId;
-                            }
-                            else
-                            {
-                                BlendHistoryManager.RevertPreparedReplace(targetObj, preparedCopy);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        using var attrs = _doc.CreateDefaultAttributes();
-                        attrs.Visible = true;
-                        _definition.WriteToAttributes(attrs);
-
-                        committedId = nativeHistory is not null
-                            ? _doc.Objects.AddBrep(commitBrep, attrs, nativeHistory, reference: false)
-                            : _doc.Objects.AddBrep(commitBrep, attrs);
-
-                        if (committedId != Guid.Empty)
-                        {
-                            _definition.OwnerObjectId = committedId;
-                            var addedObj = _doc.Objects.FindId(committedId);
-                            if (addedObj is not null)
-                            {
-                                using var updatedAttrs = addedObj.Attributes.Duplicate();
-                                _definition.WriteToAttributes(updatedAttrs);
-                                _doc.Objects.ModifyAttributes(addedObj, updatedAttrs, quiet: true);
-                                if (nativeHistory is not null && !addedObj.HasHistoryRecord())
-                                    addedObj.SetHistory(nativeHistory);
-                            }
-                        }
-                    }
-
-                    if (committedId != Guid.Empty && preservedModes.Count > 0)
-                        LivePreviewObjectHelper.ApplyAnalysisModes(_doc, committedId, preservedModes);
+                            var memberDef = _definition.Clone();
+                            memberDef.OwnerObjectId = rhObj.Id;
+                            memberDef.MemberIndex = memberIdx;
+                            memberDef.MemberObjectIds = new List<Guid>(allMemberIds);
+                            memberDef.RhinoGroupIndex = grpIdx;
+                            memberDef.UsesNativeHistory = hasNativeHistory;
+                            memberDef.WriteToAttributes(attrs);
+                        },
+                        overrideAnalysisModes: preservedModes);
                 });
             });
 
@@ -1275,6 +1243,7 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
         _conduit.HasLiveDocumentObject = false;
         _conduit.IsDraggingWireframe = false;
         _conduit.HiddenOriginalObjectId = Guid.Empty;
+        _conduit.HiddenOriginalObjectIds.Clear();
         _conduit.HiddenTrimParentIds.Clear();
         _conduit.Dispose();
 
@@ -1292,7 +1261,7 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
         }
         else
         {
-            _previewHelper.ClearTrackedId();
+            _previewHelper.ClearTrackedIds();
             _trimPreviewIdsByParent.Clear();
         }
 
@@ -1307,6 +1276,11 @@ public sealed class FilletEditSession : IInteractiveToolSession, IDisposable
 
         if (FilletHistoryHandler.ActiveEditedFilletId == _existingFilletId)
             FilletHistoryHandler.ActiveEditedFilletId = Guid.Empty;
+        if (_definition.GroupFeatureId != Guid.Empty &&
+            FilletHistoryHandler.ActiveEditedGroupFeatureId == _definition.GroupFeatureId)
+        {
+            FilletHistoryHandler.ActiveEditedGroupFeatureId = Guid.Empty;
+        }
         ActiveSessionManager.Unregister(this);
 
         if (!_documentClosing)

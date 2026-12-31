@@ -144,9 +144,11 @@ public sealed class FreeformBlendDialog : Form
     private readonly Button _customSmoothBtn = CreateButton("Smooth CVs");
     private readonly Button _customResetBtn = CreateButton("Reset Custom");
 
-    // 3. Explicit Control
-    private readonly CheckBox _explicitControlCheck = CreateCheckBox("Explicit");
+    // 3. Explicit Control (unified inside Surface Structure on Tab 2)
+    private readonly CheckBox _explicitControlCheck = CreateCheckBox("Explicit Control", "Specify exact U/V degree and span counts");
     private readonly Panel _explicitPanel = new();
+    private readonly Panel _bezierPanel = new();
+    private readonly Panel _shortTolPanel = new();
     private readonly NumericStepper _uDegree = CreateStepper(1, 9, 1, 0, 44, "U Degree");
     private readonly NumericStepper _uSpans = CreateStepper(1, FreeformBlend.Core.Solver.SingleSpanBlendSolver.MaxExplicitSpans, 1, 0, 44, "U Spans");
     private readonly NumericStepper _vDegree = CreateStepper(1, 9, 1, 0, 44, "V Degree");
@@ -494,43 +496,8 @@ public sealed class FreeformBlendDialog : Form
         };
         stack.Items.Add(_customPanel);
 
-        // Section divider: Explicit · Crown · Param
-        stack.Items.Add(MakeSectionHeader("Explicit · Crown · Param"));
-
-        // Explicit toggle + Fairing on a single row
-        stack.Items.Add(new TableLayout
-        {
-            Spacing = new Size(4, 0),
-            Rows =
-            {
-                new TableRow(
-                    new TableCell(_explicitControlCheck, false),
-                    new TableCell(null, true),
-                    new TableCell(MakeLeftLabel("Fairing", 40), false),
-                    new TableCell(_fairingNum, false))
-            }
-        });
-
-        // Explicit U/V Degree & Spans on a single compact row
-        _explicitPanel.Content = new TableLayout
-        {
-            Spacing = new Size(3, 0),
-            Padding = new Padding(2, 0, 0, 1),
-            Rows =
-            {
-                new TableRow(
-                    new TableCell(MakeBoldLabel("U", 12), false),
-                    new TableCell(_uDegree, false),
-                    new TableCell(MakeCenteredMutedLabel("/", 8), false),
-                    new TableCell(_uSpans, false),
-                    new TableCell(null, true),
-                    new TableCell(MakeBoldLabel("V", 12), false),
-                    new TableCell(_vDegree, false),
-                    new TableCell(MakeCenteredMutedLabel("/", 8), false),
-                    new TableCell(_vSpans, false))
-            }
-        };
-        stack.Items.Add(_explicitPanel);
+        // Section divider: Crown · Param
+        stack.Items.Add(MakeSectionHeader("Crown · Param"));
 
         // Crown Mode + Flip on a single row
         stack.Items.Add(new TableLayout
@@ -608,6 +575,52 @@ public sealed class FreeformBlendDialog : Form
             }
         };
 
+        _bezierPanel.Content = new StackLayout
+        {
+            Padding = new Padding(14, 0, 0, 0),
+            Items = { _bezierSurfacesCheck }
+        };
+
+        _shortTolPanel.Content = MakeLabeledRow("Short Tol", _shortEdgeTol, labelWidth: 74, stretchControl: false);
+
+        _explicitPanel.Content = new StackLayout
+        {
+            Orientation = Orientation.Vertical,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Spacing = 3,
+            Padding = new Padding(14, 1, 0, 2),
+            Items =
+            {
+                new TableLayout
+                {
+                    Spacing = new Size(4, 0),
+                    Rows =
+                    {
+                        new TableRow(
+                            new TableCell(MakeLeftLabel("U Deg", 38), false),
+                            new TableCell(_uDegree, false),
+                            new TableCell(null, true),
+                            new TableCell(MakeLeftLabel("U Spans", 48), false),
+                            new TableCell(_uSpans, false))
+                    }
+                },
+                new TableLayout
+                {
+                    Spacing = new Size(4, 0),
+                    Rows =
+                    {
+                        new TableRow(
+                            new TableCell(MakeLeftLabel("V Deg", 38), false),
+                            new TableCell(_vDegree, false),
+                            new TableCell(null, true),
+                            new TableCell(MakeLeftLabel("V Spans", 48), false),
+                            new TableCell(_vSpans, false))
+                    }
+                },
+                MakeLabeledRow("Fairing", _fairingNum, labelWidth: 46, stretchControl: false)
+            }
+        };
+
         var stack = new StackLayout
         {
             Orientation = Orientation.Vertical,
@@ -625,9 +638,12 @@ public sealed class FreeformBlendDialog : Form
                 MakeCheckPairRow(_flipSide1, _flipSide2),
                 new Panel { Height = 2 },
                 MakeSectionHeader("Surface Structure"),
-                MakeLabeledRow("Type", _outputType, labelWidth: 54),
-                MakeCheckPairRow(_bezierSurfacesCheck, _exactCvCheck),
-                MakeLabeledRow("Short Tol", _shortEdgeTol, labelWidth: 54, stretchControl: false)
+                MakeLabeledRow("Output Type", _outputType, labelWidth: 74),
+                _bezierPanel,
+                _shortTolPanel,
+                _explicitControlCheck,
+                _explicitPanel,
+                _exactCvCheck
             }
         };
 
@@ -1442,7 +1458,10 @@ public sealed class FreeformBlendDialog : Form
 
         bool isMultiple = _outputType.SelectedIndex == (int)BlendOutputType.MultipleSurfaces;
         _interiorFlow.Enabled = isMultiple;
+        _bezierPanel.Visible = isMultiple;
         _bezierSurfacesCheck.Enabled = isMultiple;
+        _shortTolPanel.Visible = isMultiple;
+        _shortEdgeTol.Enabled = isMultiple;
         _uSpans.Enabled = true;
         _vSpans.Enabled = true;
 
@@ -1533,42 +1552,15 @@ public sealed class FreeformBlendDialog : Form
         _customFree3DCheck.ToolTip = cvTip;
         _customSmoothBtn.ToolTip = isMultiPatch ? cvTip : "Smooth internal CVs";
 
-        if (r.PatchSurfaces is { Count: > 1 } multiPatches)
+        int surfCount = r.PatchSurfaces is { Count: > 0 } ps ? ps.Count : 1;
+        string exactTag = (r.UsedExactCvSide1, r.UsedExactCvSide2) switch
         {
-            bool allBezier = true;
-            foreach (var patch in multiPatches)
-            {
-                if (!patch.IsSingleSpan)
-                {
-                    allBezier = false;
-                    break;
-                }
-            }
-
-            if (allBezier)
-            {
-                _spanStatusLabel.Text = $"Multiple ({multiPatches.Count} Bezier) {r.EffectiveUDegree}x{r.EffectiveVDegree}";
-            }
-            else
-            {
-                int totalUSpans = 0;
-                foreach (var patch in multiPatches)
-                    totalUSpans += patch.USpans;
-                _spanStatusLabel.Text = $"Multiple ({multiPatches.Count} Multi-Span, {totalUSpans} U-spans) {r.EffectiveUDegree}x{r.EffectiveVDegree}";
-            }
-        }
-        else
-        {
-            string spanKind = r.Surface.IsSingleSpan ? "Single-Span" : $"Multi ({r.EffectiveUSpans}x{r.EffectiveVSpans})";
-            string exactTag = (r.UsedExactCvSide1, r.UsedExactCvSide2) switch
-            {
-                (true, true) => "Exact CV | ",
-                (true, false) => "Exact S1 | ",
-                (false, true) => "Exact S2 | ",
-                _ => ""
-            };
-            _spanStatusLabel.Text = $"{exactTag}{spanKind} {r.EffectiveUDegree}x{r.EffectiveVDegree} ({r.Surface.UCount}x{r.Surface.VCount} CVs)";
-        }
+            (true, true) => "Exact CV · ",
+            (true, false) => "Exact S1 · ",
+            (false, true) => "Exact S2 · ",
+            _ => ""
+        };
+        _spanStatusLabel.Text = $"{exactTag}{surfCount} surf · U deg {r.EffectiveUDegree} ({r.EffectiveUSpans} sp) · V deg {r.EffectiveVDegree} ({r.EffectiveVSpans} sp)";
 
         var m1 = r.Side1Metrics;
         var m2 = r.Side2Metrics;
@@ -1665,7 +1657,7 @@ public sealed class FreeformBlendDialog : Form
                 ? BlendSurfaceStructure.ExplicitMultiSpan
                 : BlendSurfaceStructure.SingleSpanBezier,
             OutputType = (BlendOutputType)System.Math.Max(0, _outputType.SelectedIndex),
-            BezierSurfaces = _bezierSurfacesCheck.Checked == true,
+            BezierSurfaces = _outputType.SelectedIndex == (int)BlendOutputType.MultipleSurfaces && _bezierSurfacesCheck.Checked == true,
             UseExactCvToCv = _exactCvCheck.Checked == true,
             UDegree = (int)_uDegree.Value,
             USpans = (int)_uSpans.Value,

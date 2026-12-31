@@ -281,8 +281,8 @@ public sealed record BlendParameters
     public double CrownShape { get; init; } = 1.0;         // 0.2..2.0 (1.0 = standard, >1 wider/fuller roof, <1 narrower/sharper peak)
     public double CrownPosition { get; init; } = 0.0;      // -1.0..1.0 (0.0 = centered, <0 toward Side 1, >0 toward Side 2)
 
-    // Explicit Control & Surface Structure
-    public bool ExplicitControl { get; init; } = true;
+    // Explicit Control & Surface Structure (unified default: ExplicitControl = false / Auto Structure)
+    public bool ExplicitControl { get; init; } = false;
     public BlendSurfaceStructure SurfaceStructure { get; init; } = BlendSurfaceStructure.SingleSpanBezier;
     public BlendOutputType OutputType { get; init; } = BlendOutputType.SingleSurface;
     public bool BezierSurfaces { get; init; } = false;

@@ -4,6 +4,7 @@ using FreeformBlend.Core.Align;
 using FreeformBlend.Core.Analysis;
 using FreeformBlend.Core.Math;
 using FreeformBlend.Core.Models;
+using FreeformBlend.Core.Solver;
 
 namespace FreeformBlend.Core.Rail;
 
@@ -310,15 +311,17 @@ public static class RailSolver
             minUDeg = System.Math.Max(minUDeg, intCount >= 2 ? 3 : 2);
 
         // U runs along Rails (slots 2 & 3); V runs along Gens (slots 0 & 1 + interior gens).
-        InferAxisStructure(
-            slots[2], effCont[2], parameters.Rail1.Rebuild,
-            slots[3], effCont[3], parameters.Rail2.Rebuild,
-            minUDeg, uRebuilt, out int baseUDeg, out int baseUSpans);
+        PatchAutoRefinementEngine.InferAxisStructure(
+            slots[2], effCont[2] == RailEdgeContinuity.Free, parameters.Rail1.Rebuild,
+            slots[3], effCont[3] == RailEdgeContinuity.Free, parameters.Rail2.Rebuild,
+            minUDeg, uRebuilt, defaultUnknownDegree: 3, maxAutoInitialSpans: MaxAutoInitialSpans,
+            out int baseUDeg, out int baseUSpans);
 
-        InferAxisStructure(
-            slots[0], effCont[0], parameters.Gen1.Rebuild,
-            slots[1], effCont[1], parameters.Gen2.Rebuild,
-            minVDeg, vRebuilt, out int baseVDeg, out int baseVSpans);
+        PatchAutoRefinementEngine.InferAxisStructure(
+            slots[0], effCont[0] == RailEdgeContinuity.Free, parameters.Gen1.Rebuild,
+            slots[1], effCont[1] == RailEdgeContinuity.Free, parameters.Gen2.Rebuild,
+            minVDeg, vRebuilt, defaultUnknownDegree: 3, maxAutoInitialSpans: MaxAutoInitialSpans,
+            out int baseVDeg, out int baseVSpans);
 
         if (intCount > 0)
         {
@@ -357,171 +360,111 @@ public static class RailSolver
         // Build the dense kinematic sweep grid once and share it across all Auto refinement iterations.
         var sweepCache = RailSweepBuilder.BuildSweepGrid(input, parameters, alignMonoToRailSurface, gridU: 49, gridV: 49);
 
-        var best = SolveFixedKnots(
-            input, slots, effCont, parameters, baseUDeg, curUKnots, baseVDeg, curVKnots,
-            alignMonoToRailSurface, monoGenShifted, positionTolerance, sweepCache, maxGnIter: MaxAutoProbeGaussNewtonIterations, warnings);
-        if (!best.Success || best.Surface == null)
-            return best;
-
         // Capture a bounding envelope from the kinematic sweep grid so ill-conditioned knot insertions never explode CVs.
         ComputeGridBounds(sweepCache.GridPts, out Vec3 envMin, out Vec3 envMax, out double envDiag);
         double envMargin = System.Math.Max(envDiag * 3.0, 1.0);
 
         double g0Tol = System.Math.Max(positionTolerance, 1e-6);
-        double bestScore = ComputeWorstToleranceScore(best, effCont, g0Tol, out bool uNeedsRefine, out bool vNeedsRefine);
-        if (bestScore <= 1.0)
-            return best;
-
         int maxNew = System.Math.Clamp(parameters.MaxNewSpans, 0, MaxAutoNewSpansLimit);
-        int uInserted = 0;
-        int vInserted = 0;
-        int stagnantCount = 0;
-        var curResult = best;
 
-        while (bestScore > 1.0)
+        static ContinuityOrder? ToOrder(RailEdgeContinuity c) => c switch
         {
-            bool canInsertU = uNeedsRefine && uInserted < maxNew;
-            bool canInsertV = vNeedsRefine && vInserted < maxNew;
-            if (!canInsertU && !canInsertV)
-                break;
+            RailEdgeContinuity.G0 => ContinuityOrder.G0,
+            RailEdgeContinuity.G1 => ContinuityOrder.G1,
+            RailEdgeContinuity.G2 => ContinuityOrder.G2,
+            _ => null
+        };
 
-            int curNU = curUKnots.Length - baseUDeg - 1;
-            int curNV = curVKnots.Length - baseVDeg - 1;
-            int nextNU = curNU + (canInsertU ? 1 : 0);
-            int nextNV = curNV + (canInsertV ? 1 : 0);
-
-            if (nextNU * nextNV > effectiveMaxAutoCvs)
+        RailSolveResult best = PatchAutoRefinementEngine.RunIterativeRefinement(
+            baseUDeg, baseVDeg, curUKnots, curVKnots,
+            maxNewSpans: maxNew,
+            insertAtMidpoint: parameters.InsertAtMidpoint,
+            maxAutoTotalCvs: effectiveMaxAutoCvs,
+            solveStep: (uKnots, vKnots) =>
             {
-                if (canInsertU && canInsertV)
-                {
-                    double uWorst = System.Math.Max(
-                        SlotToleranceRatio(curResult.Rail1Metrics, effCont[2], g0Tol),
-                        SlotToleranceRatio(curResult.Rail2Metrics, effCont[3], g0Tol));
-                    double vWorst = System.Math.Max(
-                        SlotToleranceRatio(curResult.Gen1Metrics, effCont[0], g0Tol),
-                        SlotToleranceRatio(curResult.Gen2Metrics, effCont[1], g0Tol));
+                var res = SolveFixedKnots(
+                    input, slots, effCont, parameters, baseUDeg, uKnots, baseVDeg, vKnots,
+                    alignMonoToRailSurface, monoGenShifted, positionTolerance, sweepCache,
+                    maxGnIter: MaxAutoProbeGaussNewtonIterations, warnings);
+                if (!res.Success || res.Surface == null)
+                    return new PatchRefinementStep<RailSolveResult>(res, null, false, double.MaxValue, false, false, 0.0, 0.0);
 
-                    if (uWorst >= vWorst && (curNU + 1) * curNV <= effectiveMaxAutoCvs)
-                        canInsertV = false;
-                    else if ((curNV + 1) * curNU <= effectiveMaxAutoCvs)
-                        canInsertU = false;
-                    else
-                        break;
-                }
-                else
-                {
-                    break;
-                }
-            }
-
-            double[] nextUKnots = curUKnots;
-            double[] nextVKnots = curVKnots;
-            int nextUInserted = uInserted;
-            int nextVInserted = vInserted;
-
-            double worstIntRatio = 0.0;
-            double worstIntU = 0.5;
-            double worstIntV = 0.5;
-            if (intCount > 0)
+                double score = ComputeWorstToleranceScore(res, effCont, g0Tol, out bool uNeeds, out bool vNeeds);
+                double uWorst = System.Math.Max(
+                    SlotToleranceRatio(res.Rail1Metrics, effCont[2], g0Tol),
+                    SlotToleranceRatio(res.Rail2Metrics, effCont[3], g0Tol));
+                double vWorst = System.Math.Max(
+                    SlotToleranceRatio(res.Gen1Metrics, effCont[0], g0Tol),
+                    SlotToleranceRatio(res.Gen2Metrics, effCont[1], g0Tol));
+                return new PatchRefinementStep<RailSolveResult>(res, res.Surface, true, score, uNeeds, vNeeds, uWorst, vWorst);
+            },
+            findWorstParameters: (curRes, surf, needU, needV) =>
             {
-                FindWorstInteriorGenError(
-                    curResult.Surface!, input, parameters, monoGenShifted, positionTolerance, g0Tol,
-                    out worstIntRatio, out worstIntU, out worstIntV);
-            }
-
-            if (canInsertU)
-            {
-                double tWorstU = FindWorstAxisParameter(
-                    curResult.Surface!,
-                    slots[2], SlotSides[2], effCont[2],
-                    slots[3], SlotSides[3], effCont[3],
-                    g0Tol, out double bestURatio);
-                if (worstIntRatio > bestURatio)
+                double worstIntRatio = 0.0;
+                double worstIntU = 0.5;
+                double worstIntV = 0.5;
+                if (intCount > 0)
                 {
-                    bestURatio = worstIntRatio;
-                    tWorstU = worstIntU;
+                    FindWorstInteriorGenError(
+                        surf, input, parameters, monoGenShifted, positionTolerance, g0Tol,
+                        out worstIntRatio, out worstIntU, out worstIntV);
                 }
-                double r0Cross = SlotCrossToleranceRatio(curResult.Gen1Metrics, effCont[0]);
-                double r1Cross = SlotCrossToleranceRatio(curResult.Gen2Metrics, effCont[1]);
-                if (r0Cross > bestURatio)
+
+                double tWorstU = 0.5;
+                if (needU)
                 {
-                    bestURatio = r0Cross;
-                    tWorstU = 0.05;
+                    tWorstU = PatchAutoRefinementEngine.FindWorstAxisParameter(
+                        surf,
+                        slots[2], SlotSides[2], ToOrder(effCont[2]),
+                        slots[3], SlotSides[3], ToOrder(effCont[3]),
+                        g0Tol, out double bestURatio);
+                    if (worstIntRatio > bestURatio)
+                    {
+                        bestURatio = worstIntRatio;
+                        tWorstU = worstIntU;
+                    }
+                    double r0Cross = SlotCrossToleranceRatio(curRes.Gen1Metrics, effCont[0]);
+                    double r1Cross = SlotCrossToleranceRatio(curRes.Gen2Metrics, effCont[1]);
+                    if (r0Cross > bestURatio)
+                    {
+                        bestURatio = r0Cross;
+                        tWorstU = 0.05;
+                    }
+                    if (r1Cross > bestURatio)
+                        tWorstU = 0.95;
                 }
-                if (r1Cross > bestURatio)
-                    tWorstU = 0.95;
 
-                double tInsU = ComputeInsertionKnot(curUKnots, baseUDeg, tWorstU, parameters.InsertAtMidpoint);
-                nextUKnots = InsertSimpleKnot(curUKnots, tInsU);
-                nextUInserted++;
-            }
-
-            if (canInsertV)
-            {
-                double tWorstV = FindWorstAxisParameter(
-                    curResult.Surface!,
-                    slots[0], SlotSides[0], effCont[0],
-                    slots[1], SlotSides[1], effCont[1],
-                    g0Tol, out double bestVRatio);
-                if (worstIntRatio > bestVRatio)
+                double tWorstV = 0.5;
+                if (needV)
                 {
-                    bestVRatio = worstIntRatio;
-                    tWorstV = worstIntV;
+                    tWorstV = PatchAutoRefinementEngine.FindWorstAxisParameter(
+                        surf,
+                        slots[0], SlotSides[0], ToOrder(effCont[0]),
+                        slots[1], SlotSides[1], ToOrder(effCont[1]),
+                        g0Tol, out double bestVRatio);
+                    if (worstIntRatio > bestVRatio)
+                    {
+                        bestVRatio = worstIntRatio;
+                        tWorstV = worstIntV;
+                    }
+                    double r2Cross = SlotCrossToleranceRatio(curRes.Rail1Metrics, effCont[2]);
+                    double r3Cross = SlotCrossToleranceRatio(curRes.Rail2Metrics, effCont[3]);
+                    if (r2Cross > bestVRatio)
+                    {
+                        bestVRatio = r2Cross;
+                        tWorstV = 0.05;
+                    }
+                    if (r3Cross > bestVRatio)
+                        tWorstV = 0.95;
                 }
-                double r2Cross = SlotCrossToleranceRatio(curResult.Rail1Metrics, effCont[2]);
-                double r3Cross = SlotCrossToleranceRatio(curResult.Rail2Metrics, effCont[3]);
-                if (r2Cross > bestVRatio)
-                {
-                    bestVRatio = r2Cross;
-                    tWorstV = 0.05;
-                }
-                if (r3Cross > bestVRatio)
-                    tWorstV = 0.95;
 
-                double tInsV = ComputeInsertionKnot(curVKnots, baseVDeg, tWorstV, parameters.InsertAtMidpoint);
-                nextVKnots = InsertSimpleKnot(curVKnots, tInsV);
-                nextVInserted++;
-            }
+                return (tWorstU, tWorstV);
+            },
+            acceptSurfaceGuard: surf => PatchAutoRefinementEngine.IsControlNetBounded(surf, envMin, envMax, envMargin),
+            maxStagnantSteps: 2,
+            out bool exhaustedMaxNew);
 
-            var cand = SolveFixedKnots(
-                input, slots, effCont, parameters, baseUDeg, nextUKnots, baseVDeg, nextVKnots,
-                alignMonoToRailSurface, monoGenShifted, positionTolerance, sweepCache, maxGnIter: MaxAutoProbeGaussNewtonIterations, warnings);
-            if (!cand.Success || cand.Surface == null || !IsControlNetBounded(cand.Surface, envMin, envMax, envMargin))
-                break;
-
-            double candScore = ComputeWorstToleranceScore(cand, effCont, g0Tol, out bool nextUNeeds, out bool nextVNeeds);
-
-            curResult = cand;
-            curUKnots = nextUKnots;
-            curVKnots = nextVKnots;
-            uInserted = nextUInserted;
-            vInserted = nextVInserted;
-            uNeedsRefine = nextUNeeds;
-            vNeedsRefine = nextVNeeds;
-
-            if (candScore < bestScore * 0.985)
-            {
-                best = cand;
-                bestScore = candScore;
-                stagnantCount = 0;
-            }
-            else
-            {
-                if (candScore < bestScore)
-                {
-                    best = cand;
-                    bestScore = candScore;
-                }
-                stagnantCount++;
-                if (stagnantCount >= 2)
-                    break;
-            }
-
-            if (candScore <= 1.0)
-                return cand;
-        }
-
-        if (bestScore > 1.0 && ((uNeedsRefine && uInserted >= maxNew) || (vNeedsRefine && vInserted >= maxNew)))
+        if (exhaustedMaxNew)
         {
             var finalWarnings = new List<string>(best.Warnings.Count + 1);
             finalWarnings.AddRange(best.Warnings);
@@ -1868,46 +1811,6 @@ public static class RailSolver
         return Vec3.Distance(g, r);
     }
 
-    private static void InferAxisStructure(
-        EdgeBoundaryInput? edgeA,
-        RailEdgeContinuity contA,
-        bool rebuildA,
-        EdgeBoundaryInput? edgeB,
-        RailEdgeContinuity contB,
-        bool rebuildB,
-        int minDeg,
-        bool axisRebuilt,
-        out int deg,
-        out int spans)
-    {
-        int maxNaturalDeg = 0;
-        int maxNaturalSpans = 1;
-
-        void Probe(EdgeBoundaryInput? edge, RailEdgeContinuity cont, bool rebuild)
-        {
-            if (edge == null || cont == RailEdgeContinuity.Free || rebuild)
-                return;
-
-            if (edge.UntrimmedStrip != null)
-            {
-                maxNaturalDeg = System.Math.Max(maxNaturalDeg, edge.UntrimmedStrip.AlongDegree);
-                maxNaturalSpans = System.Math.Max(maxNaturalSpans, edge.UntrimmedStrip.AlongSpans);
-            }
-            else if (edge.ExactCurve != null)
-            {
-                maxNaturalDeg = System.Math.Max(maxNaturalDeg, edge.ExactCurve.Degree);
-                maxNaturalSpans = System.Math.Max(maxNaturalSpans, edge.ExactCurve.Spans);
-            }
-        }
-
-        Probe(edgeA, contA, rebuildA);
-        Probe(edgeB, contB, rebuildB);
-
-        int defaultDeg = maxNaturalDeg > 0 ? maxNaturalDeg : 3;
-        deg = System.Math.Clamp(System.Math.Max(defaultDeg, minDeg), 1, 9);
-        spans = axisRebuilt ? 1 : System.Math.Clamp(maxNaturalSpans, 1, MaxAutoInitialSpans);
-    }
-
     private static int RequiredRowsForSlot(RailEdgeContinuity c) => c switch
     {
         RailEdgeContinuity.Free => 0,
@@ -2161,24 +2064,6 @@ public static class RailSolver
         diagonal = Vec3.Distance(minPt, maxPt);
     }
 
-    private static bool IsControlNetBounded(BSplineSurfaceData surface, Vec3 minPt, Vec3 maxPt, double margin)
-    {
-        double x0 = minPt.X - margin, y0 = minPt.Y - margin, z0 = minPt.Z - margin;
-        double x1 = maxPt.X + margin, y1 = maxPt.Y + margin, z1 = maxPt.Z + margin;
-        for (int i = 0; i < surface.UCount; i++)
-        {
-            for (int j = 0; j < surface.VCount; j++)
-            {
-                Vec3 p = surface.ControlPoints[i, j];
-                if (!double.IsFinite(p.X) || !double.IsFinite(p.Y) || !double.IsFinite(p.Z))
-                    return false;
-                if (p.X < x0 || p.X > x1 || p.Y < y0 || p.Y > y1 || p.Z < z0 || p.Z > z1)
-                    return false;
-            }
-        }
-        return true;
-    }
-
     private static double SlotCrossToleranceRatio(BoundaryContinuityMetrics m, RailEdgeContinuity cont)
     {
         if (cont < RailEdgeContinuity.G1)
@@ -2238,131 +2123,6 @@ public static class RailSolver
         }
 
         return ratio;
-    }
-
-    private static double FindWorstAxisParameter(
-        BSplineSurfaceData surface,
-        EdgeBoundaryInput? edgeA,
-        SurfaceBoundarySide sideA,
-        RailEdgeContinuity contA,
-        EdgeBoundaryInput? edgeB,
-        SurfaceBoundarySide sideB,
-        RailEdgeContinuity contB,
-        double g0Tol,
-        out double worstRatio)
-    {
-        FindWorstBoundaryParameter(surface, edgeA, sideA, contA, g0Tol, out double rA, out double tA);
-        FindWorstBoundaryParameter(surface, edgeB, sideB, contB, g0Tol, out double rB, out double tB);
-        worstRatio = System.Math.Max(rA, rB);
-        return rA >= rB ? tA : tB;
-    }
-
-    private static void FindWorstBoundaryParameter(
-        BSplineSurfaceData surface,
-        EdgeBoundaryInput? edge,
-        SurfaceBoundarySide side,
-        RailEdgeContinuity cont,
-        double g0Tol,
-        out double worstRatio,
-        out double worstT)
-    {
-        worstRatio = -1.0;
-        worstT = 0.5;
-        if (cont == RailEdgeContinuity.Free || edge?.Samples == null || edge.Samples.Length == 0)
-            return;
-
-        var canonical = AlignCanonicalizer.ToCanonical(surface, side, out _);
-        foreach (var sample in edge.Samples)
-        {
-            BSplineBasis.EvaluateSurface(
-                canonical, sample.NormalizedU, 0.0,
-                out Vec3 p, out Vec3 su, out Vec3 sv, out _, out _, out Vec3 svv);
-
-            double ratio = Vec3.Distance(p, sample.Position) / g0Tol;
-
-            if (cont >= RailEdgeContinuity.G1 && sample.HasSurface && sv.TryUnitize(out Vec3 unitDep))
-            {
-                double sinA = System.Math.Clamp(System.Math.Abs(Vec3.Dot(unitDep, sample.SurfaceNormal)), 0.0, 1.0);
-                double tanDeg = System.Math.Asin(sinA) * (180.0 / System.Math.PI);
-                if (Vec3.Dot(unitDep, sample.CrossTangent) < 0.0)
-                    tanDeg = 180.0 - tanDeg;
-
-                Vec3 bn = Vec3.Cross(su, sv);
-                if (bn.TryUnitize(out Vec3 unitBn))
-                {
-                    if (Vec3.Dot(unitBn, sample.SurfaceNormal) < 0.0 && Vec3.Dot(unitDep, sample.CrossTangent) >= 0.0)
-                        unitBn = -unitBn;
-                    tanDeg = System.Math.Max(tanDeg, Vec3.AngleDegrees(unitBn, sample.SurfaceNormal));
-                }
-
-                ratio = System.Math.Max(ratio, tanDeg / 0.1);
-            }
-
-            if (cont >= RailEdgeContinuity.G2 && sample.HasSurface)
-            {
-                double svLenSq = sv.LengthSquared;
-                if (svLenSq > 1e-12 && sv.ProjectOntoPlane(sample.SurfaceNormal).TryUnitize(out Vec3 tanDir))
-                {
-                    double kSurf = Vec3.Dot(svv, sample.SurfaceNormal) / svLenSq;
-                    double kParent = sample.NormalCurvatureAlong(tanDir);
-                    double absErr = System.Math.Abs(kSurf - kParent);
-                    if (absErr > FlatCurvatureAbsoluteTolerance)
-                    {
-                        double sumMag = System.Math.Abs(kSurf) + System.Math.Abs(kParent);
-                        double aliasErr = sumMag > 1e-6 ? System.Math.Clamp(absErr / sumMag, 0.0, 1.0) : 0.0;
-                        ratio = System.Math.Max(ratio, aliasErr / 0.05);
-                    }
-                }
-            }
-
-            if (ratio > worstRatio)
-            {
-                worstRatio = ratio;
-                worstT = System.Math.Clamp(sample.NormalizedU, 0.0, 1.0);
-            }
-        }
-    }
-
-    private static double ComputeInsertionKnot(double[] knots, int deg, double worstT, bool insertAtMidpoint)
-    {
-        int nCtrl = knots.Length - deg - 1;
-        int span = BSplineBasis.FindSpan(nCtrl, deg, knots, worstT);
-
-        // When worstT sits on an existing interior knot (common for interior generation curves),
-        // split the wider adjacent span so refinement balances both sides symmetrically.
-        if (span > deg && System.Math.Abs(worstT - knots[span]) <= 1e-4)
-        {
-            double leftWidth = knots[span] - knots[span - 1];
-            double rightWidth = knots[span + 1] - knots[span];
-            if (leftWidth >= rightWidth - 1e-9)
-                span--;
-        }
-
-        double t0 = knots[span];
-        double t1 = knots[span + 1];
-        if (insertAtMidpoint)
-            return 0.5 * (t0 + t1);
-
-        double margin = 0.1 * (t1 - t0);
-        return System.Math.Clamp(worstT, t0 + margin, t1 - margin);
-    }
-
-    private static double[] InsertSimpleKnot(double[] knots, double tNew)
-    {
-        var next = new double[knots.Length + 1];
-        int i = 0;
-        while (i < knots.Length && knots[i] <= tNew)
-        {
-            next[i] = knots[i];
-            i++;
-        }
-        next[i] = tNew;
-        while (i < knots.Length)
-        {
-            next[i + 1] = knots[i];
-            i++;
-        }
-        return next;
     }
 
     private static void AddScalarTerm(

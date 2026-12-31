@@ -648,9 +648,11 @@ public sealed class FreeformRailDialog : AliasControlFormBase
             Orientation = Orientation.Vertical,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             Spacing = 3,
+            Padding = new Padding(0, 2, 0, 1),
             Items =
             {
-                ControlWindowPrimitives.MakeSliderRow("Max. Spans", _maxNewSpansSlider, _maxNewSpansNum, 74),
+                ControlWindowPrimitives.MakeSectionHeader("Continuity Options"),
+                ControlWindowPrimitives.MakeSliderRow("Max Spans", _maxNewSpansSlider, _maxNewSpansNum, 74),
                 _insertAtMidpointCheck
             }
         };

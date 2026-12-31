@@ -36,6 +36,14 @@ public sealed class FilletHistoryHandler : IFeatureHistoryHandler
     /// </summary>
     public static Guid ActiveEditedFilletId { get; set; } = Guid.Empty;
 
+    /// <summary>
+    /// Shared <see cref="FilletDefinition.GroupFeatureId"/> currently being live-edited in an interactive session.
+    /// </summary>
+    public static Guid ActiveEditedGroupFeatureId { get; set; } = Guid.Empty;
+
+    private HashSet<Guid>? _lastPassParentSet;
+    private readonly HashSet<Guid> _updatedGroupsInPass = new();
+
     public string DictionaryKey => FilletDefinition.DictionaryKey;
     public ObjectType ObjectTypeFilter => ObjectType.Brep | ObjectType.Surface;
 
@@ -78,11 +86,26 @@ public sealed class FilletHistoryHandler : IFeatureHistoryHandler
         if (def.OwnerObjectId != Guid.Empty && childObj.Id != def.OwnerObjectId)
             return false;
 
+        if (ActiveEditedGroupFeatureId != Guid.Empty && def.GroupFeatureId == ActiveEditedGroupFeatureId)
+            return false;
+
+        if (!ReferenceEquals(_lastPassParentSet, changedParentIds))
+        {
+            _lastPassParentSet = changedParentIds;
+            _updatedGroupsInPass.Clear();
+        }
+
+        if (def.GroupFeatureId != Guid.Empty && !_updatedGroupsInPass.Add(def.GroupFeatureId))
+            return false;
+
         var preTrimOverrides = FilletDefinition.BuildHistoryUntrimmedParentOverrides(doc, def);
         try
         {
-            if (!FilletSolveService.TrySolve(doc, def, out var output, out _, preTrimOverrides) || output is null)
+            if (!FilletSolveService.TrySolve(doc, def, out var output, out _, preTrimOverrides) ||
+                output is null || output.Breps.Count == 0)
+            {
                 return false;
+            }
 
             using (output)
             {
@@ -95,33 +118,32 @@ public sealed class FilletHistoryHandler : IFeatureHistoryHandler
                         SyncCosAndParentTrimsForHistory(doc, def, output, preTrimOverrides));
                 }
 
-                Guid filletId = childObj.Id;
-                var preservedModes = childObj.GetActiveVisualAnalysisModes();
-                using var attrs = childObj.Attributes.Duplicate();
-                def.WriteToAttributes(attrs);
-
-                bool preparedCopy = BlendHistoryManager.PrepareObjectForManagedReplace(
-                    childObj, keepNativeHistory: def.UsesNativeHistory);
-
-                using var objRef = new ObjRef(doc, filletId);
-                if (!doc.Objects.Replace(objRef, output.Brep))
-                {
-                    BlendHistoryManager.RevertPreparedReplace(childObj, preparedCopy);
+                var existingMembers = GroupedBrepCommitHelper.CollectLiveMemberIds(doc, childObj.Id, def.MemberObjectIds);
+                if (existingMembers.Count == 0)
                     return false;
-                }
 
-                var replaced = doc.Objects.FindId(filletId);
-                if (replaced is not null)
-                {
-                    doc.Objects.ModifyAttributes(replaced, attrs, quiet: true);
-                    using var history = def.UsesNativeHistory ? BuildFilletHistoryRecord(doc, def) : null;
-                    BlendHistoryManager.FinalizeManagedReplaceHistory(replaced, history);
+                int groupIndex = GroupedBrepCommitHelper.ResolveGroupIndex(
+                    doc, existingMembers, def.RhinoGroupIndex, needsGroup: output.Breps.Count > 1);
 
-                    if (preservedModes is { Length: > 0 })
-                        LivePreviewObjectHelper.ApplyAnalysisModes(doc, filletId, preservedModes);
-                }
+                var updatedIds = GroupedBrepCommitHelper.CommitOrUpdateGroup(
+                    doc,
+                    output.Breps,
+                    existingMembers,
+                    groupIndex,
+                    keepNativeHistory: def.UsesNativeHistory,
+                    buildHistoryRecord: () => BuildFilletHistoryRecord(doc, def),
+                    applyMemberAttributes: (rhObj, attrs, memberIdx, allMemberIds, grpIdx, hasNativeHistory) =>
+                    {
+                        var memberDef = def.Clone();
+                        memberDef.OwnerObjectId = rhObj.Id;
+                        memberDef.MemberIndex = memberIdx;
+                        memberDef.MemberObjectIds = new List<Guid>(allMemberIds);
+                        memberDef.RhinoGroupIndex = grpIdx;
+                        memberDef.UsesNativeHistory = hasNativeHistory;
+                        memberDef.WriteToAttributes(attrs);
+                    });
 
-                return true;
+                return updatedIds.Count > 0;
             }
         }
         finally
@@ -188,6 +210,9 @@ public sealed class FilletHistoryHandler : IFeatureHistoryHandler
         if (def.OwnerObjectId != Guid.Empty && existing.Id != def.OwnerObjectId)
             return false;
 
+        if (ActiveEditedGroupFeatureId != Guid.Empty && def.GroupFeatureId == ActiveEditedGroupFeatureId)
+            return PreserveExistingReplayBrep(existing, result);
+
         // If all parent objects still have the exact RuntimeSerialNumber written by our own
         // post-replay re-trim, this replay was self-triggered: preserve the fillet without looping.
         if (IsSelfTriggeredParentReplay(replay.Document, def))
@@ -196,14 +221,19 @@ public sealed class FilletHistoryHandler : IFeatureHistoryHandler
         var preTrimOverrides = FilletDefinition.BuildHistoryUntrimmedParentOverrides(replay.Document, def);
         try
         {
-            if (!FilletSolveService.TrySolve(replay.Document, def, out var output, out _, preTrimOverrides) || output is null)
+            if (!FilletSolveService.TrySolve(replay.Document, def, out var output, out _, preTrimOverrides) ||
+                output is null || output.Breps.Count == 0)
+            {
                 return false;
+            }
 
             using (output)
             {
+                int idx = System.Math.Clamp(def.MemberIndex, 0, output.Breps.Count - 1);
                 using var attrs = existing.Attributes.Duplicate();
+                def.OwnerObjectId = existing.Id;
                 def.WriteToAttributes(attrs);
-                if (!result.UpdateToBrep(output.Brep, attrs))
+                if (!result.UpdateToBrep(output.Breps[idx], attrs))
                     return false;
 
                 BlendHistoryManager.MarkReplayedByRhino(replay.Document.RuntimeSerialNumber, existing.Id);

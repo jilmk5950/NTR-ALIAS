@@ -107,6 +107,7 @@ public sealed class SingleSpanBlendSolverTests
         {
             Side1Continuity = ContinuityOrder.G2,
             Side2Continuity = ContinuityOrder.G2,
+            ExplicitControl = true,
             UDegree = 3,
             USpans = 1,
             VDegree = 5,
@@ -298,6 +299,7 @@ public sealed class SingleSpanBlendSolverTests
         {
             Side1Continuity = ContinuityOrder.G2,
             Side2Continuity = ContinuityOrder.G2,
+            ExplicitControl = true,
             SurfaceStructure = BlendSurfaceStructure.ExplicitMultiSpan,
             UDegree = 3,
             USpans = 2,
@@ -3162,7 +3164,8 @@ public sealed class SingleSpanBlendSolverTests
 
         Assert.NotNull(multiBezier.PatchSurfaces);
         Assert.All(multiBezier.PatchSurfaces!, p => Assert.True(p.IsSingleSpan));
-        Assert.True(multiBezier.PatchSurfaces!.Count >= totalUSpans);
+        Assert.True(multiBezier.PatchSurfaces!.Count >= 2 && multiBezier.PatchSurfaces!.Count <= totalUSpans,
+            $"Expected native Mode R5 C2 Bezier ({multiBezier.PatchSurfaces!.Count}) to use <= simple-knot spans ({totalUSpans}).");
         Assert.True(multiBezier.Side1Metrics.MaxPositionError <= 0.001,
             $"Expected Bezier decomposed S1 G0 <= 0.001, got {multiBezier.Side1Metrics.MaxPositionError:E3}");
     }
