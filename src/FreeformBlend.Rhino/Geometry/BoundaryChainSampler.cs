@@ -194,12 +194,24 @@ public static class BoundaryChainSampler
         {
             foreach (var seg in rawSegments)
             {
-                var obj = doc.Objects.FindId(seg.ObjectId);
-                if (obj is null) continue;
+                GeometryBase? geom = null;
+                if (seg.EdgeIndex >= 0 &&
+                    parentBrepOverrides is not null &&
+                    parentBrepOverrides.TryGetValue(seg.ObjectId, out Brep? overrideBrep) &&
+                    overrideBrep is not null)
+                {
+                    geom = overrideBrep;
+                }
+                else
+                {
+                    var obj = doc.Objects.FindId(seg.ObjectId);
+                    if (obj is null) continue;
+                    geom = obj.Geometry;
+                }
 
-                Curve? crv = ExtractCurveFromSegment(doc, obj.Geometry, seg, parentBrepOverrides);
+                Curve? crv = ExtractCurveFromSegment(doc, geom, seg, parentBrepOverrides);
                 if (crv is null) continue;
-                items.Add((seg, obj.Geometry, crv));
+                items.Add((seg, geom, crv));
             }
 
             if (items.Count == 0)
@@ -1474,6 +1486,14 @@ public static class BoundaryChainSampler
             return c;
         }
 
+        if (seg.EdgeIndex >= 0 &&
+            parentBrepOverrides is not null &&
+            parentBrepOverrides.TryGetValue(seg.ObjectId, out Brep? overrideBrep) &&
+            overrideBrep is not null)
+        {
+            return ExtractCurve(overrideBrep, seg.EdgeIndex);
+        }
+
         var obj = doc.Objects.FindId(seg.ObjectId);
         return obj is not null ? ExtractCurve(obj.Geometry, seg.EdgeIndex) : null;
     }
@@ -1489,6 +1509,14 @@ public static class BoundaryChainSampler
             Curve? c = ShortPathCosResolver.TryBuildDraggableCosCurve(doc, seg, parentBrepOverrides, out Brep? supBrep, out bool ownsSup, out _);
             if (ownsSup) supBrep?.Dispose();
             return c;
+        }
+
+        if (seg.EdgeIndex >= 0 &&
+            parentBrepOverrides is not null &&
+            parentBrepOverrides.TryGetValue(seg.ObjectId, out Brep? overrideBrep) &&
+            overrideBrep is not null)
+        {
+            return ExtractCurve(overrideBrep, seg.EdgeIndex);
         }
 
         return ExtractCurve(geom, seg.EdgeIndex);
