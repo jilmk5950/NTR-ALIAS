@@ -41,11 +41,13 @@ public sealed class FreeformAcceleratedSurfaceDialog : AliasControlFormBase
     private readonly NumericStepper _lengthNum = ControlWindowPrimitives.CreateStepper(
         -MaxLengthMag, MaxLengthMag, 0.5, 3, 66, "Geodesic offset length along parent surface (negative flips side when allowed)");
     private readonly Button _flipSideBtn = ControlWindowPrimitives.CreateButton(
-        "Flip Side", 64, "Flip offset length to the opposite side of the input curve");
+        "Flip Side", 76, "Flip offset length to the opposite side (interior curves on surface only)");
 
     private readonly Slider _normalDistSlider = ControlWindowPrimitives.CreateSmoothSlider(-1000, 1000, 200);
     private readonly NumericStepper _normalDistNum = ControlWindowPrimitives.CreateStepper(
         MinNormalDist, MaxNormalDist, 0.5, 3, 66, "Signed normal displacement of the free edge at the input curve");
+    private readonly Button _flipNormalBtn = ControlWindowPrimitives.CreateButton(
+        "Flip Normal", 76, "Flip normal distance to the opposite side of the supporting surface");
 
     private readonly DropDown _continuity = ControlWindowPrimitives.CreateCompactDropDown(
         "G1 Tangent", "G2 Curvature", "G3 Curvature");
@@ -138,7 +140,7 @@ public sealed class FreeformAcceleratedSurfaceDialog : AliasControlFormBase
         _allDropDowns = [_continuity, _startFlow, _endFlow, _trimType, _outputType, _dragUpdate];
         _allSteppers = [_lengthNum, _normalDistNum, _formFactorNum, _uDegNum, _uSpansNum, _vDegNum, _vSpansNum, _dragSensNum];
         _allSpaceControls = [_bezierCheck, _explicitControlCheck, _showCvHullCheck, _createHistoryCheck];
-        _allButtons = [_flipSideBtn, _undoBtn, _redoBtn, _resetBtn, _cancelBtn, _commitBtn];
+        _allButtons = [_flipSideBtn, _flipNormalBtn, _undoBtn, _redoBtn, _resetBtn, _cancelBtn, _commitBtn];
 
         Title = isEditMode ? "Freeform Accelerated Surface (Edit)" : "Freeform Accelerated Surface Control";
         _undoBtn.Enabled = false;
@@ -283,8 +285,18 @@ public sealed class FreeformAcceleratedSurfaceDialog : AliasControlFormBase
             }
         });
         stack.Items.Add(ControlWindowPrimitives.MakeSliderRow("Normal Dist", _normalDistSlider, _normalDistNum, 68));
+        stack.Items.Add(new TableLayout
+        {
+            Spacing = new Size(4, 0),
+            Rows =
+            {
+                new TableRow(
+                    new TableCell(null, true),
+                    new TableCell(_flipNormalBtn, false))
+            }
+        });
 
-        stack.Items.Add(ControlWindowPrimitives.MakeSectionHeader("Continuity & Shape"));
+        stack.Items.Add(ControlWindowPrimitives.MakeSectionHeader("Continuity / Shape"));
         stack.Items.Add(ControlWindowPrimitives.MakeLabeledRow("Continuity", _continuity, 68));
         stack.Items.Add(ControlWindowPrimitives.MakeSliderRow("Form Factor", _formFactorSlider, _formFactorNum, 68));
 
@@ -295,7 +307,7 @@ public sealed class FreeformAcceleratedSurfaceDialog : AliasControlFormBase
             Spacing = 4,
             Items =
             {
-                ControlWindowPrimitives.MakeSectionHeader("End Flow"),
+                ControlWindowPrimitives.MakeSectionHeader("Flow Control"),
                 ControlWindowPrimitives.MakeLabeledRow("Start Flow", _startFlow, 68),
                 ControlWindowPrimitives.MakeLabeledRow("End Flow", _endFlow, 68)
             }
@@ -381,7 +393,7 @@ public sealed class FreeformAcceleratedSurfaceDialog : AliasControlFormBase
                 _explicitControlCheck,
                 _explicitPanel,
                 new Panel { Height = 2 },
-                ControlWindowPrimitives.MakeSectionHeader("Display & Control Options"),
+                ControlWindowPrimitives.MakeSectionHeader("Display / Control Options"),
                 _showCvHullCheck,
                 ControlWindowPrimitives.MakeLabeledRow("Drag Update", _dragUpdate, 76),
                 ControlWindowPrimitives.MakeSliderRow("Sensitivity", _dragSensSlider, _dragSensNum, 76),
@@ -456,6 +468,17 @@ public sealed class FreeformAcceleratedSurfaceDialog : AliasControlFormBase
             SyncAdaptiveSignedSlider(_normalDistSlider, _normalDistNum.Value, ref _normalSliderMax, allowNegative: true);
             _suppressEvents = false;
             EmitStepperChanged();
+        };
+
+        _flipNormalBtn.Click += (_, _) =>
+        {
+            FlushPendingEdits();
+            _suppressEvents = true;
+            double flipped = -_normalDistNum.Value;
+            _normalDistNum.Value = System.Math.Clamp(flipped, MinNormalDist, MaxNormalDist);
+            SyncAdaptiveSignedSlider(_normalDistSlider, _normalDistNum.Value, ref _normalSliderMax, allowNegative: true);
+            _suppressEvents = false;
+            EmitChanged();
         };
 
         _continuity.SelectedIndexChanged += (_, _) =>
@@ -733,6 +756,37 @@ public sealed class FreeformAcceleratedSurfaceDialog : AliasControlFormBase
         };
     }
 
+    /// <summary>
+    /// Updates capability-dependent UI state (Flip Side availability, signed Length bounds, and closed-loop flow visibility)
+    /// without disturbing focus when capabilities have not changed.
+    /// </summary>
+    public void UpdateCapabilities(bool canFlipLengthSide, bool isClosedLoop, double currentLength)
+    {
+        if (_canFlipLengthSide == canFlipLengthSide && _isClosedLoop == isClosedLoop)
+            return;
+
+        _canFlipLengthSide = canFlipLengthSide;
+        _isClosedLoop = isClosedLoop;
+
+        _suppressEvents = true;
+        try
+        {
+            bool allowFlip = _preSelectionMode || _canFlipLengthSide;
+            UpdateLengthBoundsAndFlipState();
+            UpdateConditionalVisibility();
+
+            double len = allowFlip ? currentLength : System.Math.Abs(currentLength);
+            if (System.Math.Abs(len) < MinLengthMag)
+                len = len < 0.0 && allowFlip ? -MinLengthMag : MinLengthMag;
+            _lengthNum.Value = System.Math.Clamp(len, _lengthNum.MinValue, _lengthNum.MaxValue);
+            SyncAdaptiveSignedSlider(_lengthSlider, _lengthNum.Value, ref _lengthSliderMax, allowNegative: allowFlip);
+        }
+        finally
+        {
+            _suppressEvents = false;
+        }
+    }
+
     private void UpdateLengthBoundsAndFlipState()
     {
         bool allowFlip = _preSelectionMode || _canFlipLengthSide;
@@ -741,7 +795,7 @@ public sealed class FreeformAcceleratedSurfaceDialog : AliasControlFormBase
         _lengthSlider.MinValue = allowFlip ? -1000 : 10;
         _lengthSlider.MaxValue = 1000;
         _flipSideBtn.Enabled = allowFlip;
-        _flipSideBtn.Visible = allowFlip;
+        _flipSideBtn.Visible = true;
     }
 
     private void UpdateVDegreeBounds()

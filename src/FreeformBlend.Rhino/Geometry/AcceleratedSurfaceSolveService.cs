@@ -175,8 +175,8 @@ public static class AcceleratedSurfaceSolveService
 
                         inputCurves.Add(segCurve);
 
-                        AcceleratedFlowMode startFlow = (k == 0) ? def.Parameters.StartFlow : AcceleratedFlowMode.Default;
-                        AcceleratedFlowMode endFlow = (k == ordered.Count - 1) ? def.Parameters.EndFlow : AcceleratedFlowMode.Default;
+                        AcceleratedFlowMode startFlow = (!isClosedLoop && k == 0) ? def.Parameters.StartFlow : AcceleratedFlowMode.Default;
+                        AcceleratedFlowMode endFlow = (!isClosedLoop && k == ordered.Count - 1) ? def.Parameters.EndFlow : AcceleratedFlowMode.Default;
 
                         bool segClosed = isClosedLoop && ordered.Count == 1;
                         if (!SurfaceOffsetCurveSolver.TryComputeOffset(
@@ -184,8 +184,8 @@ public static class AcceleratedSurfaceSolveService
                                 segCurve, def.Parameters.Length, startFlow, endFlow,
                                 DefaultSegmentSamples, segClosed,
                                 out SurfaceOffsetResult? offRes, out string? offErr,
-                                allowStartEdgeAlign: k == 0,
-                                allowEndEdgeAlign: k == ordered.Count - 1,
+                                allowStartEdgeAlign: !isClosedLoop && k == 0,
+                                allowEndEdgeAlign: !isClosedLoop && k == ordered.Count - 1,
                                 referenceMarchDir: prevEndMarchDir) ||
                             offRes is null)
                         {
@@ -621,14 +621,25 @@ public static class AcceleratedSurfaceSolveService
             return null;
 
         BrepFace face = singleFaceBrep.Faces[0];
-        Brep? splitResult = face.Split(splitCurves, tol);
+        Curve[]? joinedCurves = null;
+        IReadOnlyList<Curve> curvesToSplit = splitCurves;
+        Brep? splitResult = null;
         try
         {
-            if ((splitResult is null || splitResult.Faces.Count < 2) && splitCurves.Count == 1)
+            if (splitCurves.Count > 1)
+            {
+                joinedCurves = Curve.JoinCurves(splitCurves, System.Math.Max(tol * 10.0, 1e-2));
+                if (joinedCurves is { Length: > 0 })
+                    curvesToSplit = joinedCurves;
+            }
+
+            splitResult = face.Split(curvesToSplit, tol);
+            if ((splitResult is null || splitResult.Faces.Count < 2) &&
+                curvesToSplit.Count == 1 && !curvesToSplit[0].IsClosed)
             {
                 splitResult?.Dispose();
                 splitResult = null;
-                using Curve? extended = TryExtendCurveToFaceBoundary(splitCurves[0], face);
+                using Curve? extended = TryExtendCurveToFaceBoundary(curvesToSplit[0], face);
                 if (extended is not null)
                     splitResult = face.Split(new[] { extended }, tol);
             }
@@ -666,6 +677,11 @@ public static class AcceleratedSurfaceSolveService
         finally
         {
             splitResult?.Dispose();
+            if (joinedCurves is not null)
+            {
+                foreach (var c in joinedCurves)
+                    c?.Dispose();
+            }
         }
     }
 

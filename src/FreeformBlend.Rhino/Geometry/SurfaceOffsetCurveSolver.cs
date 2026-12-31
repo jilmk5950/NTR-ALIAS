@@ -201,7 +201,9 @@ public static class SurfaceOffsetCurveSolver
         }
 
         double lengthSign = canFlipLengthSide && length < 0.0 ? -1.0 : 1.0;
-        double marchSign = baseSideSign * lengthSign;
+        // referenceMarchDir already encodes the previous segment's signed march direction (including lengthSign),
+        // so do not negate a second time for interior multi-segment chains.
+        double marchSign = (canFlipLengthSide && hasRefDir) ? baseSideSign : (baseSideSign * lengthSign);
         double absLength = System.Math.Max(System.Math.Abs(length), 1e-4);
 
         var marchDir = new Vector3d[n];
@@ -241,29 +243,15 @@ public static class SurfaceOffsetCurveSolver
 
             if (startFlow != AcceleratedFlowMode.Perpendicular && allowStartEdgeAlign)
             {
-                bool hasDirectStartAdj = TryFindAdjacentOuterEdge(
-                    face, originalEdgeIndex, inPts[0], marchDir[0], inNorm[0], snapTol,
-                    out BrepEdge? directStartAdjEdge, out _, out Vector3d sAdjTan,
-                    requireNaturalIso: false);
-
                 Curve? trimmed = TryExtendOrTrimToOuterBoundary(
                     finalOffsetCurve, evalSurface, face, originalEdgeIndex, isStart: true,
                     extLen, snapTol, intersectTol,
-                    out BrepEdge? hitEdge, out double hitEdgeT, out bool hitOk);
+                    out _, out _, out bool hitOk);
 
                 if (hitOk && trimmed is not null)
                 {
                     finalOffsetCurve.Dispose();
                     finalOffsetCurve = trimmed;
-                    if (startFlow == AcceleratedFlowMode.EdgeAlign &&
-                        hasDirectStartAdj && directStartAdjEdge is not null &&
-                        hitEdge is not null && hitEdge.EdgeIndex == directStartAdjEdge.EdgeIndex)
-                    {
-                        Vector3d adjTanAtOffset = EvaluateEdgeDirAtParam(hitEdge, hitEdgeT, sAdjTan, inNorm[0]);
-                        Vector3d back = -adjTanAtOffset;
-                        if (back.Unitize())
-                            startAligned = RhinoEdgeSampler.ToVec3(back);
-                    }
                 }
                 else
                 {
@@ -273,29 +261,15 @@ public static class SurfaceOffsetCurveSolver
 
             if (endFlow != AcceleratedFlowMode.Perpendicular && allowEndEdgeAlign)
             {
-                bool hasDirectEndAdj = TryFindAdjacentOuterEdge(
-                    face, originalEdgeIndex, inPts[n - 1], marchDir[n - 1], inNorm[n - 1], snapTol,
-                    out BrepEdge? directEndAdjEdge, out _, out Vector3d eAdjTan,
-                    requireNaturalIso: false);
-
                 Curve? trimmed = TryExtendOrTrimToOuterBoundary(
                     finalOffsetCurve, evalSurface, face, originalEdgeIndex, isStart: false,
                     extLen, snapTol, intersectTol,
-                    out BrepEdge? hitEdge, out double hitEdgeT, out bool hitOk);
+                    out _, out _, out bool hitOk);
 
                 if (hitOk && trimmed is not null)
                 {
                     finalOffsetCurve.Dispose();
                     finalOffsetCurve = trimmed;
-                    if (endFlow == AcceleratedFlowMode.EdgeAlign &&
-                        hasDirectEndAdj && directEndAdjEdge is not null &&
-                        hitEdge is not null && hitEdge.EdgeIndex == directEndAdjEdge.EdgeIndex)
-                    {
-                        Vector3d adjTanAtOffset = EvaluateEdgeDirAtParam(hitEdge, hitEdgeT, eAdjTan, inNorm[n - 1]);
-                        Vector3d back = -adjTanAtOffset;
-                        if (back.Unitize())
-                            endAligned = RhinoEdgeSampler.ToVec3(back);
-                    }
                 }
                 else
                 {
@@ -488,6 +462,16 @@ public static class SurfaceOffsetCurveSolver
                 HasSurface: true,
                 CrossCurvatureRate: offRate,
                 IsoCrossDirection: RhinoEdgeSampler.ToVec3(offIso));
+        }
+
+        // Step 5B: Resolve Edge Align adjacent boundary tangents using the exact same helper as FreeformBlend
+        // directly at the offset curve's endpoints (exact offset position, normal, and cross tangent).
+        if (!isClosedLoop)
+        {
+            if (startFlow == AcceleratedFlowMode.EdgeAlign && allowStartEdgeAlign)
+                startAligned = RhinoEdgeSampler.FindCosEndpointAdjacentBoundaryTangent(face, offsetSamples[0], offLen);
+            if (endFlow == AcceleratedFlowMode.EdgeAlign && allowEndEdgeAlign)
+                endAligned = RhinoEdgeSampler.FindCosEndpointAdjacentBoundaryTangent(face, offsetSamples[^1], offLen);
         }
 
         // Step 6: Build ParentTrimEntry with SegmentContactCurve pulled to face and KeepInteriorPoint past offset.
@@ -1148,86 +1132,6 @@ public static class SurfaceOffsetCurveSolver
         if (!face.ClosestPoint(testPt, out double u, out double v))
             return false;
         return face.IsPointOnFace(u, v) == PointFaceRelation.Interior;
-    }
-
-    private static bool TryFindAdjacentOuterEdge(
-        BrepFace face,
-        int excludeEdgeIndex,
-        Point3d endpoint,
-        Vector3d marchDir,
-        Vector3d normal,
-        double snapTol,
-        out BrepEdge? bestEdge,
-        out double bestT,
-        out Vector3d bestTan,
-        bool requireNaturalIso = false)
-    {
-        bestEdge = null;
-        bestT = 0.0;
-        bestTan = Vector3d.Unset;
-
-        double minCrossCos = requireNaturalIso ? 0.7071067811865476 : 0.3420201433256687;
-        double bestScore = -1.0;
-        var seen = new HashSet<int>();
-
-        foreach (BrepLoop loop in face.Loops)
-        {
-            foreach (BrepTrim trim in loop.Trims)
-            {
-                if (trim.TrimType == BrepTrimType.Seam || trim.TrimType == BrepTrimType.Singular)
-                    continue;
-
-                if (requireNaturalIso && !face.IsSurface && trim.IsoStatus == IsoStatus.None)
-                    continue;
-
-                BrepEdge? edge = trim.Edge;
-                if (edge is null || edge.EdgeIndex == excludeEdgeIndex || !seen.Add(edge.EdgeIndex))
-                    continue;
-
-                if (!edge.ClosestPoint(endpoint, out double t))
-                    continue;
-
-                if (edge.PointAt(t).DistanceTo(endpoint) > snapTol)
-                    continue;
-
-                Vector3d tan = edge.TangentAt(t);
-                tan -= normal * Vector3d.Multiply(tan, normal);
-                if (!tan.Unitize())
-                    continue;
-
-                if (Vector3d.Multiply(tan, marchDir) < 0.0)
-                    tan.Reverse();
-
-                double cos = Vector3d.Multiply(tan, marchDir);
-                if (cos < minCrossCos)
-                    continue;
-
-                if (cos > bestScore)
-                {
-                    bestScore = cos;
-                    bestEdge = edge;
-                    bestT = t;
-                    bestTan = tan;
-                }
-            }
-        }
-
-        return bestEdge is not null;
-    }
-
-    private static Vector3d EvaluateEdgeDirAtParam(
-        BrepEdge edge,
-        double t,
-        Vector3d referenceForwardDir,
-        Vector3d normal)
-    {
-        Vector3d tan = edge.TangentAt(t);
-        tan -= normal * Vector3d.Multiply(tan, normal);
-        if (!tan.Unitize())
-            return referenceForwardDir;
-        if (Vector3d.Multiply(tan, referenceForwardDir) < 0.0)
-            tan.Reverse();
-        return tan;
     }
 
     private static bool DetectSelfIntersectionAndCusps(

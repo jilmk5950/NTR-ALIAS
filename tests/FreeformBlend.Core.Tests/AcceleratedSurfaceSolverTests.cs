@@ -551,9 +551,9 @@ public sealed class AcceleratedSurfaceSolverTests
         var surf = result.Patches[0].Surface;
         Assert.Null(surf.Weights);
 
-        int maxSafeSpans = System.Math.Max(1, (sampleCount - 1) / (surf.UDegree + 1));
+        int maxSafeSpans = System.Math.Max(1, (sampleCount - 1) / 2 - surf.UDegree);
         Assert.True(surf.USpans <= maxSafeSpans,
-            $"USpans={surf.USpans} exceeds Schoenberg-Whitney safe limit {maxSafeSpans} for UDeg={surf.UDegree}, samples={sampleCount}");
+            $"USpans={surf.USpans} exceeds SingleSpanBlendSolver safe limit {maxSafeSpans} for UDeg={surf.UDegree}, samples={sampleCount}");
 
         double bound = 2.0 * System.Math.Max(maxChord, length);
         for (int i = 0; i < surf.UCount; i++)
@@ -720,5 +720,248 @@ public sealed class AcceleratedSurfaceSolverTests
         Assert.True(System.Math.Abs(angPerp) < 0.5, $"Expected Perpendicular ~0 deg, got {angPerp:F3}");
         Assert.True(System.Math.Abs(angEdgeAlign - 20.0) < 0.5, $"Expected EdgeAlign ~20 deg, got {angEdgeAlign:F3}");
         Assert.True(angDefault > 30.0, $"Expected Default (Connect) > 30 deg, got {angDefault:F3}");
+    }
+
+    [Fact]
+    public void DefaultConnectFlow_ProducesStrictlyPlanarEndColumns()
+    {
+        const int n = 33;
+        const double radius = 25.0;
+        const double arcLength = 10.0;
+        double thetaOffset = -arcLength / radius;
+        double kappa = -1.0 / radius;
+
+        var offset = new EdgeSample[n];
+        var input = new EdgeSample[n];
+        for (int i = 0; i < n; i++)
+        {
+            double u = (double)i / (n - 1);
+            double x0 = u * 40.0;
+            double xIn = 6.0 + u * 28.0;
+
+            double s0 = System.Math.Sin(thetaOffset);
+            double c0 = System.Math.Cos(thetaOffset);
+            offset[i] = new EdgeSample(
+                NormalizedU: u,
+                Position: new Vec3(x0, radius * s0, radius * c0),
+                EdgeTangent: Vec3.XAxis,
+                CrossTangent: new Vec3(0.0, c0, -s0),
+                SurfaceNormal: new Vec3(0.0, s0, c0),
+                KappaEE: 0.0, KappaEC: 0.0, KappaCC: kappa,
+                HasSurface: true);
+
+            input[i] = new EdgeSample(
+                NormalizedU: u,
+                Position: new Vec3(xIn, 0.0, radius),
+                EdgeTangent: Vec3.XAxis,
+                CrossTangent: Vec3.YAxis,
+                SurfaceNormal: Vec3.ZAxis,
+                KappaEE: 0.0, KappaEC: 0.0, KappaCC: kappa,
+                HasSurface: true);
+        }
+
+        var result = AcceleratedSurfaceSolver.Solve(new AcceleratedSurfaceSegmentInput
+        {
+            SegmentIndex = 0,
+            OffsetBoundarySamples = offset,
+            InputCurveSamples = input
+        }, new AcceleratedSurfaceParameters
+        {
+            Continuity = ContinuityOrder.G2,
+            NormalDistance = 5.0,
+            Length = arcLength,
+            StartFlow = AcceleratedFlowMode.Default,
+            EndFlow = AcceleratedFlowMode.Default
+        });
+
+        var surf = result.Patches[0].Surface;
+        Assert.Null(surf.Weights);
+        Assert.True(result.WorstContinuityMetrics.MaxPositionError < 1e-4);
+        Assert.True(result.WorstContinuityMetrics.MaxTangentAngleDeg < 0.05);
+        Assert.True(result.WorstContinuityMetrics.MaxCurvatureAliasError < 0.01);
+
+        static void AssertColumnCoplanar(BSplineSurfaceData s, int colIdx)
+        {
+            Vec3 p0 = s.ControlPoints[colIdx, 0];
+            Vec3 pLast = s.ControlPoints[colIdx, s.VCount - 1];
+            Vec3 p1 = s.ControlPoints[colIdx, 1];
+            Vec3 planeN = Vec3.Cross(pLast - p0, p1 - p0).UnitizeOrDefault(Vec3.XAxis);
+            for (int j = 0; j < s.VCount; j++)
+            {
+                double dist = System.Math.Abs(Vec3.Dot(s.ControlPoints[colIdx, j] - p0, planeN));
+                Assert.True(dist < 1e-6, $"Column {colIdx} CV[{j}] deviated from Connect plane by {dist:E3}");
+            }
+        }
+
+        AssertColumnCoplanar(surf, 0);
+        AssertColumnCoplanar(surf, surf.UCount - 1);
+    }
+
+    [Fact]
+    public void MultiSegment_MultipleSurfaces_CouplesAdjacentSeamsAndRemainsNonRational()
+    {
+        static AcceleratedSurfaceSegmentInput MakeSeg(int idx, double xStart, double xEnd)
+        {
+            const int n = 25;
+            var offset = new EdgeSample[n];
+            var input = new EdgeSample[n];
+            for (int i = 0; i < n; i++)
+            {
+                double u = (double)i / (n - 1);
+                double x = xStart + u * (xEnd - xStart);
+                offset[i] = new EdgeSample(
+                    NormalizedU: u,
+                    Position: new Vec3(x, -10.0, 0.0),
+                    EdgeTangent: Vec3.XAxis,
+                    CrossTangent: Vec3.YAxis,
+                    SurfaceNormal: Vec3.ZAxis,
+                    KappaEE: 0.0, KappaEC: 0.0, KappaCC: 0.0,
+                    HasSurface: true);
+                input[i] = new EdgeSample(
+                    NormalizedU: u,
+                    Position: new Vec3(x, 0.0, 0.0),
+                    EdgeTangent: Vec3.XAxis,
+                    CrossTangent: Vec3.YAxis,
+                    SurfaceNormal: Vec3.ZAxis,
+                    KappaEE: 0.0, KappaEC: 0.0, KappaCC: 0.0,
+                    HasSurface: true);
+            }
+
+            return new AcceleratedSurfaceSegmentInput
+            {
+                SegmentIndex = idx,
+                OffsetBoundarySamples = offset,
+                InputCurveSamples = input
+            };
+        }
+
+        var inputs = new[] { MakeSeg(0, 0.0, 20.0), MakeSeg(1, 20.0, 40.0) };
+        var result = AcceleratedSurfaceSolver.Solve(inputs, new AcceleratedSurfaceParameters
+        {
+            Continuity = ContinuityOrder.G2,
+            NormalDistance = 5.0,
+            Length = 10.0,
+            OutputType = BlendOutputType.MultipleSurfaces
+        });
+
+        Assert.Equal(2, result.Patches.Count);
+        Assert.All(result.Patches, p => Assert.Null(p.Surface.Weights));
+
+        var s0 = result.Patches[0].Surface;
+        var s1 = result.Patches[1].Surface;
+        for (int j = 0; j < System.Math.Min(s0.VCount, s1.VCount); j++)
+        {
+            double gap = Vec3.Distance(s0.ControlPoints[s0.UCount - 1, j], s1.ControlPoints[0, j]);
+            Assert.True(gap < 1e-6, $"Seam gap at row {j} was {gap:E3}");
+        }
+
+        Assert.True(result.WorstContinuityMetrics.MaxPositionError < 1e-4);
+        Assert.True(result.WorstContinuityMetrics.MaxTangentAngleDeg < 0.05);
+        Assert.True(result.WorstContinuityMetrics.MaxCurvatureAliasError < 0.01);
+        Assert.True(result.MaxInputEdgeG0Error < 1e-4);
+    }
+
+    [Fact]
+    public void RoundedRectangleClosedChain_StraightEdgesStayDegree1_NoCvJumpAndG2Pass()
+    {
+        const double halfW = 30.0;
+        const double halfH = 20.0;
+        const double filletR = 6.0;
+        const double offsetLen = 3.0;
+        const int n = 25;
+
+        static AcceleratedSurfaceSegmentInput MakeLineSeg(int idx, Vec3 p0, Vec3 p1, Vec3 inward)
+        {
+            var offset = new EdgeSample[n];
+            var input = new EdgeSample[n];
+            Vec3 tan = (p1 - p0).UnitizeOrDefault(Vec3.XAxis);
+            for (int i = 0; i < n; i++)
+            {
+                double u = (double)i / (n - 1);
+                Vec3 pIn = p0 + (p1 - p0) * u;
+                Vec3 pOff = pIn + inward * offsetLen;
+                offset[i] = new EdgeSample(u, pOff, tan, -inward, Vec3.ZAxis, 0.0, 0.0, 0.0, HasSurface: true);
+                input[i] = new EdgeSample(u, pIn, tan, -inward, Vec3.ZAxis, 0.0, 0.0, 0.0, HasSurface: true);
+            }
+            return new AcceleratedSurfaceSegmentInput { SegmentIndex = idx, OffsetBoundarySamples = offset, InputCurveSamples = input };
+        }
+
+        static AcceleratedSurfaceSegmentInput MakeArcSeg(int idx, Vec3 center, double r, double a0Deg, double a1Deg)
+        {
+            var offset = new EdgeSample[n];
+            var input = new EdgeSample[n];
+            double rOff = r - offsetLen;
+            for (int i = 0; i < n; i++)
+            {
+                double u = (double)i / (n - 1);
+                double a = (a0Deg + u * (a1Deg - a0Deg)) * System.Math.PI / 180.0;
+                double ca = System.Math.Cos(a);
+                double sa = System.Math.Sin(a);
+                Vec3 radialOut = new Vec3(ca, sa, 0.0);
+                Vec3 tan = new Vec3(-sa, ca, 0.0);
+                Vec3 pIn = center + radialOut * r;
+                Vec3 pOff = center + radialOut * rOff;
+                offset[i] = new EdgeSample(u, pOff, tan, radialOut, Vec3.ZAxis, 0.0, 0.0, 0.0, HasSurface: true);
+                input[i] = new EdgeSample(u, pIn, tan, radialOut, Vec3.ZAxis, 0.0, 0.0, 0.0, HasSurface: true);
+            }
+            return new AcceleratedSurfaceSegmentInput { SegmentIndex = idx, OffsetBoundarySamples = offset, InputCurveSamples = input };
+        }
+
+        double xL = -halfW + filletR;
+        double xR = halfW - filletR;
+        double yB = -halfH + filletR;
+        double yT = halfH - filletR;
+
+        var segments = new[]
+        {
+            MakeLineSeg(0, new Vec3(xL, -halfH, 0.0), new Vec3(xR, -halfH, 0.0), Vec3.YAxis),
+            MakeArcSeg(1, new Vec3(xR, yB, 0.0), filletR, -90.0, 0.0),
+            MakeLineSeg(2, new Vec3(halfW, yB, 0.0), new Vec3(halfW, yT, 0.0), -Vec3.XAxis),
+            MakeArcSeg(3, new Vec3(xR, yT, 0.0), filletR, 0.0, 90.0),
+            MakeLineSeg(4, new Vec3(xR, halfH, 0.0), new Vec3(xL, halfH, 0.0), -Vec3.YAxis),
+            MakeArcSeg(5, new Vec3(xL, yT, 0.0), filletR, 90.0, 180.0),
+            MakeLineSeg(6, new Vec3(-halfW, yT, 0.0), new Vec3(-halfW, yB, 0.0), Vec3.XAxis),
+            MakeArcSeg(7, new Vec3(xL, yB, 0.0), filletR, 180.0, 270.0)
+        };
+
+        var result = AcceleratedSurfaceSolver.Solve(segments, new AcceleratedSurfaceParameters
+        {
+            Continuity = ContinuityOrder.G2,
+            NormalDistance = 2.0,
+            Length = offsetLen,
+            OutputType = BlendOutputType.MultipleSurfaces
+        });
+
+        Assert.Equal(8, result.Patches.Count);
+        Assert.All(result.Patches, p => Assert.Null(p.Surface.Weights));
+
+        // Straight segments (even indices) must remain exact degree-1 single-span (no spurious interior U CVs).
+        for (int k = 0; k < 8; k += 2)
+        {
+            var s = result.Patches[k].Surface;
+            Assert.Equal(1, s.UDegree);
+            Assert.Equal(1, s.USpans);
+        }
+
+        // All 8 seams including closed wrap-around seam (7 -> 0) must match strictly in G0.
+        for (int k = 0; k < 8; k++)
+        {
+            var left = result.Patches[k].Surface;
+            var right = result.Patches[(k + 1) % 8].Surface;
+            for (int j = 0; j < left.VCount; j++)
+            {
+                double gap = Vec3.Distance(left.ControlPoints[left.UCount - 1, j], right.ControlPoints[0, j]);
+                Assert.True(gap < 1e-6, $"Seam {k}->{(k + 1) % 8} row {j} gap was {gap:E3}");
+            }
+        }
+
+        Assert.True(result.WorstContinuityMetrics.MaxPositionError < 1e-4,
+            $"G0 error too high: {result.WorstContinuityMetrics.MaxPositionError}");
+        Assert.True(result.WorstContinuityMetrics.MaxTangentAngleDeg < 0.05,
+            $"G1 error too high: {result.WorstContinuityMetrics.MaxTangentAngleDeg}");
+        Assert.True(result.WorstContinuityMetrics.MaxCurvatureAliasError < 0.01,
+            $"G2 error too high: {result.WorstContinuityMetrics.MaxCurvatureAliasError}");
+        Assert.True(result.MaxInputEdgeG0Error < 1e-4,
+            $"Input G0 error too high: {result.MaxInputEdgeG0Error}");
     }
 }

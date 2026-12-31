@@ -458,6 +458,11 @@ public sealed class AcceleratedSurfaceEditSession : IInteractiveToolSession, IDi
             _definition.CanFlipLengthSide = output.CanFlipLengthSide;
             _definition.IsClosedLoop = output.IsClosedLoop;
 
+            if (!output.CanFlipLengthSide && _definition.Parameters.Length < 0.0)
+                _definition.Parameters = _definition.Parameters with { Length = System.Math.Abs(_definition.Parameters.Length) };
+
+            _dialog.UpdateCapabilities(output.CanFlipLengthSide, output.IsClosedLoop, _definition.Parameters.Length);
+
             if (syncLiveDocument)
             {
                 bool liveSynced = _previewHelper.SyncBreps(
